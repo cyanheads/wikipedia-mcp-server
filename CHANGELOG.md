@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-27 · ⚠️ Breaking
+
+Four read tools take a script variant on zh, sr, and uz editions; table and footnote pages are sized by a caller limit; formulas the page serves as MathML read as linear text; wikipedia_get_sections no longer fails on pages with transcluded headings.
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-11-11
 
 Lists keep their markers and nesting, get_languages classifies the editions you ask for, get_sections and get_article flag disambiguation pages, and search_articles returns up to 500 results per page.

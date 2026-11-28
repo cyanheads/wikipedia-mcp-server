@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 03:10:40
+Generated on: 2026-11-28 04:32:11
 
 ```text
 wikipedia-mcp-server/
@@ -27,6 +27,7 @@ wikipedia-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

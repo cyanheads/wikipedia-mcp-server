@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/wikipedia-mcp-server",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Search Wikipedia articles, read summaries and full text, target sections, list an article's cited references, find nearby pages, and list language editions via MCP. STDIO or Streamable HTTP.",
   "mcpName": "io.github.cyanheads/wikipedia-mcp-server",
   "type": "module",
