@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-11-11 15:59:49
+Generated on: 2026-11-28 03:10:40
 
 ```text
 wikipedia-mcp-server/
@@ -160,15 +160,22 @@ wikipedia-mcp-server/
 │   │       │   ├── wikipedia-search-articles.tool.ts
 │   │       │   └── wikipedia-search-nearby.tool.ts
 │   │       └── utils/
-│   │           └── escape-markdown.ts
+│   │           ├── escape-markdown.ts
+│   │           └── script-variant.ts
 │   ├── services/
 │   │   └── wikipedia/
+│   │       ├── mathml.ts
 │   │       ├── text-blocks.ts
+│   │       ├── text-characters.ts
 │   │       ├── types.ts
 │   │       └── wikipedia-service.ts
 │   └── index.ts
 ├── tests/
 │   ├── fixtures/
+│   │   ├── formulas/
+│   │   │   ├── euler-identity-extract.json
+│   │   │   ├── euler-identity-s0.json
+│   │   │   └── formulas.json
 │   │   ├── lists/
 │   │   │   ├── late-show-top-ten-list-s2.json
 │   │   │   ├── mercury-summary.json
@@ -192,7 +199,8 @@ wikipedia-mcp-server/
 │   │   ├── commonmark.ts
 │   │   ├── cpu-growth.ts
 │   │   ├── list-fixtures.ts
-│   │   └── wikipedia-service-mock.ts
+│   │   ├── wikipedia-service-mock.ts
+│   │   └── zh-variants.ts
 │   ├── mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
@@ -205,13 +213,15 @@ wikipedia-mcp-server/
 │   │       │   ├── wikipedia-search-articles.tool.test.ts
 │   │       │   └── wikipedia-search-nearby.tool.test.ts
 │   │       └── utils/
-│   │           └── escape-markdown.test.ts
+│   │           ├── escape-markdown.test.ts
+│   │           └── script-variant.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
 │   │   └── agent-doc-entry.test.ts
 │   ├── services/
 │   │   └── wikipedia/
+│   │       ├── mathml.test.ts
 │   │       ├── text-blocks.test.ts
 │   │       └── wikipedia-service.test.ts
 │   └── tools/

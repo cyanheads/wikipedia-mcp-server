@@ -4,7 +4,7 @@ description: Gates and identifier chains for the wikipedia_* tools. Covers switc
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
@@ -19,6 +19,7 @@ Each call reads one edition. No tool searches several editions at once, and none
 |:--|:--|:--|
 | Title | Search results, the resolved `title` of any read, `languages[].title` from wikipedia_get_languages | Belongs to one edition. The same spelling can name a different subject elsewhere: `Gift` is the present article on en (Q184303) and the poison article on de (Q40867) |
 | Edition (`language`) | `edition_code` from wikipedia_get_languages | Simple English is `simple` |
+| Script `variant` | The edition's own list: `zh-hans`, `zh-hant`, `zh-cn`, `zh-tw` on zh, `sr-ec` and `sr-el` on sr, `uz-latn` and `uz-cyrl` on uz, or the codes an `invalid_variant` error lists. On wikipedia_get_summary, wikipedia_get_article, wikipedia_get_sections, and wikipedia_get_references | Converts the returned text only. `title` stays the stored one (`臺灣` under `zh-cn`), so it keeps chaining into other calls. Pass the edition as `language` and the script here: `language: "zh-cn"` fails. A cursor doesn't carry it, so pass it on every page. An edition without a converter, such as en, accepts none. On sr, wikipedia_get_summary's extract can come back in either script whatever `variant` asks for; read section 0 with wikipedia_get_article for converted text |
 | `section_index` | `index` from wikipedia_get_sections, or the `(section_index: N)` labels on an outlined full read | Not the `number` column. On `Seine`, index 10 is section number "6" |
 | QID (`wikibase_item`) | wikipedia_get_summary, search results, and nearby results, each when present | The same across editions (`Seine` is Q1471 on en, fr, and simple). Output only: as a title it fails `not_found`, and as a query it matches nothing |
 | Coordinates | `latitude`/`longitude` on wikipedia_get_summary | Geotags belong to each edition's article. `Seine` has them on en but not on fr |
@@ -33,7 +34,7 @@ Each call reads one edition. No tool searches several editions at once, and none
 
 Confirm your pick with wikipedia_get_summary.
 
-**Treat "section N" as a number, not an index.** When a user or a source names "section 6" or "§4.1", find the row whose `number` matches in wikipedia_get_sections and pass that row's `index`.
+**Treat "section N" as a number, not an index.** When a user or a source names "section 6" or "§4.1", find the row whose `number` matches in wikipedia_get_sections and pass that row's `index`. A number the list lacks is a heading transcluded from another page, which has no `index` of its own and is left out with a count notice: it is read through the listed row above it. On `New Glenn`, "6.1.1" is missing and its text sits inside the row for 6.1 (index 15).
 
 **Run these checks before reporting something absent:**
 - *From Wikipedia:* a `not_found` on a guessed title only means that title doesn't exist, so search next. Then search the edition of the subject's own language, because coverage differs by edition. `Place de la Mairie (Rennes)` has a fr article but no en one, and an en search for it returns only other pages, such as `Rennes` and `Hôtel de Ville, Rennes`.
@@ -41,7 +42,7 @@ Confirm your pick with wikipedia_get_summary.
 - *From an article:* a full read leaves out infoboxes, data tables, and some lists. On `Seine`, the full read has no infobox (its length and basin size are only in section 0), and the "In art" section read lists 27 artists where the full read lists none. Read the section before saying the article doesn't state something, and read section 0 for the infobox.
 - *Near a point:* geotags differ by edition. Within 500 m of central Rennes, fr returns more than twice as many geotagged articles as en. Search the local edition before calling an area thin.
 
-**Don't attribute a claim to a source until you have matched it.** Section and full reads drop the reference markers, and a "References" section reads as its heading alone. wikipedia_get_references lists the footnotes the article cites, with citation text, `urls`, and `dois`, in pages of whole footnotes: follow `next_cursor` with the same title and language until it is absent. A short citation such as "Galinsky 2012, pp. 75–76" carries `work_ids`, and `works` on that page holds the full citation. Bibliography entries no footnote points to are not listed, so read that section with wikipedia_get_article. The tool doesn't say which passage cites which source, so match the claim to an entry by its content, and check that its `revision_id` equals the revision of the text you quoted.
+**Don't attribute a claim to a source until you have matched it.** Section and full reads drop the reference markers, and a "References" section reads as its heading alone. wikipedia_get_references lists the footnotes the article cites, with citation text, `urls`, and `dois`, in pages of `limit` whole footnotes (25 by default, at most 500): follow `next_cursor` with the same title and language until it is absent, or pass a `limit` up to `total_references` (at most 500) to read the list in as few pages as it allows. A short citation such as "Galinsky 2012, pp. 75–76" carries `work_ids`, and `works` on that page holds the full citation. Bibliography entries no footnote points to are not listed, so read that section with wikipedia_get_article. The tool doesn't say which passage cites which source, so match the claim to an entry by its content, and check that its `revision_id` equals the revision of the text you quoted.
 
 **Don't report `totalCount` as the number of articles on a topic.** It counts full-text matches: a search for `Mercury` reports tens of thousands.
 
