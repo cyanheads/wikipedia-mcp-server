@@ -11,11 +11,18 @@ import {
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
 import {
+  checkVariant,
+  unknownEditionFailure,
+  variantInput,
+  variantOutput,
+} from '@/mcp-server/tools/utils/script-variant.js';
+import {
   getWikipediaService,
   isBlankTitle,
   isInvalidTitle,
   isMalformedLanguage,
-  REFERENCES_PAGE_MAX_BYTES,
+  PAGE_DEFAULT_LIMIT,
+  PAGE_MAX_LIMIT,
   referencesContinuation,
   referencesCursor,
 } from '@/services/wikipedia/wikipedia-service.js';
@@ -113,6 +120,7 @@ const OutputSchema = z.object({
     .describe(
       'Pass unchanged as cursor with the same title and language for the next page. Absent on the last page.',
     ),
+  variant: variantOutput,
 });
 
 type ReferencesOutput = z.infer<typeof OutputSchema>;
@@ -120,7 +128,7 @@ type ReferencesOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetReferences = tool('wikipedia_get_references', {
   title: 'Get Wikipedia References',
   description:
-    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they name, each once. Pages hold whole footnotes within 40,000 UTF-8 bytes on both surfaces; follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed; the revision_id and url cite the article read.',
+    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed; the revision_id and url cite the article read.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -132,20 +140,34 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       .string()
       .optional()
       .describe(
-        'Opaque next_cursor from the previous page. Keep title and language unchanged. Empty means the first page.',
+        'Opaque next_cursor from the previous page. Keep title and language unchanged. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.',
+      ),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .default(PAGE_DEFAULT_LIMIT)
+      .describe(
+        `Footnotes per page (default ${PAGE_DEFAULT_LIMIT}). Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
     language: z
       .string()
       .default('en')
       .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    variant: variantInput,
   }),
   output: OutputSchema,
 
   enrichment: {
+    totalCount: z
+      .number()
+      .describe('Footnotes in the article across every reference list — total_references.'),
     notice: z
       .string()
       .optional()
-      .describe('Where to look instead when the article has no footnotes.'),
+      .describe(
+        'Where to look instead when the article has no footnotes, or that limit was clamped.',
+      ),
   },
 
   errors: [
@@ -168,6 +190,12 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
+    },
+    {
+      reason: 'invalid_variant',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
     },
     {
       reason: 'invalid_cursor',
@@ -200,11 +228,8 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       );
     }
     if (await svc.isUnknownEdition(language, ctx)) {
-      throw ctx.fail(
-        'invalid_language',
-        `Language edition "${language}" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".`,
-        { language },
-      );
+      const failure = await unknownEditionFailure(svc, language, ctx);
+      throw ctx.fail('invalid_language', failure.message, failure.data);
     }
     if (isBlankTitle(input.title)) {
       throw ctx.fail(
@@ -224,15 +249,20 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
         { title: input.title },
       );
     }
+    // A cursor carries no variant: each page converts by its own call's.
+    const check = await checkVariant(svc, language, input.variant, ctx);
+    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+    const { variant } = check;
 
     ctx.log.info('Fetching references', {
       title: input.title,
       language,
+      variant,
       offset: continuation?.offset ?? 0,
     });
     let result: Awaited<ReturnType<typeof svc.getReferences>>;
     try {
-      result = await svc.getReferences(input.title, language, ctx, continuation);
+      result = await svc.getReferences(input.title, language, ctx, continuation, variant);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
@@ -245,80 +275,49 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
     }
 
     const offset = continuation?.offset ?? 0;
+    const limit = Math.min(input.limit, PAGE_MAX_LIMIT);
     const total = result.references.length;
-    const page = (count: number): ReferencesOutput => {
-      const references = result.references.slice(offset, offset + count);
-      const workIds = new Set(references.flatMap((entry) => entry.work_ids ?? []));
-      const next = offset + count;
-      return {
-        title: result.title,
-        pageid: result.pageid,
-        url: result.url,
-        revision_id: String(result.revisionId),
-        ...(result.redirect?.redirected_from && {
-          redirected_from: result.redirect.redirected_from,
-        }),
-        ...(result.redirect?.redirect_section && {
-          redirect_section: result.redirect.redirect_section,
-        }),
-        total_references: total,
-        references,
-        works: [...workIds].flatMap((id) => result.works.get(id) ?? []),
-        ...(next < total && {
-          next_cursor: referencesCursor(input.title, language, result.revisionId, next),
-        }),
-      };
-    };
+    const references = result.references.slice(offset, offset + limit);
+    const workIds = new Set(references.flatMap((entry) => entry.work_ids ?? []));
+    const next = offset + references.length;
 
-    if (total === 0) {
-      ctx.enrich.notice(NO_REFERENCES_NOTICE);
-      return page(0);
-    }
+    // `notice` is last-wins, so every condition that has something to say contributes a segment.
+    const notices: string[] = [];
+    if (input.limit > limit)
+      notices.push(`Requested limit ${input.limit} was clamped to ${limit} footnotes per page.`);
+    if (total === 0) notices.push(NO_REFERENCES_NOTICE);
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
+    ctx.enrich.total(total);
 
-    const output = page(pageSize(total - offset, (count) => fits(page(count))));
     ctx.log.info('References fetched', {
       title: result.title,
       total,
-      returned: output.references.length,
+      returned: references.length,
     });
-    return output;
+    return {
+      title: result.title,
+      pageid: result.pageid,
+      url: result.url,
+      revision_id: String(result.revisionId),
+      ...(result.redirect?.redirected_from && {
+        redirected_from: result.redirect.redirected_from,
+      }),
+      ...(result.redirect?.redirect_section && {
+        redirect_section: result.redirect.redirect_section,
+      }),
+      total_references: total,
+      references,
+      works: [...workIds].flatMap((id) => result.works.get(id) ?? []),
+      ...(next < total && {
+        next_cursor: referencesCursor(input.title, language, result.revisionId, next, limit),
+      }),
+      ...(variant && { variant }),
+    };
   },
 
   // Upstream text is escaped on the way into the markdown; structuredContent keeps it raw.
   format: (result) => [{ type: 'text', text: formatReferences(result) }],
 });
-
-/** Whether a page fits {@link REFERENCES_PAGE_MAX_BYTES} on both the JSON and the Markdown surface. */
-function fits(page: ReferencesOutput): boolean {
-  return (
-    Buffer.byteLength(JSON.stringify(page)) <= REFERENCES_PAGE_MAX_BYTES &&
-    Buffer.byteLength(formatReferences(page)) <= REFERENCES_PAGE_MAX_BYTES
-  );
-}
-
-/**
- * The most whole footnotes, of `remaining`, a page holds — at least one, so an oversized footnote
- * comes back alone rather than blocking the walk. Grows the count by doubling, then bisects the last
- * step, so each page is measured a logarithmic number of times rather than once per footnote.
- */
-function pageSize(remaining: number, fitsCount: (count: number) => boolean): number {
-  let good = 1;
-  let bad: number | undefined;
-  for (let count = 2; good < remaining; count *= 2) {
-    const candidate = Math.min(count, remaining);
-    if (!fitsCount(candidate)) {
-      bad = candidate;
-      break;
-    }
-    good = candidate;
-  }
-  while (bad !== undefined && bad - good > 1) {
-    const middle = Math.floor((good + bad) / 2);
-    if (fitsCount(middle)) good = middle;
-    else bad = middle;
-  }
-  return good;
-}
 
 /**
  * A footnote or work as a list item: heading line, indented text, then one line per link or id. Each
@@ -346,7 +345,7 @@ function citationItem(
   return lines;
 }
 
-/** The Markdown twin of a references page, measured against the page budget as well as rendered. */
+/** The Markdown twin of a references page. */
 function formatReferences(result: ReferencesOutput): string {
   const lines = [`# ${escapeMarkdown(result.title)}`];
   lines.push(
@@ -354,6 +353,7 @@ function formatReferences(result: ReferencesOutput): string {
       (result.pageid != null ? ` | **Page ID:** ${result.pageid}` : ''),
   );
   if (result.url) lines.push(`**URL:** ${urlLink(result.url)}`);
+  if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
   if (result.redirected_from)
     lines.push(`**Redirected from:** ${escapeMarkdown(result.redirected_from)}`);
   if (result.redirect_section)

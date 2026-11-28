@@ -10,10 +10,15 @@ import { getServerConfig } from '@/config/server-config.js';
 import {
   escapeMarkdown,
   escapeMarkdownOutsideBlocks,
-  formatTablePage,
   quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
+import {
+  checkVariant,
+  unknownEditionFailure,
+  variantInput,
+  variantOutput,
+} from '@/mcp-server/tools/utils/script-variant.js';
 import {
   articleTableRead,
   getWikipediaService,
@@ -21,9 +26,12 @@ import {
   isInvalidTitle,
   isMalformedLanguage,
   LEAD_SECTION_TITLE,
+  PAGE_DEFAULT_LIMIT,
+  PAGE_MAX_LIMIT,
   redirectInfo,
   splitArticleIntoSections,
   tocLineToPlainText,
+  tocSectionIndex,
 } from '@/services/wikipedia/wikipedia-service.js';
 
 /** The notice every read of a disambiguation page carries, full or section. */
@@ -33,7 +41,7 @@ const DISAMBIGUATION_NOTICE =
 export const wikipediaGetArticle = tool('wikipedia_get_article', {
   title: 'Get Wikipedia Article',
   description:
-    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read instead of the full text. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render formulas as their TeX, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders data tables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; a table too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table in complete row pages whose table text fits within 40,000 UTF-8 bytes on both surfaces. Follow next_cursor as cursor with the same inputs to continue at the pinned revision; caption/header/delimiter appear once. An indivisible oversized row or first-page caption/header is returned alone with oversized_row: true. The full-article path carries no data tables or infoboxes, so read the section for those. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the full-article path drops them, so read the section for those lists. Page furniture is omitted as well — maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Every read returns the canonical article URL and the ID of the revision it was read from, for citation; a full read also returns that revision\'s timestamp. Redirect pages are followed automatically, and the citation fields name the target article.',
+    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read instead of the full text. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders data tables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; a table too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. The full-article path carries no data tables or infoboxes, so read the section for those. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the full-article path drops them, so read the section for those lists. Page furniture is omitted as well — maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Every read returns the canonical article URL and the ID of the revision it was read from, for citation; a full read also returns that revision\'s timestamp. Redirect pages are followed automatically, and the citation fields name the target article.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -61,12 +69,21 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'Opaque next_cursor from the previous table page. Keep title, language, section_index and table_index unchanged. Empty means the first page.',
+        'Opaque next_cursor from the previous table page. Keep title, language, section_index and table_index unchanged. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.',
+      ),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe(
+        `Rows per page of a table read (default ${PAGE_DEFAULT_LIMIT}), counted from row_offset; the header row is row 0 of the first page. Requires table_index. Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
     language: z
       .string()
       .default('en')
       .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    variant: variantInput,
   }),
   output: z.object({
     table_index: z.number().optional().describe('Selected table ordinal, for table reads only.'),
@@ -78,20 +95,27 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .number()
       .optional()
       .describe('Total rendered rows, including the first header row.'),
-    row_offset: z.number().optional().describe('Zero-based first row position in this page.'),
-    rows_returned: z.number().optional().describe('Number of complete rows returned in this page.'),
-    table_continued: z.boolean().optional().describe('True for a headerless continuation page.'),
+    row_offset: z
+      .number()
+      .optional()
+      .describe('Zero-based position of the first row this page counts.'),
+    rows_returned: z
+      .number()
+      .optional()
+      .describe(
+        'Complete rows this page counts toward limit; the header row a continuation page repeats is not one of them.',
+      ),
+    table_continued: z
+      .boolean()
+      .optional()
+      .describe(
+        'True on pages after the first, which carry no caption; a wikitable continuation page repeats the header row and delimiter above its rows.',
+      ),
     next_cursor: z
       .string()
       .optional()
       .describe(
         'Pass unchanged as cursor with the same table request to read the pinned revision. Absent on the final page.',
-      ),
-    oversized_row: z
-      .boolean()
-      .optional()
-      .describe(
-        'True when an indivisible row or first-page caption/header exceeds the 40,000-byte table-text budget and is returned alone.',
       ),
     redirected_from: z
       .string()
@@ -111,7 +135,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     content: z
       .string()
       .describe(
-        'Plain-text article content. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Section reads also carry data tables as | cell | cell | rows with a | --- | row under the header. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus a pointer to the targeted-read path.',
+        'Plain-text article content. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Formulas read as linear text in that notation (TeX on a wiki that still serves it), with a/b for a fraction (set apart by a space from what it multiplies: 1/2 (a + b)), √(…) for a root, and parentheses grouping a numerator, denominator, or script of more than one part (x = (−b ± √(b² − 4ac))/(2a)); a display formula stands on a line of its own, as does each row of a displayed system of equations, and an inline formula stays in its sentence. Section reads also carry data tables as | cell | cell | rows with a | --- | row under the header. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus a pointer to the targeted-read path.',
       ),
     section_title: z
       .string()
@@ -162,6 +186,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         'ISO 8601 timestamp of that revision, for dating the content. Full-article reads only; a section read carries none.',
       ),
     language: z.string().describe('Language edition queried.'),
+    variant: variantOutput,
   }),
 
   enrichment: {
@@ -169,7 +194,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'Disambiguation-page guidance, redirect guidance, or disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable.',
+        'Disambiguation-page guidance, redirect guidance, disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable, or that a table read clamped limit.',
       ),
   },
   enrichmentTrailer: {
@@ -181,7 +206,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     {
       reason: 'invalid_table',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A table selector is unavailable or section_index/table_index is missing for a table read.',
+      when: 'A table selector is unavailable, or section_index/table_index is missing for a table read, a cursor, or a limit.',
       recovery: 'Provide section_index and a table_index within the available table count.',
       thrownBy: 'service',
     },
@@ -228,6 +253,12 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
+    {
+      reason: 'invalid_variant',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
+    },
   ],
 
   async handler(input, ctx) {
@@ -239,6 +270,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       input.section_index,
       input.table_index,
       input.cursor,
+      input.limit,
       ctx,
     );
 
@@ -254,11 +286,8 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     // Reject a code that names no Wikipedia edition, checked against the live sitematrix registry
     // (skipped when a single-instance base-URL override is set — that host may serve any editions).
     if (await svc.isUnknownEdition(language, ctx)) {
-      throw ctx.fail(
-        'invalid_language',
-        `Language edition "${language}" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".`,
-        { language },
-      );
+      const failure = await unknownEditionFailure(svc, language, ctx);
+      throw ctx.fail('invalid_language', failure.message, failure.data);
     }
 
     // Reject a blank/whitespace-only title before any fetch — once, ahead of the section/full
@@ -285,6 +314,12 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       );
     }
 
+    // Last of the checks and before any read: every read below converts by this one variant, the
+    // handler's own table-of-contents lookup included. A cursor carries none of its own.
+    const check = await checkVariant(svc, language, input.variant, ctx);
+    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+    const { variant } = check;
+
     // Bounds on section_index live on the schema, so they advertise themselves in inputSchema and
     // a negative or fractional value is rejected before the handler runs. Index 0 is the lead,
     // which the parser renders like any other section.
@@ -294,12 +329,18 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         title: input.title,
         sectionIndex: input.section_index,
         language,
+        variant,
       });
       let result: Awaited<ReturnType<typeof svc.getArticleSection>>;
       try {
-        result = tableRead
-          ? await svc.getArticleSection(input.title, input.section_index, language, ctx, tableRead)
-          : await svc.getArticleSection(input.title, input.section_index, language, ctx);
+        result = await svc.getArticleSection(
+          input.title,
+          input.section_index,
+          language,
+          ctx,
+          tableRead,
+          variant,
+        );
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
           throw ctx.fail('not_found', err.message, {
@@ -315,11 +356,18 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         sectionTitle: result.sectionTitle,
         contentLength: result.content.length,
       });
-      if (result.disambiguation) ctx.enrich.notice(DISAMBIGUATION_NOTICE);
+      // `notice` is last-wins, so every condition that has something to say contributes a segment.
+      const notices: string[] = [];
+      if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
       else if (result.disambiguation === undefined)
-        ctx.enrich.notice(
+        notices.push(
           'Whether this page is a disambiguation page could not be checked because the optional page-property lookup was unavailable. Call wikipedia_get_summary to check its page_type.',
         );
+      if (tableRead && input.limit !== undefined && input.limit > tableRead.limit)
+        notices.push(
+          `Requested limit ${input.limit} was clamped to ${tableRead.limit} rows per page.`,
+        );
+      if (notices.length) ctx.enrich.notice(notices.join(' '));
       return {
         title: result.title,
         pageid: result.pageid,
@@ -336,14 +384,15 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         url: result.url,
         revision_id: result.revisionId,
         language,
+        ...(variant && { variant }),
       };
     }
 
     // Full-article path
-    ctx.log.info('Fetching full article', { title: input.title, language });
+    ctx.log.info('Fetching full article', { title: input.title, language, variant });
     let result: Awaited<ReturnType<typeof svc.getArticleFull>>;
     try {
-      result = await svc.getArticleFull(input.title, language, ctx);
+      result = await svc.getArticleFull(input.title, language, ctx, variant);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
@@ -386,8 +435,11 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       notice: () => reCallNotice,
     });
 
+    // In the read's variant, so its lines match the converted headings the outline names.
     const needsToc = overflow.kind === 'outline' || Boolean(result.redirect?.redirect_section);
-    const toc = needsToc ? await svc.getArticleToc(result.title, language, ctx) : undefined;
+    const toc = needsToc
+      ? await svc.getArticleToc(result.title, language, ctx, variant)
+      : undefined;
     const redirect = result.redirects ? redirectInfo(result.redirects, toc) : result.redirect;
     const notices: string[] = [];
     if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
@@ -441,16 +493,8 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
           continue;
         }
         const matches = tocHeadings.get(heading);
-        const rawIndex = matches?.length === 1 ? matches[0] : undefined;
-        const index = rawIndex?.trim() ? Number(rawIndex) : undefined;
-        if (
-          seen.get(heading) === 1 &&
-          index !== undefined &&
-          Number.isSafeInteger(index) &&
-          String(index) === rawIndex &&
-          index > 0
-        )
-          indices.set(name, index);
+        const index = matches?.length === 1 ? tocSectionIndex(matches[0]) : undefined;
+        if (seen.get(heading) === 1 && index !== undefined && index > 0) indices.set(name, index);
       }
       const content = [
         `Full article outlined — ${originalLength} characters across ${overflow.sections.length} sections (largest first):`,
@@ -473,6 +517,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         sections_suggested: true,
         ...citation,
         language,
+        ...(variant && { variant }),
       };
     }
 
@@ -485,6 +530,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       truncated: false,
       ...citation,
       language,
+      ...(variant && { variant }),
     };
   },
 
@@ -496,6 +542,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       `**Type:** ${result.content_type} | **Language:** ${result.language}` +
         (result.pageid != null ? ` | **Page ID:** ${result.pageid}` : ''),
     );
+    if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
     if (result.page_type) lines.push(`**Page type:** ${result.page_type}`);
     if (result.section_title) lines.push(`**Section:** ${escapeMarkdown(result.section_title)}`);
     if (result.redirected_from)
@@ -514,10 +561,6 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     if (result.table_continued !== undefined)
       lines.push(`**Table continued:** ${result.table_continued}`);
     if (result.next_cursor) lines.push(`**Next cursor:** ${result.next_cursor}`);
-    if (result.oversized_row !== undefined)
-      lines.push(
-        `**Oversized row:** ${result.oversized_row} — an indivisible row or caption/header is returned alone above the 40,000-byte table-text budget.`,
-      );
     // Overflow disclosure — render each field on its own presence, never as mutually-exclusive
     // branches, so format-parity's all-fields-populated sample renders every field.
     if (result.truncated) {
@@ -534,12 +577,9 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     lines.push('');
     // Prose escapes like every other upstream string; a fenced code block and a table row's
     // delimiters are the renderer's own syntax and pass through. The outline the overflow path writes
-    // rides in `content` too, so its bullets escape with the section names they carry.
-    lines.push(
-      result.table_index !== undefined
-        ? formatTablePage(result.content, result.table_continued === true)
-        : escapeMarkdownOutsideBlocks(result.content),
-    );
+    // rides in `content` too, so its bullets escape with the section names they carry. A continuation
+    // page of a wikitable repeats the header row and delimiter, so it renders as a table on its own.
+    lines.push(escapeMarkdownOutsideBlocks(result.content));
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

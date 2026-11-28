@@ -8,7 +8,7 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { logger } from '@cyanheads/mcp-ts-core/utils';
+import { decodeCursor, encodeCursor, logger } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { escapeMarkdownOutsideBlocks } from '@/mcp-server/tools/utils/escape-markdown.js';
 import {
@@ -28,16 +28,20 @@ import {
   LEAD_SECTION_TITLE,
   parseSiteMatrix,
   redirectInfo,
+  referencesContinuation,
   resolvesWithoutRedirect,
+  type ScriptVariant,
   SEARCH_MAX_LIMIT,
   SEARCH_RESULT_WINDOW,
   splitArticleIntoSections,
   tocLineToPlainText,
+  tocSectionIndex,
   WikipediaService,
 } from '@/services/wikipedia/wikipedia-service.js';
 import { readBackText } from '../../helpers/commonmark.js';
 import { expectLinearGrowth } from '../../helpers/cpu-growth.js';
 import { listFixture, mercurySummary } from '../../helpers/list-fixtures.js';
+import { ZH_VARIANTS } from '../../helpers/zh-variants.js';
 
 /**
  * `apiGet` is the private fetch seam every public method funnels through. Spying on it needs the
@@ -696,6 +700,1060 @@ describe('WikipediaService edition index — caller cancellation during a cold b
     // The next caller builds the index rather than finding the offline set armed for 60 s.
     expect(await svc.isUnknownEdition('gsw', createMockContext())).toBe(false);
     expect(requests).toHaveLength(1);
+  });
+});
+
+describe('WikipediaService — script variants on converting editions (#88)', () => {
+  const ZH_ORIGIN = 'https://zh.wikipedia.org';
+  const VARIANT_EDITION_INDEX: EditionIndex = {
+    hosts: { ...TEST_EDITION_INDEX.hosts, zh: ZH_ORIGIN, sr: 'https://sr.wikipedia.org' },
+    fetchedAt: TEST_EDITION_INDEX.fetchedAt,
+  };
+
+  /** A code that already passed `resolveVariant`, as a tool handler holds one. */
+  const ZH_CN = 'zh-cn' as ScriptVariant;
+
+  function initVariantService(baseUrl?: string, storage: StorageService = mockStorage) {
+    initWikipediaService(mockConfig, storage, TEST_USER_AGENT, baseUrl);
+    const svc = getWikipediaService();
+    vi.spyOn(svc, 'fetchEditionIndex').mockResolvedValue(VARIANT_EDITION_INDEX);
+    return svc;
+  }
+
+  function upstream(routes: Parameters<typeof createFetchMock>[0]) {
+    const http = createFetchMock(routes);
+    http.install();
+    onTestFinished(() => {
+      http.restore();
+    });
+    return http;
+  }
+
+  /** A request as its path and query parameters, the shape every request pin below compares. */
+  const requestOf = (request: Request) => {
+    const url = new URL(request.url);
+    return { path: url.pathname, ...Object.fromEntries(url.searchParams) };
+  };
+
+  /** Whether a request asked upstream for the zh-cn conversion, on the Action API or REST. */
+  const asksZhCn = (request: Request) =>
+    new URL(request.url).searchParams.get('variant') === 'zh-cn' ||
+    request.headers.get('accept-language') === 'zh-cn';
+
+  /** `meta=siteinfo&siprop=general` on zh, trimmed to the fields beside `variants` that matter. */
+  const ZH_SITEINFO = {
+    batchcomplete: true,
+    query: {
+      general: {
+        lang: 'zh',
+        langconversion: true,
+        variants: [
+          { code: 'zh', name: '不转换' },
+          { code: 'zh-hans', name: '简体' },
+          { code: 'zh-hant', name: '繁體' },
+          { code: 'zh-cn', name: '大陆简体' },
+          { code: 'zh-hk', name: '香港繁體' },
+          { code: 'zh-mo', name: '澳門繁體' },
+          { code: 'zh-my', name: '大马简体' },
+          { code: 'zh-sg', name: '新加坡简体' },
+          { code: 'zh-tw', name: '臺灣正體' },
+        ],
+      },
+    },
+  };
+
+  /** en's `siprop=general` has no `variants` key at all. */
+  const EN_SITEINFO = {
+    batchcomplete: true,
+    query: { general: { lang: 'en', langconversion: true } },
+  };
+
+  const TAIWAN_REVISION = 95743377;
+  const TAIWAN_URL = 'https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3';
+  const TAIWAN_REDIRECTS = [{ from: '台灣', to: '臺灣' }];
+
+  /**
+   * `prop=tocdata` rows of `臺灣` (rev 95743377), trimmed from a live capture. Under zh-cn only the
+   * `line`s convert; `index`, `number`, `hLevel`, and `anchor` are the stored ones.
+   */
+  const taiwanToc = (lines: readonly [string, string, string, string]) => ({
+    title: '臺灣',
+    pageid: 690,
+    revid: TAIWAN_REVISION,
+    redirects: TAIWAN_REDIRECTS,
+    tocdata: {
+      sections: [
+        { tocLevel: 1, hLevel: 2, line: lines[0], number: '1', index: '1', anchor: '名稱由來' },
+        { tocLevel: 2, hLevel: 3, line: lines[1], number: '1.1', index: '2', anchor: '別稱' },
+        {
+          tocLevel: 2,
+          hLevel: 3,
+          line: lines[2],
+          number: '1.2',
+          index: '3',
+          anchor: '「-{臺}-」與「-{台}-」',
+        },
+        { tocLevel: 2, hLevel: 3, line: lines[3], number: '2.2', index: '6', anchor: '地質水文' },
+      ],
+    },
+  });
+  const TOC_STORED = taiwanToc(['名稱由來', '別稱', '「臺」與「台」', '地質水文']);
+  const TOC_ZH_CN = taiwanToc(['名称由来', '别称', '“臺”与“台”', '地质水文']);
+  const TAIWAN_CATEGORIES = [
+    { sortkey: '', category: '台灣', hidden: false },
+    { sortkey: '', category: '太平洋島嶼', hidden: false },
+    { sortkey: '', category: 'CS1英语来源_(en)', hidden: true },
+  ];
+
+  /** The REST summary of `台灣`, stored and under `Accept-Language: zh-cn`, trimmed from captures. */
+  const taiwanRest = (extract: string, description: string) => ({
+    type: 'standard',
+    title: '臺灣',
+    pageid: 690,
+    wikibase_item: 'Q22502',
+    description,
+    extract,
+    extract_html: `<p>${extract}</p>`,
+    content_urls: { desktop: { page: TAIWAN_URL } },
+    revision: String(TAIWAN_REVISION),
+    timestamp: '2026-11-21T16:39:28Z',
+  });
+  const REST_STORED = taiwanRest(
+    '<b>臺灣</b>，是位於東亞的島嶼，西隔臺灣海峽與亚洲大陆相望。',
+    '位於西太平洋的東亞島嶼，現今中華民國的主要國土',
+  );
+  const REST_ZH_CN = taiwanRest(
+    '<b>台湾</b>，是位于东亚的岛屿，西隔台湾海峡与亚洲大陆相望。',
+    '位于西太平洋的东亚岛屿，现今中华民国的主要国土',
+  );
+
+  /** The `section=0` parse HTML of `臺灣`, its hatnote and first sentence, trimmed from captures. */
+  const taiwanLead = (hatnote: string, sentence: string) =>
+    `<div class="mw-content-ltr mw-parser-output" lang="zh" dir="ltr"><div role="note" class="hatnote navigation-not-searchable">${hatnote}</div><p>${sentence}</p></div>`;
+  const LEAD_STORED = taiwanLead(
+    '关于國際社會以「臺灣」代稱的國家政權，请见「<b><a href="/wiki/%E4%B8%AD%E8%8F%AF%E6%B0%91%E5%9C%8B" title="中華民國">中華民國</a></b>」。',
+    '<b>臺灣</b>，西隔<a href="/wiki/%E8%87%BA%E7%81%A3%E6%B5%B7%E5%B3%BD" title="臺灣海峽">臺灣海峽</a>與亚洲大陆相望。',
+  );
+  const LEAD_ZH_CN = taiwanLead(
+    '关于国际社会以“台湾”代称的国家政权，请见“<b><a href="/wiki/%E4%B8%AD%E8%8F%AF%E6%B0%91%E5%9C%8B" title="中华民国">中华民国</a></b>”。',
+    '<b>台湾</b>，西隔<a href="/wiki/%E8%87%BA%E7%81%A3%E6%B5%B7%E5%B3%BD" title="台湾海峡">台湾海峡</a>与亚洲大陆相望。',
+  );
+
+  /** A section-1 parse holding one wikitable, so a table read pages it. */
+  const taiwanTable = (heading: string, cells: readonly string[]) =>
+    `<div class="mw-parser-output"><h2 id="${heading}">${heading}</h2><table class="wikitable"><tr><th>${cells[0]}</th></tr>${cells
+      .slice(1)
+      .map((cell) => `<tr><td>${cell}</td></tr>`)
+      .join('')}</table></div>`;
+  const TABLE_STORED = taiwanTable('行政區劃', ['名稱', '臺北市', '新北市', '臺中市']);
+  const TABLE_ZH_CN = taiwanTable('行政区划', ['名称', '台北市', '新北市', '台中市']);
+
+  /** The full-read extract: TextExtracts converts the text and headings, never `data-mw-anchor`. */
+  const taiwanExtract = (sentence: string, headings: readonly [string, string], body: string) =>
+    `<p>${sentence}</p><h2 data-mw-anchor="名稱由來" data-mw-wikitext="">${headings[0]}</h2><h3 data-mw-anchor="別稱" data-mw-wikitext="">${headings[1]}</h3><p>${body}</p>`;
+  const EXTRACT_STORED = taiwanExtract(
+    '<b>臺灣</b>，西隔臺灣海峽與亚洲大陆相望。',
+    ['名稱由來', '別稱'],
+    '福爾摩沙。',
+  );
+  const EXTRACT_ZH_CN = taiwanExtract(
+    '<b>台湾</b>，西隔台湾海峡与亚洲大陆相望。',
+    ['名称由来', '别称'],
+    '福尔摩沙。',
+  );
+  const extractsOf = (title: string, extract: string) => ({
+    batchcomplete: true,
+    query: {
+      ...(title === '臺灣' && { redirects: TAIWAN_REDIRECTS }),
+      pages: [
+        {
+          pageid: title === '臺灣' ? 690 : 7,
+          ns: 0,
+          title,
+          extract,
+          fullurl: articleUrl(ZH_ORIGIN, title),
+          revisions: [{ revid: TAIWAN_REVISION, timestamp: '2026-11-21T16:39:28Z' }],
+        },
+      ],
+    },
+  });
+
+  /** A page whose `prop=tocdata` has no rows, so `getSections` falls back to the full-read extract. */
+  const NO_TOC_TITLE = '無目錄';
+
+  /** Two footnotes of `珍珠奶茶` (rev 95384724), stored and under zh-cn, from a full-parse capture. */
+  const BUBBLE_TEA_REVISION = 95384724;
+  const bubbleTeaRefs = (texts: readonly [string, string]) =>
+    `<div class="mw-parser-output"><p>珍珠奶茶<sup id="cite_ref-1" class="reference"><a href="#cite_note-1">[1]</a></sup><sup id="cite_ref-2" class="reference"><a href="#cite_note-2">[2]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="mw-cite-backlink"><a href="#cite_ref-1">^</a></span> <span class="reference-text">${texts[0]}</span></li><li id="cite_note-2"><span class="mw-cite-backlink"><a href="#cite_ref-2">^</a></span> <span class="reference-text">${texts[1]}</span></li></ol></div>`;
+  const REFS_STORED = bubbleTeaRefs([
+    '吳德亮. 珍奶效應另一章　兩大龍頭爭奪發明權. 新台灣新聞週刊. 2004-09-30.',
+    '賴俊廷. 十花堂 茶飲連鎖業新悍將. 經濟日報. 2011-12-17.',
+  ]);
+  const REFS_ZH_CN = bubbleTeaRefs([
+    '吴德亮. 珍奶效應另一章　兩大龍頭爭奪發明權. 新台湾新闻周刊. 2004-09-30.',
+    '赖俊廷. 十花堂 茶飲連鎖業新悍將. 经济日报. 2011-12-17.',
+  ]);
+
+  /**
+   * zh upstream for every read path below: each answer is the converted fixture when the request
+   * asked for zh-cn and the stored one otherwise, so converted text in a result proves the variant
+   * reached the wire. An unexpected request fails the test.
+   */
+  function serveZh(request: Request): Response {
+    const url = new URL(request.url);
+    const params = url.searchParams;
+    const zhCn = asksZhCn(request);
+    const pick = <T>(stored: T, converted: T) => (zhCn ? converted : stored);
+    if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
+      return Response.json(pick(REST_STORED, REST_ZH_CN));
+    }
+    if (params.get('meta') === 'siteinfo') return Response.json(ZH_SITEINFO);
+    const page = params.get('page') ?? params.get('titles');
+    switch (`${params.get('action')} ${params.get('prop')}`) {
+      case 'parse tocdata':
+        return Response.json({ parse: pick(TOC_STORED, TOC_ZH_CN) });
+      case 'parse tocdata|categories|properties':
+        return Response.json({
+          parse:
+            page === NO_TOC_TITLE
+              ? { title: NO_TOC_TITLE, pageid: 7, tocdata: { sections: [] }, categories: [] }
+              : { ...pick(TOC_STORED, TOC_ZH_CN), categories: TAIWAN_CATEGORIES, properties: {} },
+        });
+      case 'parse text|revid': {
+        if (page === '珍珠奶茶' || params.get('oldid') === String(BUBBLE_TEA_REVISION)) {
+          return Response.json({
+            parse: {
+              title: '珍珠奶茶',
+              pageid: 39746,
+              revid: BUBBLE_TEA_REVISION,
+              text: pick(REFS_STORED, REFS_ZH_CN),
+            },
+          });
+        }
+        const text =
+          params.get('section') === '0'
+            ? pick(LEAD_STORED, LEAD_ZH_CN)
+            : pick(TABLE_STORED, TABLE_ZH_CN);
+        return Response.json({
+          parse: {
+            title: '臺灣',
+            pageid: 690,
+            revid: TAIWAN_REVISION,
+            redirects: TAIWAN_REDIRECTS,
+            text,
+          },
+        });
+      }
+      case 'query extracts|info|revisions|pageprops':
+        return Response.json(
+          page === NO_TOC_TITLE
+            ? extractsOf(NO_TOC_TITLE, pick(EXTRACT_STORED, EXTRACT_ZH_CN))
+            : extractsOf('臺灣', pick(EXTRACT_STORED, EXTRACT_ZH_CN)),
+        );
+      case 'query pageprops':
+        return Response.json({ query: { pages: [{ pageid: 690, ns: 0, title: '臺灣' }] } });
+    }
+    throw new Error(`Unexpected request in the #88 fixture: ${request.url}`);
+  }
+
+  const API = '/w/api.php';
+  const ACTION = { path: API, format: 'json', formatversion: '2' };
+  const PARSE_TEXT = {
+    ...ACTION,
+    action: 'parse',
+    prop: 'text|revid',
+    disableeditsection: 'true',
+    disabletoc: 'true',
+    disablelimitreport: 'true',
+    redirects: 'true',
+  };
+  const DISAMBIGUATION_LOOKUP = {
+    ...ACTION,
+    action: 'query',
+    titles: '台灣',
+    prop: 'pageprops',
+    ppprop: 'disambiguation',
+    redirects: 'true',
+  };
+  const fullRead = (titles: string) => ({
+    ...ACTION,
+    action: 'query',
+    titles,
+    prop: 'extracts|info|revisions|pageprops',
+    inprop: 'url',
+    rvprop: 'ids|timestamp',
+    ppprop: 'disambiguation',
+    redirects: 'true',
+  });
+  const sectionsRead = (page: string) => ({
+    ...ACTION,
+    action: 'parse',
+    page,
+    prop: 'tocdata|categories|properties',
+    redirects: 'true',
+  });
+  const tableCursor = () =>
+    encodeCursor({
+      kind: 'wikipedia_table_v1',
+      title: '台灣',
+      language: 'zh',
+      sectionIndex: 1,
+      tableIndex: 1,
+      revisionId: TAIWAN_REVISION,
+      offset: 2,
+      limit: 2,
+    });
+  const REFERENCES_CONTINUATION = {
+    kind: 'wikipedia_references_v1' as const,
+    title: '珍珠奶茶',
+    language: 'zh',
+    revisionId: BUBBLE_TEA_REVISION,
+    offset: 1,
+    limit: 1,
+  };
+
+  type Ctx = ReturnType<typeof createMockContext>;
+  /**
+   * Every request each read path sends, in no particular order, and whether its text converts — a
+   * converting request carries `variant` (Action API) or `Accept-Language` (REST); a text-free side
+   * lookup never does.
+   */
+  const READ_PATHS: Array<{
+    path: string;
+    read: (svc: WikipediaService, ctx: Ctx, variant?: ScriptVariant) => Promise<unknown>;
+    requests: Array<{ request: Record<string, string>; converts: boolean }>;
+  }> = [
+    {
+      path: 'summary, with its redirect lookup',
+      read: (svc, ctx, variant) => svc.getSummary('台灣', 'zh', ctx, variant),
+      requests: [
+        { request: { path: '/api/rest_v1/page/summary/%E5%8F%B0%E7%81%A3' }, converts: true },
+        {
+          request: { ...ACTION, action: 'parse', page: '台灣', prop: 'tocdata', redirects: 'true' },
+          converts: true,
+        },
+      ],
+    },
+    {
+      path: 'full read',
+      read: (svc, ctx, variant) => svc.getArticleFull('台灣', 'zh', ctx, variant),
+      requests: [{ request: fullRead('台灣'), converts: true }],
+    },
+    {
+      path: 'section read',
+      read: (svc, ctx, variant) => svc.getArticleSection('台灣', 0, 'zh', ctx, undefined, variant),
+      requests: [
+        { request: { ...PARSE_TEXT, page: '台灣', section: '0' }, converts: true },
+        { request: DISAMBIGUATION_LOOKUP, converts: false },
+      ],
+    },
+    {
+      path: 'table page',
+      read: (svc, ctx, variant) =>
+        svc.getArticleSection(
+          '台灣',
+          1,
+          'zh',
+          ctx,
+          articleTableRead('台灣', 'zh', 1, 1, undefined, 2, ctx),
+          variant,
+        ),
+      requests: [
+        { request: { ...PARSE_TEXT, page: '台灣', section: '1' }, converts: true },
+        { request: DISAMBIGUATION_LOOKUP, converts: false },
+      ],
+    },
+    {
+      path: 'table continuation',
+      read: (svc, ctx, variant) =>
+        svc.getArticleSection(
+          '台灣',
+          1,
+          'zh',
+          ctx,
+          articleTableRead('台灣', 'zh', 1, 1, tableCursor(), 2, ctx),
+          variant,
+        ),
+      requests: [
+        {
+          request: { ...PARSE_TEXT, oldid: String(TAIWAN_REVISION), section: '1' },
+          converts: true,
+        },
+        { request: DISAMBIGUATION_LOOKUP, converts: false },
+      ],
+    },
+    {
+      path: 'sections',
+      read: (svc, ctx, variant) => svc.getSections('台灣', 'zh', ctx, variant),
+      requests: [{ request: sectionsRead('台灣'), converts: true }],
+    },
+    {
+      path: 'sections fallback',
+      read: (svc, ctx, variant) => svc.getSections(NO_TOC_TITLE, 'zh', ctx, variant),
+      requests: [
+        { request: sectionsRead(NO_TOC_TITLE), converts: true },
+        { request: fullRead(NO_TOC_TITLE), converts: true },
+      ],
+    },
+    {
+      path: 'references',
+      read: (svc, ctx, variant) => svc.getReferences('珍珠奶茶', 'zh', ctx, undefined, variant),
+      requests: [{ request: { ...PARSE_TEXT, page: '珍珠奶茶' }, converts: true }],
+    },
+    {
+      path: 'references continuation',
+      read: (svc, ctx, variant) =>
+        svc.getReferences('珍珠奶茶', 'zh', ctx, REFERENCES_CONTINUATION, variant),
+      requests: [
+        { request: { ...PARSE_TEXT, oldid: String(BUBBLE_TEA_REVISION) }, converts: true },
+      ],
+    },
+    {
+      path: 'table-of-contents lookup',
+      read: (svc, ctx, variant) => svc.getArticleToc('臺灣', 'zh', ctx, variant),
+      requests: [
+        {
+          request: { ...ACTION, action: 'parse', page: '臺灣', prop: 'tocdata', redirects: 'true' },
+          converts: true,
+        },
+      ],
+    },
+  ];
+
+  describe('without variant, every read sends exactly what it sent before (characterization)', () => {
+    it.each(READ_PATHS)(
+      '$path: the same requests, no Accept-Language, no siteinfo',
+      async ({ read, requests }) => {
+        const svc = initVariantService();
+        const http = upstream([{ match: () => true, respond: serveZh }]);
+        await read(svc, createMockContext());
+
+        const sent = http.calls.map(({ request }) => requestOf(request));
+        expect(sent).toHaveLength(requests.length);
+        expect(sent).toEqual(expect.arrayContaining(requests.map(({ request }) => request)));
+        for (const { request } of http.calls) {
+          expect([...request.headers.keys()].sort()).toEqual(['accept', 'user-agent']);
+        }
+      },
+    );
+  });
+
+  describe('with a variant, each converting request carries it and the text-free lookups do not', () => {
+    it.each(READ_PATHS)('$path', async ({ read, requests }) => {
+      const svc = initVariantService();
+      const http = upstream([{ match: () => true, respond: serveZh }]);
+      await read(svc, createMockContext(), ZH_CN);
+
+      const expected = requests.map(({ request, converts }) =>
+        converts && request.path === API ? { ...request, variant: 'zh-cn' } : request,
+      );
+      const sent = http.calls.map(({ request }) => requestOf(request));
+      expect(sent).toHaveLength(expected.length);
+      expect(sent).toEqual(expect.arrayContaining(expected));
+      for (const { request } of http.calls) {
+        const rest = new URL(request.url).pathname.startsWith('/api/rest_v1/');
+        expect([...request.headers.keys()].sort()).toEqual(
+          rest ? ['accept', 'accept-language', 'user-agent'] : ['accept', 'user-agent'],
+        );
+        if (rest) expect(request.headers.get('accept-language')).toBe('zh-cn');
+      }
+    });
+  });
+
+  describe('with a variant, the text converts and every identifier stays as stored', () => {
+    function readBoth<T>(
+      read: (svc: WikipediaService, ctx: Ctx, variant?: ScriptVariant) => Promise<T>,
+    ) {
+      const svc = initVariantService();
+      upstream([{ match: () => true, respond: serveZh }]);
+      const ctx = createMockContext();
+      return Promise.all([read(svc, ctx), read(svc, ctx, ZH_CN)]);
+    }
+
+    it('summary: the extract and description convert; title, url, revision, pageid, and QID do not', async () => {
+      const [stored, converted] = await readBoth((svc, ctx, variant) =>
+        svc.getSummary('台灣', 'zh', ctx, variant),
+      );
+      expect(stored.extract).toContain('西隔臺灣海峽與亚洲大陆相望');
+      expect(converted.extract).toContain('西隔台湾海峡与亚洲大陆相望');
+      expect(converted.description).toBe('位于西太平洋的东亚岛屿，现今中华民国的主要国土');
+      const { extract: _e, description: _d, ...identifiers } = converted;
+      const { extract: _se, description: _sd, ...storedIdentifiers } = stored;
+      expect(identifiers).toEqual(storedIdentifiers);
+      expect(converted).toMatchObject({
+        title: '臺灣',
+        url: TAIWAN_URL,
+        revisionId: String(TAIWAN_REVISION),
+        redirect: { kind: 'followed', info: { redirected_from: '台灣' } },
+      });
+    });
+
+    it('summary: a redirect section names the converted heading at the stored index', async () => {
+      // A constructed alias whose redirect targets the `別稱` anchor, which stays unconverted.
+      const alias = (request: Request) => ({
+        parse: {
+          ...(asksZhCn(request) ? TOC_ZH_CN : TOC_STORED),
+          redirects: [{ from: '台灣別名', to: '臺灣', tofragment: '別稱' }],
+        },
+      });
+      const svc = initVariantService();
+      upstream([
+        {
+          match: (request) => new URL(request.url).searchParams.get('prop') === 'tocdata',
+          respond: (request) => Response.json(alias(request)),
+        },
+        { match: () => true, respond: serveZh },
+      ]);
+      const ctx = createMockContext();
+      const stored = await svc.getSummary('台灣別名', 'zh', ctx);
+      const converted = await svc.getSummary('台灣別名', 'zh', ctx, ZH_CN);
+      const info = (redirect_section: string) => ({
+        kind: 'followed',
+        info: { redirected_from: '台灣別名', redirect_section, redirect_section_index: 2 },
+      });
+      expect(stored.redirect).toEqual(info('別稱'));
+      expect(converted.redirect).toEqual(info('别称'));
+    });
+
+    it('full read: the text and its headings convert; title, revision, url, and redirect do not', async () => {
+      const [stored, converted] = await readBoth((svc, ctx, variant) =>
+        svc.getArticleFull('台灣', 'zh', ctx, variant),
+      );
+      expect(stored.content).toContain('西隔臺灣海峽與亚洲大陆相望');
+      expect(stored.content).toContain('== 名稱由來 ==');
+      expect(converted.content).toContain('西隔台湾海峡与亚洲大陆相望');
+      expect(converted.content).toContain('== 名称由来 ==');
+      expect(converted.content).toContain('=== 别称 ===');
+      expect({ ...converted, content: '' }).toEqual({ ...stored, content: '' });
+      expect(converted).toMatchObject({ title: '臺灣', url: TAIWAN_URL, revisionId: '95743377' });
+    });
+
+    it('section 0: the hatnote converts; title, section label, revision, and url do not', async () => {
+      const [stored, converted] = await readBoth((svc, ctx, variant) =>
+        svc.getArticleSection('台灣', 0, 'zh', ctx, undefined, variant),
+      );
+      expect(stored.content).toContain('关于國際社會以「臺灣」代稱的國家政權，请见「中華民國」');
+      expect(converted.content).toContain('关于国际社会以“台湾”代称的国家政权，请见“中华民国”');
+      expect(converted.content).toContain('西隔台湾海峡与亚洲大陆相望');
+      expect({ ...converted, content: '' }).toEqual({ ...stored, content: '' });
+      expect(converted).toMatchObject({
+        title: '臺灣',
+        sectionTitle: LEAD_SECTION_TITLE,
+        revisionId: '95743377',
+        url: TAIWAN_URL,
+      });
+    });
+
+    it('table pages: each page converts by its own call, and a cursor carries no variant and redeems either way', async () => {
+      const svc = initVariantService();
+      upstream([{ match: () => true, respond: serveZh }]);
+      const ctx = createMockContext();
+      const read = (cursor?: string, variant?: ScriptVariant) =>
+        svc.getArticleSection(
+          '台灣',
+          1,
+          'zh',
+          ctx,
+          articleTableRead('台灣', 'zh', 1, 1, cursor, 2, ctx),
+          variant,
+        );
+
+      const first = await read(undefined, ZH_CN);
+      const storedFirst = await read();
+      // The header row counts toward a page's limit (#85), so limit 2 is the header and one row.
+      expect(first.content).toBe('| 名称 |\n| --- |\n| 台北市 |');
+      expect(storedFirst.content).toBe('| 名稱 |\n| --- |\n| 臺北市 |');
+      const cursorOf = (page: typeof first) => page.tablePage?.next_cursor as string;
+      // The #85 cursor fields, and nothing naming a script.
+      expect(decodeCursor(cursorOf(first), ctx)).toEqual({
+        kind: 'wikipedia_table_v1',
+        title: '台灣',
+        language: 'zh',
+        sectionIndex: 1,
+        tableIndex: 1,
+        revisionId: TAIWAN_REVISION,
+        offset: 2,
+        limit: 2,
+      });
+      expect(decodeCursor(cursorOf(storedFirst), ctx)).toEqual(decodeCursor(cursorOf(first), ctx));
+      const { next_cursor: _c, ...firstPage } = first.tablePage ?? {};
+      const { next_cursor: _s, ...storedFirstPage } = storedFirst.tablePage ?? {};
+      expect(firstPage).toEqual(storedFirstPage);
+
+      // Minted under zh-cn, redeemed without it; minted without, redeemed under zh-cn.
+      const second = await read(cursorOf(first));
+      const convertedSecond = await read(cursorOf(storedFirst), ZH_CN);
+      expect(second.content).toBe('| 名稱 |\n| --- |\n| 新北市 |\n| 臺中市 |');
+      expect(convertedSecond.content).toBe('| 名称 |\n| --- |\n| 新北市 |\n| 台中市 |');
+      expect(convertedSecond.tablePage).toEqual(second.tablePage);
+      expect(second.tablePage).toEqual({
+        table_index: 1,
+        table_count: 1,
+        table_rows: 4,
+        row_offset: 2,
+        rows_returned: 2,
+        table_continued: true,
+      });
+    });
+
+    it('sections: the headings convert; every index, number, level, and category does not', async () => {
+      const [stored, converted] = await readBoth((svc, ctx, variant) =>
+        svc.getSections('台灣', 'zh', ctx, variant),
+      );
+      expect(stored.sections.map((row) => row.title)).toEqual([
+        '名稱由來',
+        '別稱',
+        '「臺」與「台」',
+        '地質水文',
+      ]);
+      expect(converted.sections.map((row) => row.title)).toEqual([
+        '名称由来',
+        '别称',
+        '“臺”与“台”',
+        '地质水文',
+      ]);
+      const position = ({ title: _t, ...row }: { title: string }) => row;
+      expect(converted.sections.map(position)).toEqual([
+        { index: 1, number: '1', level: 2 },
+        { index: 2, number: '1.1', level: 3 },
+        { index: 3, number: '1.2', level: 3 },
+        { index: 6, number: '2.2', level: 3 },
+      ]);
+      expect(converted.sections.map(position)).toEqual(stored.sections.map(position));
+      expect({ ...converted, sections: [] }).toEqual({ ...stored, sections: [] });
+      expect(converted).toMatchObject({ title: '臺灣', categories: ['台灣', '太平洋島嶼'] });
+    });
+
+    it('sections fallback: the full read behind it converts, numbered as without a variant', async () => {
+      const [stored, converted] = await readBoth((svc, ctx, variant) =>
+        svc.getSections(NO_TOC_TITLE, 'zh', ctx, variant),
+      );
+      expect(stored.sections).toEqual([
+        { index: 1, number: '1', title: '名稱由來', level: 2 },
+        { index: 2, number: '2', title: '別稱', level: 3 },
+      ]);
+      expect(converted.sections).toEqual([
+        { index: 1, number: '1', title: '名称由来', level: 2 },
+        { index: 2, number: '2', title: '别称', level: 3 },
+      ]);
+      expect({ ...converted, sections: [] }).toEqual({ ...stored, sections: [] });
+    });
+
+    it('references: footnote text converts; ids, labels, revision, and continuation offsets do not', async () => {
+      const [stored, converted] = await readBoth((svc, ctx, variant) =>
+        svc.getReferences('珍珠奶茶', 'zh', ctx, undefined, variant),
+      );
+      // The renderer folds the title's ideographic space (U+3000) to a space, variant or not.
+      expect(converted.references.map((entry) => entry.text)).toEqual([
+        '吴德亮. 珍奶效應另一章 兩大龍頭爭奪發明權. 新台湾新闻周刊. 2004-09-30.',
+        '赖俊廷. 十花堂 茶飲連鎖業新悍將. 经济日报. 2011-12-17.',
+      ]);
+      const position = ({ text: _t, ...entry }: { text: string }) => entry;
+      expect(converted.references.map(position)).toEqual([
+        { id: 'cite_note-1', label: '1' },
+        { id: 'cite_note-2', label: '2' },
+      ]);
+      expect(converted.references.map(position)).toEqual(stored.references.map(position));
+      expect({ ...converted, references: [] }).toEqual({ ...stored, references: [] });
+
+      const svc = getWikipediaService();
+      const next = await svc.getReferences(
+        '珍珠奶茶',
+        'zh',
+        createMockContext(),
+        REFERENCES_CONTINUATION,
+        ZH_CN,
+      );
+      expect(next.revisionId).toBe(BUBBLE_TEA_REVISION);
+      expect(next.references[REFERENCES_CONTINUATION.offset]?.text).toBe(
+        '赖俊廷. 十花堂 茶飲連鎖業新悍將. 经济日报. 2011-12-17.',
+      );
+    });
+
+    it('table-of-contents lookup: the lines convert; index, number, level, and anchor do not', async () => {
+      const [stored, converted] = await readBoth((svc, ctx, variant) =>
+        svc.getArticleToc('臺灣', 'zh', ctx, variant),
+      );
+      expect(converted?.tocdata?.sections?.map((row) => row.line)).toEqual(
+        TOC_ZH_CN.tocdata.sections.map((row) => row.line),
+      );
+      const position = ({ line: _l, ...row }: { line?: string }) => row;
+      expect(converted?.tocdata?.sections?.map(position)).toEqual(
+        stored?.tocdata?.sections?.map(position),
+      );
+      expect(converted?.title).toBe('臺灣');
+    });
+  });
+
+  describe('resolveVariant — the per-edition variant list', () => {
+    const isSiteinfo = (request: Request) =>
+      new URL(request.url).searchParams.get('meta') === 'siteinfo';
+    const siteinfo = (body: unknown = ZH_SITEINFO) => ({
+      match: isSiteinfo,
+      respond: () => Response.json(body),
+    });
+    const SITEINFO_REQUEST = { ...ACTION, action: 'query', meta: 'siteinfo', siprop: 'general' };
+    const SR_SITEINFO = {
+      batchcomplete: true,
+      query: {
+        general: {
+          lang: 'sr',
+          variants: [
+            { code: 'sr', name: 'Ћир./lat.' },
+            { code: 'sr-ec', name: 'Ћирилица' },
+            { code: 'sr-el', name: 'Latinica' },
+          ],
+        },
+      },
+    };
+    const hex = (text: string) => Buffer.from(text).toString('hex');
+    const storageKey = (origin: string) => `wikipedia/variants/${hex(origin)}`;
+
+    /** Storage that records each variant-list write with its TTL. */
+    function recordingStorage() {
+      const writes: Array<{ key: string; value: unknown; ttl: number | undefined }> = [];
+      const storage = {
+        get: async (key: string) => storageBacking.get(key) ?? null,
+        set: async (key: string, value: unknown, _ctx: unknown, options?: { ttl?: number }) => {
+          if (key.startsWith('wikipedia/variants/')) writes.push({ key, value, ttl: options?.ttl });
+          storageBacking.set(key, value);
+        },
+      } as unknown as StorageService;
+      return { storage, writes };
+    }
+
+    it('returns no variant, and sends no request, when none is asked for', async () => {
+      const svc = initVariantService();
+      const http = upstream([{ match: () => true, respond: serveZh }]);
+      expect(await svc.resolveVariant('zh', undefined, createMockContext())).toEqual({ ok: true });
+      expect(http.calls).toHaveLength(0);
+    });
+
+    it.each([
+      { language: 'zh', body: ZH_SITEINFO, asked: 'zh-cn', variant: 'zh-cn' },
+      { language: 'zh', body: ZH_SITEINFO, asked: 'zh-CN', variant: 'zh-cn' },
+      { language: 'zh', body: ZH_SITEINFO, asked: 'ZH-HANT', variant: 'zh-hant' },
+      { language: 'zh', body: ZH_SITEINFO, asked: 'zh', variant: 'zh' },
+      { language: 'sr', body: SR_SITEINFO, asked: 'sr-EL', variant: 'sr-el' },
+    ])(
+      'resolves $asked on $language to $variant, the list spelling, from one siteinfo request',
+      async ({ language, body, asked, variant }) => {
+        const svc = initVariantService();
+        const http = upstream([siteinfo(body)]);
+        expect(await svc.resolveVariant(language, asked, createMockContext())).toEqual({
+          ok: true,
+          variant,
+        });
+        expect(http.calls.map(({ request }) => requestOf(request))).toEqual([SITEINFO_REQUEST]);
+        expect(new URL(http.calls[0]!.request.url).origin).toBe(
+          VARIANT_EDITION_INDEX.hosts[language],
+        );
+        expect([...http.calls[0]!.request.headers.keys()].sort()).toEqual(['accept', 'user-agent']);
+      },
+    );
+
+    it('reports the edition codes for one it does not list (zh-xx on zh)', async () => {
+      const svc = initVariantService();
+      upstream([siteinfo()]);
+      expect(await svc.resolveVariant('zh', 'zh-xx', createMockContext())).toEqual({
+        ok: false,
+        variants: ZH_VARIANTS,
+      });
+    });
+
+    it('reports no codes on an edition without a converter (zh-cn on en)', async () => {
+      const svc = initVariantService();
+      upstream([siteinfo(EN_SITEINFO)]);
+      expect(await svc.resolveVariant('en', 'zh-cn', createMockContext())).toEqual({
+        ok: false,
+        variants: [],
+      });
+    });
+
+    it('caches each edition for 24 hours from the fetch, in the memo and in storage', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-11-27T00:00:00.000Z'));
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const { storage, writes } = recordingStorage();
+      const svc = initVariantService(undefined, storage);
+      const http = upstream([siteinfo()]);
+      const ctx = createMockContext();
+
+      await svc.resolveVariant('zh', 'zh-cn', ctx);
+      expect(await svc.resolveVariant('zh', 'zh-tw', ctx)).toEqual({ ok: true, variant: 'zh-tw' });
+      expect(http.calls).toHaveLength(1);
+      expect(writes).toEqual([
+        {
+          key: storageKey(ZH_ORIGIN),
+          value: { variants: ZH_VARIANTS, fetchedAt: Date.parse('2026-11-27T00:00:00.000Z') },
+          ttl: 86_400,
+        },
+      ]);
+
+      // A new process reads the stored list instead of fetching it.
+      const restarted = initVariantService(undefined, storage);
+      vi.setSystemTime(new Date('2026-11-27T23:59:59.000Z'));
+      expect(await restarted.resolveVariant('zh', 'zh-hk', ctx)).toEqual({
+        ok: true,
+        variant: 'zh-hk',
+      });
+      expect(http.calls).toHaveLength(1);
+
+      // 24 hours after the fetch, the list is read again.
+      vi.setSystemTime(new Date('2026-11-28T00:00:00.000Z'));
+      await restarted.resolveVariant('zh', 'zh-cn', ctx);
+      expect(http.calls).toHaveLength(2);
+    });
+
+    it('keys the list by edition host, so two codes of one edition share it', async () => {
+      const svc = initVariantService();
+      const http = upstream([siteinfo(EN_SITEINFO)]);
+      const ctx = createMockContext();
+      expect(await svc.resolveVariant('gsw', 'gsw-ch', ctx)).toEqual({ ok: false, variants: [] });
+      expect(await svc.resolveVariant('als', 'gsw-ch', ctx)).toEqual({ ok: false, variants: [] });
+      expect(http.calls.map(({ request }) => new URL(request.url).origin)).toEqual([
+        'https://als.wikipedia.org',
+      ]);
+    });
+
+    it('sends one lookup for concurrent callers', async () => {
+      const svc = initVariantService();
+      const http = upstream([siteinfo()]);
+      const results = await Promise.all(
+        ['zh-cn', 'zh-tw', 'zh-xx'].map((code) =>
+          svc.resolveVariant('zh', code, createMockContext()),
+        ),
+      );
+      expect(results).toEqual([
+        { ok: true, variant: 'zh-cn' },
+        { ok: true, variant: 'zh-tw' },
+        { ok: false, variants: ZH_VARIANTS },
+      ]);
+      expect(http.calls).toHaveLength(1);
+    });
+
+    it('gives each of two editions looked up at once its own list, from one request per host', async () => {
+      const svc = initVariantService();
+      const SR_ORIGIN = 'https://sr.wikipedia.org';
+      const fromHost = (origin: string) => (request: Request) =>
+        isSiteinfo(request) && new URL(request.url).origin === origin;
+      const http = upstream([
+        { match: fromHost(ZH_ORIGIN), respond: () => Response.json(ZH_SITEINFO) },
+        { match: fromHost(SR_ORIGIN), respond: () => Response.json(SR_SITEINFO) },
+      ]);
+      const ctx = createMockContext();
+
+      expect(
+        await Promise.all([
+          svc.resolveVariant('zh', 'zh-cn', ctx),
+          svc.resolveVariant('sr', 'sr-el', ctx),
+        ]),
+      ).toEqual([
+        { ok: true, variant: 'zh-cn' },
+        { ok: true, variant: 'sr-el' },
+      ]);
+      const origins = () => http.calls.map(({ request }) => new URL(request.url).origin).sort();
+      expect(origins()).toEqual([SR_ORIGIN, ZH_ORIGIN]);
+      // Each list is kept under its own host: neither edition is asked again or answered the other's.
+      expect(await svc.resolveVariant('sr', 'zh-tw', ctx)).toEqual({
+        ok: false,
+        variants: ['sr', 'sr-ec', 'sr-el'],
+      });
+      expect(await svc.resolveVariant('zh', 'sr-ec', ctx)).toEqual({
+        ok: false,
+        variants: ZH_VARIANTS,
+      });
+      expect(origins()).toEqual([SR_ORIGIN, ZH_ORIGIN]);
+    });
+
+    it.each([
+      [
+        'an error envelope',
+        () =>
+          Response.json({
+            error: { code: 'unknown_siprop', info: 'Unrecognized value for parameter "siprop".' },
+          }),
+      ],
+      ['a body without siteinfo', () => Response.json({ batchcomplete: true })],
+      [
+        'variants of another shape',
+        () => Response.json({ query: { general: { variants: ['zh-cn'] } } }),
+      ],
+      ['a 404', () => new Response('Not Found', { status: 404 })],
+    ])(
+      'fails as ServiceUnavailable on %s with nothing cached, caches nothing, and asks again next call',
+      async (_label, failure) => {
+        const { storage, writes } = recordingStorage();
+        const svc = initVariantService(undefined, storage);
+        const http = upstream([{ match: isSiteinfo, respond: failure, once: true }, siteinfo()]);
+        const ctx = createMockContext();
+
+        const error = await svc.resolveVariant('zh', 'zh-cn', ctx).then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message:
+            'Could not read the script variants the "zh" edition accepts, so variant cannot be checked. Retry the call, or omit variant to read the text as stored.',
+        });
+        expect(writes).toEqual([]);
+        expect(http.calls).toHaveLength(1);
+
+        expect(await svc.resolveVariant('zh', 'zh-cn', ctx)).toEqual({
+          ok: true,
+          variant: 'zh-cn',
+        });
+        expect(http.calls).toHaveLength(2);
+      },
+    );
+
+    it('rejects only a cancelled caller; the shared lookup it started completes for the others', async () => {
+      const svc = initVariantService();
+      // Warm the edition index, so the caller started first is the one that starts the lookup.
+      await svc.isUnknownEdition('zh', createMockContext());
+      const sent = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<void>();
+      const requestSignals: Array<AbortSignal | undefined> = [];
+      // Answer the way a real fetch does: reject once the request's own signal aborts.
+      const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        const signal = init?.signal ?? undefined;
+        requestSignals.push(signal);
+        const aborted = Promise.withResolvers<never>();
+        signal?.addEventListener('abort', () => aborted.reject(signal.reason), { once: true });
+        sent.resolve();
+        signal?.throwIfAborted();
+        await Promise.race([answer.promise, aborted.promise]);
+        return Response.json(ZH_SITEINFO);
+      });
+      onTestFinished(() => {
+        spy.mockRestore();
+      });
+      const first = new AbortController();
+      const reason = new DOMException('first caller went away', 'AbortError');
+
+      const cancelled = svc.resolveVariant('zh', 'zh-cn', {
+        ...createMockContext(),
+        signal: first.signal,
+      });
+      await sent.promise;
+      const served = svc.resolveVariant('zh', 'zh-tw', createMockContext());
+      first.abort(reason);
+      answer.resolve();
+
+      expect(await Promise.allSettled([cancelled, served])).toEqual([
+        { status: 'rejected', reason },
+        { status: 'fulfilled', value: { ok: true, variant: 'zh-tw' } },
+      ]);
+      // One request, and the caller that left never cancelled it.
+      expect(requestSignals).toHaveLength(1);
+      expect(requestSignals[0]?.aborted).toBe(false);
+      // The lookup the cancelled caller started finished and was cached for everyone.
+      expect(await svc.resolveVariant('zh', 'zh-cn', createMockContext())).toEqual({
+        ok: true,
+        variant: 'zh-cn',
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it('bounds a stalled lookup at 6 s, retry included, so the read it gates fits a 60 s client timeout', async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const svc = initVariantService();
+      await svc.isUnknownEdition('zh', createMockContext());
+      let requests = 0;
+      const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+        requests++;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      });
+      onTestFinished(() => {
+        spy.mockRestore();
+      });
+      const startedAt = Date.now();
+
+      const outcome = svc.resolveVariant('zh', 'zh-cn', createMockContext()).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      await vi.runAllTimersAsync();
+
+      expect(await outcome).toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+      expect(Date.now() - startedAt).toBeLessThanOrEqual(6_000);
+      expect(requests).toBe(2);
+    });
+
+    it('starts no lookup for a caller already cancelled', async () => {
+      const svc = initVariantService();
+      const http = upstream([siteinfo()]);
+      // Warm the edition index, so the cancellation is the variant lookup's own check.
+      await svc.isUnknownEdition('zh', createMockContext());
+      const gone = new AbortController();
+      const reason = new DOMException('already gone', 'AbortError');
+      gone.abort(reason);
+
+      await expect(
+        svc.resolveVariant('zh', 'zh-cn', { ...createMockContext(), signal: gone.signal }),
+      ).rejects.toBe(reason);
+      expect(http.calls).toHaveLength(0);
+    });
+
+    it('reads the list from the configured host in single-instance override mode', async () => {
+      const MIRROR = 'https://mirror.example.org';
+      const svc = initVariantService(MIRROR);
+      const http = upstream([siteinfo()]);
+      const ctx = createMockContext();
+
+      expect(await svc.resolveVariant('zh', 'zh-CN', ctx)).toEqual({ ok: true, variant: 'zh-cn' });
+      // Every language routes at the one host, so they share its one list.
+      expect(await svc.resolveVariant('fr', 'zh-tw', ctx)).toEqual({ ok: true, variant: 'zh-tw' });
+      expect(http.calls.map(({ request }) => new URL(request.url).origin)).toEqual([MIRROR]);
+      expect(storageBacking.get(storageKey(MIRROR))).toMatchObject({ variants: ZH_VARIANTS });
+      expect(svc.fetchEditionIndex).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['another shape', { variants: 'zh-cn' }],
+      ['no fetch time', { variants: ZH_VARIANTS }],
+    ])('refetches when storage holds an entry of %s', async (_label, entry) => {
+      storageBacking.set(storageKey(ZH_ORIGIN), entry);
+      const svc = initVariantService();
+      const http = upstream([siteinfo()]);
+      expect(await svc.resolveVariant('zh', 'zh-cn', createMockContext())).toEqual({
+        ok: true,
+        variant: 'zh-cn',
+      });
+      expect(http.calls).toHaveLength(1);
+    });
+
+    it('refetches and warns when the storage read throws', async () => {
+      const warned = captureWarnings();
+      const throwingStorage = {
+        get: async () => {
+          throw new Error('storage backend offline');
+        },
+        set: async () => undefined,
+      } as unknown as StorageService;
+      const svc = initVariantService(undefined, throwingStorage);
+      const http = upstream([siteinfo()]);
+
+      expect(await svc.resolveVariant('zh', 'zh-cn', createMockContext())).toEqual({
+        ok: true,
+        variant: 'zh-cn',
+      });
+      expect(http.calls).toHaveLength(1);
+      expect(warned).toHaveBeenCalledWith(
+        expect.stringContaining('variant list unreadable from storage'),
+        expect.anything(),
+      );
+    });
   });
 });
 
@@ -1531,6 +2589,157 @@ describe('WikipediaService.getSections — tocdata line is rendered HTML (issue 
       { index: 1, number: '1', title: 'First', level: 2 },
       { index: 2, number: '2', title: 'Nested', level: 3 },
     ]);
+  });
+});
+
+describe('WikipediaService.getSections — transcluded headings (issue #91)', () => {
+  beforeEach(() => {
+    initService();
+  });
+
+  const PAGE = 'New_Glenn';
+  const LIST = 'List_of_New_Glenn_launches';
+  /**
+   * `prop=tocdata` rows 6–7 of New Glenn (revid 1388069267) as `[hLevel, line, number, index,
+   * fromTitle]`. Each heading transcluded from the launch list carries a `T-N` index that restarts
+   * per transclusion — `T-1` under 6.1, 6.2 and 6.3 alike — and no `codepointOffset`.
+   */
+  const NEW_GLENN_ROWS: Array<[number, string, string, string, string]> = [
+    [2, 'Launch history', '6', '14', PAGE],
+    [3, 'Statistics', '6.1', '15', PAGE],
+    [4, 'Rocket configurations', '6.1.1', 'T-1', LIST],
+    [4, 'Launch outcomes', '6.1.2', 'T-2', LIST],
+    [4, 'Booster landings', '6.1.3', 'T-3', LIST],
+    [3, 'List of launches', '6.2', '16', PAGE],
+    [4, '2025', '6.2.1', 'T-1', LIST],
+    [4, '2026', '6.2.2', 'T-2', LIST],
+    [3, 'Planned launches', '6.3', '17', PAGE],
+    [4, '2027', '6.3.1', 'T-1', LIST],
+    [4, '2028', '6.3.2', 'T-2', LIST],
+    [4, '2029 and beyond', '6.3.3', 'T-3', LIST],
+    [2, 'See also', '7', '18', PAGE],
+  ];
+  const NEW_GLENN_TOC = {
+    sections: NEW_GLENN_ROWS.map(([hLevel, line, number, index, fromTitle]) => ({
+      tocLevel: hLevel - 1,
+      hLevel,
+      line,
+      number,
+      index,
+      fromTitle,
+      anchor: line.replaceAll(' ', '_'),
+    })),
+  };
+
+  it.each([
+    ['0', 0],
+    ['15', 15],
+    ['9007199254740991', 9007199254740991],
+    ['T-1', undefined],
+    ['', undefined],
+    ['3a', undefined],
+    ['05', undefined],
+    ['-1', undefined],
+    ['-0', undefined],
+    ['1e2', undefined],
+    ['0x10', undefined],
+    ['1.0', undefined],
+    [' 7', undefined],
+    ['7 ', undefined],
+    ['9007199254740993', undefined],
+    [undefined, undefined],
+  ])('reads tocdata index %j as section_index %j', (raw, expected) => {
+    expect(tocSectionIndex(raw)).toBe(expected);
+  });
+
+  it('characterizes a redirect into a transcluded heading as naming the section without an index', () => {
+    const toc = { tocdata: NEW_GLENN_TOC };
+    // A fragment that resolves to a numbered heading earns its index…
+    expect(redirectInfo([{ from: 'Alias', tofragment: 'Statistics' }], toc)).toEqual({
+      redirected_from: 'Alias',
+      redirect_section: 'Statistics',
+      redirect_section_index: 15,
+    });
+    // …and one that resolves to a transcluded heading keeps its name only: `T-1` reads no section.
+    expect(redirectInfo([{ from: 'Alias', tofragment: 'Rocket_configurations' }], toc)).toEqual({
+      redirected_from: 'Alias',
+      redirect_section: 'Rocket configurations',
+    });
+  });
+
+  it.each(['05', ' 15', '1e1', ''])(
+    'names the section a redirect targets without an index when its tocdata index is %j',
+    (index) => {
+      const toc = { tocdata: { sections: [{ line: 'Statistics', index, anchor: 'Statistics' }] } };
+      expect(redirectInfo([{ from: 'Alias', tofragment: 'Statistics' }], toc)).toEqual({
+        redirected_from: 'Alias',
+        redirect_section: 'Statistics',
+      });
+    },
+  );
+
+  it('keeps only the numbered rows, in order with their upstream index, number and level', async () => {
+    const svc = getWikipediaService();
+    const ctx = createMockContext();
+    const spy = vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: { title: 'New Glenn', pageid: 51585988, tocdata: NEW_GLENN_TOC },
+    });
+
+    const result = await svc.getSections('New Glenn', 'en', ctx);
+    expect(result.sections).toEqual([
+      { index: 14, number: '6', title: 'Launch history', level: 2 },
+      { index: 15, number: '6.1', title: 'Statistics', level: 3 },
+      { index: 16, number: '6.2', title: 'List of launches', level: 3 },
+      { index: 17, number: '6.3', title: 'Planned launches', level: 3 },
+      { index: 18, number: '7', title: 'See also', level: 2 },
+    ]);
+    expect(result.unindexedHeadings).toBe(8);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports no unindexed headings for a table of contents whose rows are all numbered', async () => {
+    const svc = getWikipediaService();
+    const ctx = createMockContext();
+    vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: {
+        title: 'Python (programming language)',
+        tocdata: {
+          sections: [{ tocLevel: 1, hLevel: 2, line: 'History', number: '1', index: '1' }],
+        },
+      },
+    });
+
+    const result = await svc.getSections('Python (programming language)', 'en', ctx);
+    expect(result.sections).toEqual([{ index: 1, number: '1', title: 'History', level: 2 }]);
+    expect(result.unindexedHeadings).toBe(0);
+  });
+
+  it('answers a table of contents of transcluded rows alone from that one request, never the extract fallback', async () => {
+    const svc = getWikipediaService();
+    const ctx = createMockContext();
+    const spy = vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: {
+        title: 'Transcluder',
+        pageid: 7,
+        tocdata: {
+          sections: [
+            { hLevel: 2, line: 'Borrowed', number: '1', index: 'T-1', fromTitle: 'Source' },
+            { hLevel: 2, line: 'Generated', number: '2', index: '' },
+          ],
+        },
+      },
+    });
+
+    const result = await svc.getSections('Transcluder', 'en', ctx);
+    expect(result).toMatchObject({
+      title: 'Transcluder',
+      pageid: 7,
+      sections: [],
+      unindexedHeadings: 2,
+    });
+    // The extract fallback would number these headings by position, counting the transcluded ones.
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith('en', expect.objectContaining({ action: 'parse' }), ctx);
   });
 });
 
@@ -3474,16 +4683,143 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
       .spyOn(svc, 'actionGet')
       .mockResolvedValue({ parse: { title: 'Tables', revid: 42, text: html } });
     const ctx = createMockContext();
-    const read = (cursor?: string, index = 1) =>
+    const read = (cursor?: string, index = 1, limit?: number) =>
       svc.getArticleSection(
         'Tables',
         1,
         'en',
         ctx,
-        articleTableRead('Tables', 'en', 1, index, cursor, ctx),
+        articleTableRead('Tables', 'en', 1, index, cursor, limit, ctx),
       );
     return { action, read, svc, ctx };
   }
+
+  /** A wikitable of a header row and `count` data rows `| r1 |` … `| r<count> |`. */
+  const numberedTable = (count: number) =>
+    `<table class="wikitable"><tr><th>H</th></tr>${Array.from({ length: count }, (_, i) => `<tr><td>r${i + 1}</td></tr>`).join('')}</table>`;
+
+  /** Walk a table from its first page to its last at `limit`, returning every page. */
+  async function walkTable(read: ReturnType<typeof fixture>['read'], limit?: number) {
+    const pages = [];
+    let cursor: string | undefined;
+    do {
+      const page = await read(cursor, 1, limit);
+      pages.push(page);
+      cursor = page.tablePage?.next_cursor;
+    } while (cursor);
+    return pages;
+  }
+
+  it('walks a 504-row table at limit 20: every row once, in order, the header on every page (#85)', async () => {
+    const { read, action } = fixture(numberedTable(503));
+    const pages = await walkTable(read, 20);
+
+    expect(pages).toHaveLength(26);
+    expect(pages.map((page) => page.tablePage?.row_offset)).toEqual(
+      Array.from({ length: 26 }, (_, i) => i * 20),
+    );
+    expect(pages.map((page) => page.tablePage?.rows_returned)).toEqual([
+      ...Array.from({ length: 25 }, () => 20),
+      4,
+    ]);
+    expect(pages.every((page) => page.tablePage?.table_rows === 504)).toBe(true);
+    expect(pages.map((page) => page.tablePage?.table_continued)).toEqual([
+      false,
+      ...Array.from({ length: 25 }, () => true),
+    ]);
+    // Every page opens with the header row and its delimiter; the rows it counts follow.
+    for (const page of pages) expect(page.content.startsWith('| H |\n| --- |\n')).toBe(true);
+    const counted = pages.flatMap((page) => page.content.split('\n').slice(2));
+    expect(counted).toEqual(Array.from({ length: 503 }, (_, i) => `| r${i + 1} |`));
+    expect(pages.at(-1)?.tablePage?.next_cursor).toBeUndefined();
+
+    const parses = action.mock.calls.filter(([, params]) => params.action === 'parse');
+    expect(parses).toHaveLength(26);
+    for (const call of parses.slice(1)) expect(call[1]).toMatchObject({ oldid: '42' });
+  });
+
+  it.each([
+    { limit: 252, pages: [252, 252] },
+    { limit: 500, pages: [500, 4] },
+    { limit: 504, pages: [500, 4] },
+    { limit: undefined, pages: [...Array.from({ length: 20 }, () => 25), 4] },
+  ])('pages a 504-row table at limit $limit as $pages rows (#85)', async ({ limit, pages }) => {
+    const { read } = fixture(numberedTable(503));
+    const walked = await walkTable(read, limit);
+    expect(walked.map((page) => page.tablePage?.rows_returned)).toEqual(pages);
+    expect(walked.at(-1)?.content.endsWith('| r503 |')).toBe(true);
+    expect(walked.at(-1)?.tablePage?.next_cursor).toBeUndefined();
+  });
+
+  it('applies limit 25 by default and clamps a limit above 500 to 500 (#85)', () => {
+    const ctx = createMockContext();
+    expect(articleTableRead('Tables', 'en', 1, 1, undefined, undefined, ctx)).toEqual({
+      index: 1,
+      limit: 25,
+    });
+    expect(articleTableRead('Tables', 'en', 1, 1, undefined, 500, ctx)?.limit).toBe(500);
+    expect(articleTableRead('Tables', 'en', 1, 1, undefined, 504, ctx)?.limit).toBe(500);
+  });
+
+  it("sizes each page from the call's limit and records it in the cursor, never comparing them (#85)", async () => {
+    const { read, ctx } = fixture(numberedTable(9));
+    const first = await read(undefined, 1, 2);
+    expect(first.tablePage).toMatchObject({ row_offset: 0, rows_returned: 2 });
+    expect(decodeCursor(first.tablePage?.next_cursor as string, ctx)).toMatchObject({
+      offset: 2,
+      limit: 2,
+    });
+    const second = await read(first.tablePage?.next_cursor, 1, 5);
+    expect(second.tablePage).toMatchObject({ row_offset: 2, rows_returned: 5 });
+    expect(second.content).toBe('| H |\n| --- |\n| r2 |\n| r3 |\n| r4 |\n| r5 |\n| r6 |');
+    expect(decodeCursor(second.tablePage?.next_cursor as string, ctx)).toMatchObject({
+      offset: 7,
+      limit: 5,
+    });
+    const third = await read(second.tablePage?.next_cursor);
+    expect(third.tablePage).toMatchObject({ row_offset: 7, rows_returned: 3 });
+    expect(third.tablePage?.next_cursor).toBeUndefined();
+  });
+
+  it('returns a row over 40,000 bytes whole inside a page of limit rows, with no size flag (#85)', async () => {
+    const huge = 'x'.repeat(40001);
+    const { read } = fixture(
+      `<table class="wikitable"><tr><th>${huge}</th></tr><tr><td>${huge}</td></tr><tr><td>tail</td></tr></table>`,
+    );
+    const page = await read();
+    expect(page.content).toBe(`| ${huge} |\n| --- |\n| ${huge} |\n| tail |`);
+    expect(page.tablePage).toEqual({
+      table_index: 1,
+      table_count: 1,
+      table_rows: 3,
+      row_offset: 0,
+      rows_returned: 3,
+      table_continued: false,
+    });
+  });
+
+  it('keeps the caption on page one and repeats no header on an infobox continuation (#85)', async () => {
+    const { read } = fixture(
+      '<table class="infobox"><caption>Box</caption><tr><th>One</th><td>1</td></tr><tr><th>Two</th><td>2</td></tr><tr><th>Three</th><td>3</td></tr></table>',
+    );
+    const [first, second] = await walkTable(read, 2);
+    expect(first?.content).toBe('Box\nOne: 1\nTwo: 2');
+    expect(second?.content).toBe('Three: 3');
+    expect(second?.tablePage).toMatchObject({
+      row_offset: 2,
+      rows_returned: 1,
+      table_continued: true,
+    });
+  });
+
+  it('keeps the caption on page one only and repeats the header row on a captioned grid (#85)', async () => {
+    const { read } = fixture(
+      '<table class="wikitable"><caption>Cap</caption><tr><th>H</th></tr><tr><td>a</td></tr><tr><td>b</td></tr></table>',
+    );
+    const [first, second] = await walkTable(read, 2);
+    expect(first?.content).toBe('Cap\n\n| H |\n| --- |\n| a |');
+    expect(second?.content).toBe('| H |\n| --- |\n| b |');
+  });
 
   it('pins every continuation to oldid and preserves repeated and blank rows across pages', async () => {
     const value = 'é_*'.repeat(6000);
@@ -3492,7 +4828,7 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     const pages = [];
     let cursor: string | undefined;
     do {
-      const page = await read(cursor);
+      const page = await read(cursor, 1, 3);
       pages.push(page);
       cursor = page.tablePage?.next_cursor;
       // Current content changes after page 1; oldid remains the captured revision.
@@ -3504,9 +4840,11 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
         },
       }));
     } while (cursor);
-    expect(pages.map((page) => page.content).join('\n')).toBe(
-      `Caption\n\n| H |\n| --- |\n| A${value} |\n|  |\n| A${value} |\n| Z |`,
-    );
+    // The caption opens page one only; page two repeats the header row and delimiter above its rows.
+    expect(pages.map((page) => page.content)).toEqual([
+      `Caption\n\n| H |\n| --- |\n| A${value} |\n|  |`,
+      `| H |\n| --- |\n| A${value} |\n| Z |`,
+    ]);
     expect(pages.map((page) => page.revisionId)).toEqual(['42', '42']);
     expect(pages.map((page) => page.tablePage?.row_offset)).toEqual([0, 3]);
     expect(pages.map((page) => page.tablePage?.rows_returned)).toEqual([3, 2]);
@@ -3519,15 +4857,16 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     }
   });
 
-  it('returns a header-only page and advances before the first data row', async () => {
+  it('returns a header-only page at limit 1 and advances before the first data row', async () => {
     const { read } = fixture(
-      `<table class="wikitable"><caption>C</caption><tr><th>${'h'.repeat(39976)}</th></tr><tr><td>next row</td></tr></table>`,
+      '<table class="wikitable"><caption>C</caption><tr><th>H</th></tr><tr><td>next row</td></tr></table>',
     );
-    const first = await read();
+    const first = await read(undefined, 1, 1);
+    expect(first.content).toBe('C\n\n| H |\n| --- |');
     expect(first.tablePage).toMatchObject({ rows_returned: 1, row_offset: 0 });
     expect(first.tablePage?.next_cursor).toBeTruthy();
-    const next = await read(first.tablePage?.next_cursor);
-    expect(next.content).toBe('| next row |');
+    const next = await read(first.tablePage?.next_cursor, 1, 1);
+    expect(next.content).toBe('| H |\n| --- |\n| next row |');
     expect(next.tablePage).toMatchObject({
       row_offset: 1,
       rows_returned: 1,
@@ -3536,40 +4875,43 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     expect(next.tablePage?.next_cursor).toBeUndefined();
   });
 
-  it('fills exactly the byte cap and continues with the next complete row', async () => {
-    const header = '| H |\n| --- |\n';
-    const value = 'y'.repeat(40000 - header.length - 4);
+  it('continues a cursor issued before #85 (limit 40000) at its offset and pinned revision', async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => `<tr><td>r${i}</td></tr>`).join('');
+    const { read, action } = fixture(`<table class="wikitable"><tr><th>H</th></tr>${rows}</table>`);
+    const issued = encodeCursor({
+      kind: 'wikipedia_table_v1',
+      title: 'Tables',
+      language: 'en',
+      sectionIndex: 1,
+      tableIndex: 1,
+      revisionId: 42,
+      offset: 3,
+      limit: 40000,
+    });
+    const page = await read(issued);
+    expect(page.tablePage).toMatchObject({ row_offset: 3, table_rows: 7, table_continued: true });
+    expect(page.content).toContain('| r2 |');
+    expect(page.content).not.toContain('| r1 |');
+    const parse = action.mock.calls.find(([, params]) => params.action === 'parse');
+    expect(parse?.[1]).toMatchObject({ oldid: '42' });
+    // The call's default limit, not the cursor's recorded 40000, sizes the page.
+    expect(page.content).toBe('| H |\n| --- |\n| r2 |\n| r3 |\n| r4 |\n| r5 |');
+    expect(page.tablePage).toMatchObject({ rows_returned: 4 });
+    expect(page.tablePage?.next_cursor).toBeUndefined();
+  });
+
+  it('fills exactly limit rows and continues with the next complete row', async () => {
     const { read } = fixture(
-      `<table class="wikitable"><tr><th>H</th></tr><tr><td>${value}</td></tr><tr><td>tail</td></tr></table>`,
+      '<table class="wikitable"><tr><th>H</th></tr><tr><td>value</td></tr><tr><td>tail</td></tr></table>',
     );
-    const first = await read();
-    expect(Buffer.byteLength(first.content)).toBe(40000);
+    const first = await read(undefined, 1, 2);
+    expect(first.content).toBe('| H |\n| --- |\n| value |');
     expect(first.tablePage).toMatchObject({ rows_returned: 2 });
-    expect(first.tablePage?.oversized_row).toBeUndefined();
-    const next = await read(first.tablePage?.next_cursor);
-    expect(next.content).toBe('| tail |');
+    const next = await read(first.tablePage?.next_cursor, 1, 2);
+    expect(next.content).toBe('| H |\n| --- |\n| tail |');
     expect(next.tablePage).toMatchObject({ row_offset: 2, rows_returned: 1 });
     expect(next.tablePage?.next_cursor).toBeUndefined();
   });
-
-  it.each(['header', 'data'] as const)(
-    'delivers an oversized %s row alone and then advances',
-    async (kind) => {
-      const huge = 'x'.repeat(40001);
-      const html =
-        kind === 'header'
-          ? `<table class="wikitable"><tr><th>${huge}</th></tr><tr><td>tail</td></tr></table>`
-          : `<table class="wikitable"><tr><th>H</th></tr><tr><td>${huge}</td></tr><tr><td>tail</td></tr></table>`;
-      const { read } = fixture(html);
-      let page = await read();
-      if (kind === 'data') page = await read(page.tablePage?.next_cursor);
-      expect(page.content).toContain(huge);
-      expect(page.tablePage).toMatchObject({ rows_returned: 1, oversized_row: true });
-      const tail = await read(page.tablePage?.next_cursor);
-      expect(tail.content).toBe('| tail |');
-      expect(tail.tablePage?.next_cursor).toBeUndefined();
-    },
-  );
 
   it('counts only independently rendered tables in order and preserves nested cells and spans', async () => {
     const { read } = fixture(
@@ -3587,12 +4929,12 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
 
   it('pages infobox label/value rows and terminates empty tables', async () => {
     const { read } = fixture(
-      `<table class="infobox"><caption>Box</caption><tr><th>One</th><td>${'v'.repeat(25000)}</td></tr><tr><th>Two:</th><td>${'w'.repeat(25000)}</td></tr></table><table class="wikitable"><caption>Empty</caption></table>`,
+      `<table class="infobox"><caption>Box</caption><tr><th>One</th><td>${'v'.repeat(25)}</td></tr><tr><th>Two:</th><td>${'w'.repeat(25)}</td></tr></table><table class="wikitable"><caption>Empty</caption></table>`,
     );
-    const first = await read();
-    expect(first.content).toBe(`Box\nOne: ${'v'.repeat(25000)}`);
-    const next = await read(first.tablePage?.next_cursor);
-    expect(next.content).toBe(`Two: ${'w'.repeat(25000)}`);
+    const first = await read(undefined, 1, 1);
+    expect(first.content).toBe(`Box\nOne: ${'v'.repeat(25)}`);
+    const next = await read(first.tablePage?.next_cursor, 1, 1);
+    expect(next.content).toBe(`Two: ${'w'.repeat(25)}`);
     expect(next.tablePage?.next_cursor).toBeUndefined();
     const empty = await read(undefined, 2);
     expect(empty.content).toBe('Empty');
@@ -3602,9 +4944,9 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
 
   it('fails when a pinned revision is unavailable or replaced, never reading current content', async () => {
     const { read, action } = fixture(
-      `<table class="wikitable"><tr><th>H</th></tr><tr><td>${'x'.repeat(40001)}</td></tr></table>`,
+      '<table class="wikitable"><tr><th>H</th></tr><tr><td>x</td></tr></table>',
     );
-    const first = await read();
+    const first = await read(undefined, 1, 1);
     for (const response of [
       { error: { code: 'nosuchrevid', info: 'missing revision' } },
       { parse: { title: 'Tables', revid: 99, text: '<p>changed</p>' } },
@@ -3617,6 +4959,89 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     }
     // One parse per read, beside each read's page-property lookup.
     expect(action.mock.calls.filter(([, params]) => params.action === 'parse')).toHaveLength(4);
+  });
+});
+
+describe('table and references cursors — malformed versus mismatched (#85)', () => {
+  const ctx = createMockContext();
+  const table = {
+    kind: 'wikipedia_table_v1',
+    title: 'Tables',
+    language: 'en',
+    sectionIndex: 1,
+    tableIndex: 1,
+    revisionId: 42,
+    offset: 3,
+    limit: 25,
+  };
+  const references = {
+    kind: 'wikipedia_references_v1',
+    title: 'Seine',
+    language: 'en',
+    revisionId: 1381786474,
+    offset: 10,
+    limit: 25,
+  };
+  const readTable = (cursor: Record<string, unknown>) => () =>
+    articleTableRead('Tables', 'en', 1, 1, encodeCursor(cursor as never), undefined, ctx);
+  const readReferences = (cursor: Record<string, unknown>) => () =>
+    referencesContinuation('Seine', 'en', encodeCursor(cursor as never), ctx);
+  const failure = (message: string) =>
+    expect.objectContaining({
+      code: JsonRpcErrorCode.ValidationError,
+      message,
+      data: { reason: 'invalid_cursor' },
+    });
+
+  it.each([
+    { kind: 'wikipedia_references_v1' },
+    { extra: true },
+    { revisionId: 0 },
+    { offset: 0 },
+    { sectionIndex: -1 },
+    { title: 7 },
+  ])('reports a table cursor that fails its schema (%o) as malformed', (change) => {
+    expect(readTable({ ...table, ...change })).toThrow(
+      failure('The table cursor is malformed. Pass the previous next_cursor unchanged.'),
+    );
+  });
+
+  it.each([{ title: 'Other' }, { language: 'fr' }, { sectionIndex: 2 }, { tableIndex: 2 }])(
+    'reports a well-formed table cursor for another request (%o) as a mismatch',
+    (change) => {
+      expect(readTable({ ...table, ...change })).toThrow(
+        failure('The table cursor does not match this article, language, section, or table.'),
+      );
+    },
+  );
+
+  it.each([
+    { kind: 'wikipedia_table_v1' },
+    { extra: true },
+    { revisionId: 0 },
+    { offset: 0 },
+    { language: 7 },
+  ])('reports a references cursor that fails its schema (%o) as malformed', (change) => {
+    expect(readReferences({ ...references, ...change })).toThrow(
+      failure('The references cursor is malformed. Pass the previous next_cursor unchanged.'),
+    );
+  });
+
+  it.each([{ title: 'Loire' }, { language: 'fr' }])(
+    'reports a well-formed references cursor for another request (%o) as a mismatch',
+    (change) => {
+      expect(readReferences({ ...references, ...change })).toThrow(
+        failure('The references cursor does not match this article or language.'),
+      );
+    },
+  );
+
+  it.each([1, 25, 40000, 123456])('redeems a cursor whose recorded limit is %i', (limit) => {
+    expect(readTable({ ...table, limit })()).toMatchObject({
+      index: 1,
+      continuation: { offset: 3, limit },
+    });
+    expect(readReferences({ ...references, limit })()).toMatchObject({ offset: 10, limit });
   });
 });
 
@@ -3920,6 +5345,65 @@ describe('htmlSectionToPlainText — parse-preview warnings (issue #57)', () => 
     expect(htmlSectionToPlainText('<div class="preview-warning-note">Kept text.</div>')).toBe(
       'Kept text.',
     );
+  });
+});
+
+describe('htmlSectionToPlainText — Module:Chart charts', () => {
+  /**
+   * One `{{Bar chart}}` column from New Glenn, `action=parse&prop=text` section 15 at revision
+   * 1388069267 (captured 2026-11-27): a heading, then `Module:Chart`'s `div.chart` of absolutely
+   * positioned bars, axis labels, year labels, and a colour legend.
+   */
+  const BAR_CHART = `<div class="multicol-float" style="">
+<div class="mw-heading mw-heading4"><h4 id="Rocket_configurations"> Rocket configurations</h4></div>
+<div style="padding-top:10px;margin-top:1em;max-width:350px;" class="chart noresize">
+<div style="position:relative;min-height:300px;min-width:350px;max-width:350px;">
+<div style="float:right;position:relative;min-height:220px;min-width:250px;max-width:250px;border-left:1px black solid;border-bottom:1px black solid;">
+<div style="position:absolute;left:43.5px;top:0px;height:219px;min-width:36px;max-width:36px;color:inherit;background-color:Teal;-webkit-print-color-adjust:exact;border:1px solid Teal;border-bottom:none;overflow:hidden;" title="New: 2"></div>
+<div style="position:absolute;left:168.5px;top:110px;height:109px;min-width:36px;max-width:36px;color:inherit;background-color:LightSeaGreen;-webkit-print-color-adjust:exact;border:1px solid LightSeaGreen;border-bottom:none;overflow:hidden;" title="Reused booster: 1"></div>
+</div>
+<div style="position:absolute;height:220px;min-width:100px;max-width:100px;">
+<div style="position:absolute;height=20px;text-align:right;vertical-align:middle;width:90px;top:100px;padding:0 2px">1</div>
+<div style="position:absolute;height=1px;min-width:5px;top:110px;left:96px;border:1px solid black;"></div>
+<div style="position:absolute;height=20px;text-align:right;vertical-align:middle;width:90px;top:-10px;padding:0 2px">2</div>
+<div style="position:absolute;height=1px;min-width:5px;top:0px;left:96px;border:1px solid black;"></div>
+</div>
+<div style="position:absolute;top:220px;left:100px;width:250px;">
+<div style="position:absolute;left:1px;top:10px;min-width:123px;max-width:123px;text-align:center;vertical-align:top;"><a href="#2025">'25</a></div>
+<div style="position:absolute;left:62.5px;height:10px;width:1px;border-left:1px solid black;"></div>
+<div style="position:absolute;left:126px;top:10px;min-width:123px;max-width:123px;text-align:center;vertical-align:top;">'26</div>
+<div style="position:absolute;left:187.5px;height:10px;width:1px;border-left:1px solid black;"></div>
+</div>
+</div>
+<div>
+<ul style="list-style:none;column-width:12em;"><li><span style="padding:0 1em;color:inherit;background-color:Teal;border:1px solid Teal;margin-right:1em;-webkit-print-color-adjust:exact;">&#160;</span> New</li>
+<li><span style="padding:0 1em;color:inherit;background-color:LightSeaGreen;border:1px solid LightSeaGreen;margin-right:1em;-webkit-print-color-adjust:exact;">&#160;</span> Reused booster</li></ul>
+</div>
+</div>
+</div>`;
+
+  it('drops a chart whole, axis labels and legend included', () => {
+    expect(htmlSectionToPlainText(`${BAR_CHART}<p>Launch outcomes follow.</p>`)).toBe(
+      '==== Rocket configurations ====\n\nLaunch outcomes follow.',
+    );
+  });
+
+  it('drops a chart whose class lists the token anywhere', () => {
+    expect(htmlSectionToPlainText('<p>Before.</p><div class="noresize chart">1 2</div>')).toBe(
+      'Before.',
+    );
+  });
+
+  it.each([
+    [
+      "fr's chart frame, whose legend is prose",
+      '<div class="chart-cadre"><div class="chart-cadre-legende"><p>Évolution annuelle.</p></div></div>',
+      'Évolution annuelle.',
+    ],
+    ['a longer class token', '<div class="charts">Kept text.</div>', 'Kept text.'],
+    ['a lookalike attribute', '<div data-x-class="chart">Kept text.</div>', 'Kept text.'],
+  ])('keeps %s (characterization)', (_name, html, expected) => {
+    expect(htmlSectionToPlainText(html)).toBe(expected);
   });
 });
 

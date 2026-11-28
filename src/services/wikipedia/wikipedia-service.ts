@@ -23,8 +23,14 @@ import {
   withExtra,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
-import { formatTablePage } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { linearizeMathml } from './mathml.js';
 import { fenceCodeBlock, listLine, tableDelimiterRow, tableRow } from './text-blocks.js';
+import {
+  BLOCK_MARK,
+  decodeEntities,
+  SUBSCRIPT_GLYPHS,
+  SUPERSCRIPT_GLYPHS,
+} from './text-characters.js';
 import type {
   ActionApiErrorRaw,
   ActionExtractsRaw,
@@ -184,6 +190,9 @@ const isEditLinks = hasClass('navbar', 'wikidata-link');
  * so {@link isFurniture} does not reach it. `div.infobox-caption` is an infobox image's or map's
  * caption, which a rendered infobox would otherwise print as a stray line between the title and the
  * first field — dropped for the same reason `figure` is: it describes a picture the text cannot carry.
+ * `div.chart` is `Module:Chart`'s bar or pie chart (`{{Bar chart}}`, `{{Pie chart}}`), drawn from
+ * absolutely positioned boxes whose values live only in `title` attributes, so as text it leaves
+ * stray axis numbers and a colour legend for bars that are gone — a picture, for the same reason.
  * `span.cs1-maint` and `span.cs1-hidden-error` are Citation Style 1's editor-facing messages
  * ("{{cite book}}: CS1 maint: ignored ISBN errors"), which the page hides through TemplateStyles CSS
  * rather than an inline style, so {@link HIDDEN_BY_STYLE} never sees them. `span.cs1-visible-error`
@@ -204,7 +213,7 @@ const DROP_RULES: Readonly<Record<string, (openTag: string) => boolean>> = {
   figure: () => true,
   table: (openTag) =>
     !isClade(openTag) && !isLayoutTable(openTag) && dataTableKind(openTag) === undefined,
-  div: hasClass('spoken-wikipedia', 'infobox-caption', 'preview-warning'),
+  div: hasClass('spoken-wikipedia', 'infobox-caption', 'preview-warning', 'chart'),
   sup: hasClass('reference'),
   ol: hasClass('references'),
   span: hasClass('mw-ext-cite-error', 'cs1-maint', 'cs1-hidden-error'),
@@ -238,10 +247,11 @@ const VOID_TAGS = new Set([
 const OPEN_TAG = /<([a-z][a-z0-9]*)\b[^>]*>/i;
 
 /**
- * The Math extension's rendered formula: a `display:none` MathML twin for screen readers, then an
- * `<img>` whose `alt` carries the TeX the article itself stores. Dropping the hidden twin removes
- * the MathML leaf text that otherwise renders as a column of single glyphs; recovering the `alt`
- * keeps the formula, which lived only inside that twin's `<annotation>` before.
+ * The Math extension's rendered formula on a setup that still serves images: a `display:none` MathML
+ * twin for screen readers, then an `<img>` whose `alt` carries the TeX the article itself stores.
+ * Dropping the hidden twin keeps the formula from rendering twice; recovering the `alt` keeps the
+ * TeX, which lived only inside that twin's `<annotation>` before. Wikimedia's editions now serve
+ * visible MathML alone ({@link MATH_ELEMENT}).
  *
  * The tag's own text stops at a `<` as well as at its `>`: the parser escapes both inside attribute
  * values (`alt="{\displaystyle H&gt;0}"`), so stopping there never cuts a real tag short.
@@ -253,37 +263,26 @@ const MATH_FALLBACK_IMAGE =
 const ALT_ATTRIBUTE = /(?<=\s)alt\s*=\s*"([^"]*)"/i;
 
 /**
- * A MathML formula, visible — the form TextExtracts' HTML mode emits, with no fallback image and no
- * hidden twin. Group 1 is the open tag's attributes, whose `alttext` carries the TeX. The open tag is
- * read attribute by attribute because that TeX holds a literal `>` (`\varepsilon >0`), which would
- * end a `[^>]*` match mid-attribute and spill the rest of the formula into the text. A `<` ends the
- * open tag's scan, quoted or not: TextExtracts escapes it in an attribute (`0&lt;|x-p|`), so stopping
- * there never cuts a real tag short. The body cannot run
- * into another `<math`, so an unclosed formula swallows nothing past the next one.
+ * A MathML formula, visible — the form both the parser and TextExtracts' HTML mode now emit, with no
+ * fallback image and no hidden twin. Group 1 is the open tag's attributes, whose `alttext` carries the
+ * TeX where the page has it; group 2 is the presentation markup, linearized when it has none. The
+ * open tag is read attribute by attribute because that TeX holds a literal `>` (`\varepsilon >0`),
+ * which would end a `[^>]*` match mid-attribute and spill the rest of the formula into the text. A
+ * `<` ends the open tag's scan, quoted or not: TextExtracts escapes it in an attribute
+ * (`0&lt;|x-p|`), so stopping there never cuts a real tag short. The body cannot run into another
+ * `<math`, so an unclosed formula swallows nothing past the next one.
  */
-const MATH_ELEMENT = /<math\b((?:"[^"<]*"|'[^'<]*'|[^<>"'])*)>(?:(?!<math\b)[\s\S])*?<\/math\s*>/gi;
+const MATH_ELEMENT =
+  /<math\b((?:"[^"<]*"|'[^'<]*'|[^<>"'])*)>((?:(?!<math\b)[\s\S])*?)<\/math\s*>/gi;
 
 /** The `alttext` attribute of a `<math>` open tag, still HTML-escaped. */
 const ALTTEXT_ATTRIBUTE = /(?<=\s)alttext\s*=\s*"([^"]*)"/i;
 
 /**
  * A display formula's mark, on the fallback image (its `-display` class) or a visible `<math>` (its
- * `display="block"`). A browser lays a display formula out on a line of its own, so its TeX gets one.
+ * `display="block"`). A browser lays a display formula out on a line of its own, so its text gets one.
  */
 const DISPLAY_FORMULA = /\bmwe-math-fallback-image-display\b|(?<=\s)display\s*=\s*["']?block\b/i;
-
-/** Named HTML entities the MediaWiki parser emits, beyond the numeric escapes handled generically. */
-const NAMED_ENTITIES: Readonly<Record<string, string>> = {
-  amp: '&',
-  apos: "'",
-  gt: '>',
-  lt: '<',
-  nbsp: ' ',
-  quot: '"',
-};
-
-/** One entity: a decimal reference, a hex reference, or a name. */
-const HTML_ENTITY = /&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi;
 
 /**
  * Index just past the end tag closing the `tagName` element whose body starts at `from`, honoring
@@ -354,28 +353,6 @@ function dropElements(html: string, insideDataTable = false): string {
 }
 
 /**
- * Decode the HTML escapes the MediaWiki parser emits.
- *
- * One left-to-right pass, so a decoded ampersand is never re-read as the start of another entity:
- * an article that writes about a character reference reaches here as `&amp;#39;` and must decode to
- * the literal text `&#39;`, not to `'`. Chained passes cannot express that, and where the inner
- * reference is outside Unicode's range (`&amp;#1114112;`) the second pass has no character to
- * produce at all. An unrecognized name or an out-of-range code point keeps its escape as written, and
- * so does a reference to {@link BLOCK_MARK}: decoding one would let escaped prose spell out a parked
- * block's placeholder and pull that block into the middle of a sentence.
- */
-function decodeEntities(text: string): string {
-  return text.replace(
-    HTML_ENTITY,
-    (match, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
-      if (name !== undefined) return NAMED_ENTITIES[name.toLowerCase()] ?? match;
-      const code = dec === undefined ? Number.parseInt(hex as string, 16) : Number(dec);
-      return code <= 0x10ffff && code !== BLOCK_MARK_CODE ? String.fromCodePoint(code) : match;
-    },
-  );
-}
-
-/**
  * Strip every `<...>` construct from `html`, looping the removal to a fixed point rather than one
  * pass. A single pass can uncover a tag it did not remove — the outer bracket of `<scr<script>ipt>`
  * strips to leave `script>`, and the next pass removes what remains — so anything short of a fixed
@@ -392,14 +369,6 @@ function stripTags(html: string): string {
   } while (text !== previous);
   return text;
 }
-
-/**
- * Delimits a parked block's index while the surrounding text is whitespace-normalized. `U+FFFF` is a
- * permanent noncharacter, which MediaWiki's input normalization never lets into a page, and it is not
- * whitespace, so the collapsing passes leave it in place.
- */
-const BLOCK_MARK = '\uFFFF';
-const BLOCK_MARK_CODE = BLOCK_MARK.charCodeAt(0);
 
 /** A parked block's placeholder: its index between two {@link BLOCK_MARK}s. */
 const PARKED_BLOCK = /\uFFFF(\d+)\uFFFF/g;
@@ -436,19 +405,6 @@ class ParkedBlocks {
     );
   }
 }
-
-/** Pair each character of `plain` with the character at the same position in `glyphs`. */
-function glyphMap(plain: string, glyphs: string): ReadonlyMap<string, string> {
-  const forms = [...glyphs];
-  return new Map([...plain].map((char, i) => [char, forms[i] as string]));
-}
-
-/**
- * Unicode superscript and subscript forms, limited to the characters that have one in
- * general-purpose fonts. Both hyphen-minus and U+2212 MINUS SIGN map to the raised or lowered minus.
- */
-const SUPERSCRIPT_GLYPHS = glyphMap('0123456789+-−=()ni', '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿⁱ');
-const SUBSCRIPT_GLYPHS = glyphMap('0123456789+-−=()', '₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎');
 
 /** Block tags no inline element spans. */
 const BLOCK_TAG = '(?:p|div|h[1-6]|ul|ol|li|dl|dd|dt|table|tr|td|th|pre|blockquote)';
@@ -537,11 +493,27 @@ function renderScript(superscript: boolean, body: string, inAbbreviation: boolea
  */
 export const DATA_TABLE_MAX_BYTES = 40_000;
 
+/** Rows of a selected table, or footnotes of a references read, on a page whose call names no `limit`. */
+export const PAGE_DEFAULT_LIMIT = 25;
+
+/**
+ * Most rows or footnotes one page holds. A larger `limit` is clamped to it, with a notice, as search
+ * and nearby clamp theirs at the same figure.
+ */
+export const PAGE_MAX_LIMIT = 500;
+
+/**
+ * A cursor's `limit` records the limit the page that issued it applied. The call's own `limit` sizes
+ * every page and is never compared with it, so a walk may change its page size, and any positive
+ * integer redeems — a cursor recording the former 40,000-byte page budget included.
+ */
+const CursorLimitSchema = z.number().int().positive();
+
 /** Revision and row position bound to the exact selected-table request. */
 const TableCursorSchema = z.strictObject({
   kind: z.literal('wikipedia_table_v1'),
   offset: z.number().int().positive(),
-  limit: z.literal(DATA_TABLE_MAX_BYTES),
+  limit: CursorLimitSchema,
   title: z.string(),
   language: z.string(),
   sectionIndex: z.number().int().nonnegative(),
@@ -551,66 +523,80 @@ const TableCursorSchema = z.strictObject({
 
 type TableCursor = z.infer<typeof TableCursorSchema>;
 
-/** A selected table and an already validated continuation, if present. */
-export type ArticleTableRead = { index: number; continuation?: TableCursor };
+/**
+ * Decode a continuation cursor against its schema. One that does not decode, or decodes to the wrong
+ * shape, is malformed; whether it was issued for this request is the caller's check.
+ */
+function decodePinnedCursor<T>(
+  schema: z.ZodType<T>,
+  label: 'table' | 'references',
+  cursor: string,
+  ctx: RequestContext,
+): T {
+  const malformed = (cause: unknown) =>
+    validationError(
+      `The ${label} cursor is malformed. Pass the previous next_cursor unchanged.`,
+      { reason: 'invalid_cursor' },
+      { cause },
+    );
+  let decoded: unknown;
+  try {
+    decoded = decodeCursor(cursor, ctx);
+  } catch (error) {
+    if (!(error instanceof McpError) || error.data?.reason !== 'invalid_cursor') throw error;
+    throw malformed(error);
+  }
+  const parsed = schema.safeParse(decoded);
+  if (!parsed.success) throw malformed(parsed.error);
+  return parsed.data;
+}
 
-/** Reject malformed cursors and request mismatches before any edition or article lookup. */
+/** A selected table, the page size the call applies, and an already validated continuation. */
+export type ArticleTableRead = { index: number; limit: number; continuation?: TableCursor };
+
+/**
+ * Reject malformed cursors and request mismatches before any edition or article lookup. `limit`
+ * defaults to {@link PAGE_DEFAULT_LIMIT} and is clamped to {@link PAGE_MAX_LIMIT}; like `cursor`, it
+ * applies only to a table read.
+ */
 export function articleTableRead(
   title: string,
   language: string,
   sectionIndex: number | undefined,
   tableIndex: number | undefined,
   cursor: string | undefined,
+  limit: number | undefined,
   ctx: RequestContext,
 ): ArticleTableRead | undefined {
-  if (tableIndex === undefined && !cursor) return;
+  if (tableIndex === undefined && !cursor && limit === undefined) return;
   if (sectionIndex === undefined || tableIndex === undefined) {
     throw validationError(
-      'Table reads require section_index; continuation also requires table_index.',
-      {
-        reason: 'invalid_table',
-      },
+      'A table read requires section_index and table_index; cursor and limit apply only to a table read.',
+      { reason: 'invalid_table' },
     );
   }
-  if (!cursor) return { index: tableIndex };
-  let decoded: unknown;
-  try {
-    decoded = decodeCursor(cursor, ctx);
-  } catch (error) {
-    if (!(error instanceof McpError) || error.data?.reason !== 'invalid_cursor') throw error;
-    throw validationError(
-      'The table cursor is malformed. Pass the previous next_cursor unchanged.',
-      { reason: 'invalid_cursor' },
-      { cause: error },
-    );
-  }
-  const parsed = TableCursorSchema.safeParse(decoded);
+  const read = { index: tableIndex, limit: Math.min(limit ?? PAGE_DEFAULT_LIMIT, PAGE_MAX_LIMIT) };
+  if (!cursor) return read;
+  const continuation = decodePinnedCursor(TableCursorSchema, 'table', cursor, ctx);
   if (
-    !parsed.success ||
-    parsed.data.title !== title ||
-    parsed.data.language !== language ||
-    parsed.data.sectionIndex !== sectionIndex ||
-    parsed.data.tableIndex !== tableIndex
+    continuation.title !== title ||
+    continuation.language !== language ||
+    continuation.sectionIndex !== sectionIndex ||
+    continuation.tableIndex !== tableIndex
   ) {
     throw validationError(
       'The table cursor does not match this article, language, section, or table.',
       { reason: 'invalid_cursor' },
     );
   }
-  return { index: tableIndex, continuation: parsed.data };
+  return { ...read, continuation };
 }
-
-/**
- * Largest reference page, in UTF-8 bytes on each surface — the `structuredContent` JSON and the
- * `content[]` text. Pages hold whole entries, so the budget matches a table page's.
- */
-export const REFERENCES_PAGE_MAX_BYTES = DATA_TABLE_MAX_BYTES;
 
 /** Revision and entry position bound to the exact references request. */
 const ReferencesCursorSchema = z.strictObject({
   kind: z.literal('wikipedia_references_v1'),
   offset: z.number().int().positive(),
-  limit: z.literal(REFERENCES_PAGE_MAX_BYTES),
+  limit: CursorLimitSchema,
   title: z.string(),
   language: z.string(),
   revisionId: z.number().int().positive(),
@@ -630,32 +616,25 @@ export function referencesContinuation(
   ctx: RequestContext,
 ): ReferencesCursor | undefined {
   if (!cursor) return;
-  let decoded: unknown;
-  try {
-    decoded = decodeCursor(cursor, ctx);
-  } catch (error) {
-    if (!(error instanceof McpError) || error.data?.reason !== 'invalid_cursor') throw error;
-    throw validationError(
-      'The references cursor is malformed. Pass the previous next_cursor unchanged.',
-      { reason: 'invalid_cursor' },
-      { cause: error },
-    );
-  }
-  const parsed = ReferencesCursorSchema.safeParse(decoded);
-  if (!parsed.success || parsed.data.title !== title || parsed.data.language !== language) {
+  const continuation = decodePinnedCursor(ReferencesCursorSchema, 'references', cursor, ctx);
+  if (continuation.title !== title || continuation.language !== language) {
     throw validationError('The references cursor does not match this article or language.', {
       reason: 'invalid_cursor',
     });
   }
-  return parsed.data;
+  return continuation;
 }
 
-/** The opaque `next_cursor` continuing a references read at `offset` of the pinned revision. */
+/**
+ * The opaque `next_cursor` continuing a references read at `offset` of the pinned revision, recording
+ * the `limit` the issuing page applied.
+ */
 export function referencesCursor(
   title: string,
   language: string,
   revisionId: number,
   offset: number,
+  limit: number,
 ): string {
   return encodeCursor({
     kind: 'wikipedia_references_v1',
@@ -663,7 +642,7 @@ export function referencesCursor(
     language,
     revisionId,
     offset,
-    limit: REFERENCES_PAGE_MAX_BYTES,
+    limit,
   } satisfies ReferencesCursor);
 }
 
@@ -676,7 +655,6 @@ type TablePage = {
   rows_returned: number;
   table_continued: boolean;
   next_cursor?: string;
-  oversized_row?: boolean;
 };
 
 /** A table cell as {@link parseTable} found it. */
@@ -866,12 +844,19 @@ function renderTable(kind: 'grid' | 'infobox', body: string, index: number): str
   return [cellText(caption, ' '), table].filter(Boolean).join(kind === 'infobox' ? '\n' : '\n\n');
 }
 
-/** Page expanded rows without splitting a row or repeating the first page's caption/header. */
+/**
+ * One page of a selected table: `limit` whole rows from `offset`, the header row counted as row 0, so
+ * the first page holds the header and `limit - 1` data rows. The caption heads the first page only.
+ * Every later grid page repeats the header row and its delimiter above its rows, uncounted, so each
+ * page reads as a table on its own; an infobox has no header row, and a later infobox page is its
+ * `label: value` lines alone.
+ */
 function pageTable(
   kind: 'grid' | 'infobox',
   body: string,
   offset: number,
-): { content: string; nextOffset: number; total: number; oversized: boolean } {
+  limit: number,
+): { content: string; nextOffset: number; total: number } {
   const parsed = parseTable(body);
   const caption = cellText(parsed.caption, ' ');
   const grid = kind === 'grid' ? tableGrid(parsed.rows) : undefined;
@@ -885,37 +870,20 @@ function pageTable(
       reason: 'invalid_cursor',
     });
   }
-  if (!rows.length)
-    return {
-      content: caption,
-      nextOffset: 0,
-      total: 0,
-      oversized: Buffer.byteLength(formatTablePage(caption, false)) > DATA_TABLE_MAX_BYTES,
-    };
-  const header = grid ? `${rows[0]}\n${tableDelimiterRow(grid[0]?.length ?? 0)}` : rows[0];
-  const initial = caption ? `${caption}${grid ? '\n\n' : '\n'}${header}` : (header as string);
-  const selected: string[] = [];
-  let bytes = 0;
-  let nextOffset = offset;
-  for (; nextOffset < rows.length; nextOffset++) {
-    const row = nextOffset === 0 ? initial : (rows[nextOffset] as string);
-    const plainBytes = Buffer.byteLength(row);
-    const markdownBytes = Buffer.byteLength(formatTablePage(row, offset > 0));
-    const separatorBytes = selected.length ? (offset > 0 ? 3 : 1) : 0;
-    const cost = Math.max(plainBytes, markdownBytes) + separatorBytes;
-    if (selected.length && bytes + cost > DATA_TABLE_MAX_BYTES) break;
-    selected.push(row);
-    bytes += cost;
-    if (bytes > DATA_TABLE_MAX_BYTES) {
-      nextOffset++;
-      break;
-    }
-  }
+  if (!rows.length) return { content: caption, nextOffset: 0, total: 0 };
+  const nextOffset = Math.min(offset + limit, rows.length);
+  const lines = grid
+    ? [
+        rows[0] as string,
+        tableDelimiterRow(grid[0]?.length ?? 0),
+        ...rows.slice(Math.max(offset, 1), nextOffset),
+      ]
+    : rows.slice(offset, nextOffset);
+  const table = lines.join('\n');
   return {
-    content: selected.join('\n'),
+    content: offset === 0 && caption ? `${caption}${grid ? '\n\n' : '\n'}${table}` : table,
     nextOffset,
     total: rows.length,
-    oversized: bytes > DATA_TABLE_MAX_BYTES,
   };
 }
 
@@ -1068,7 +1036,8 @@ function renderClade(body: string): string {
  * infobox `label: value` lines. A clade tree uses a fence to preserve branch indentation on both
  * surfaces. A list keeps its markers and nesting: `- ` or `N.` item lines, two spaces deeper per
  * level ({@link renderLists}). Superscripts and subscripts stay distinct from their neighbours
- * ({@link renderScripts}).
+ * ({@link renderScripts}). A formula reads as its TeX where the page carries it, and otherwise as
+ * linear text built from its MathML ({@link linearizeMathml}), a display formula on a line of its own.
  *
  * Pass order is what keeps each pass's input intact. Furniture, hidden elements, and footnote markers
  * go first, so no later pass renders them. Scripts render next, so a table cell or a heading reads
@@ -1093,20 +1062,25 @@ function prepareInlineHtml(html: string): string {
   let text = dropComments(html);
 
   // Lift each formula out of its `<img alt>` before anything is dropped, so the TeX survives the
-  // removal of the hidden MathML twin that used to be its only carrier. A visible `<math>` — the
-  // full-article extract's only form — becomes its `alttext` the same way; the hidden twin a section
-  // read carries becomes its TeX too, and is then dropped whole with the element hiding it. Both are
-  // inserted still escaped, so the single decode pass below reads each exactly once. A display
-  // formula's TeX sits between line breaks, an inline one's in its sentence.
-  const formula = (tag: string, tex: string): string =>
-    tex && DISPLAY_FORMULA.test(tag) ? `<br>${tex}<br>` : tex;
+  // removal of the hidden MathML twin that used to be its only carrier. A visible `<math>` becomes its
+  // `alttext` the same way, or, where the page carries no TeX — every Wikimedia edition now — the
+  // linearized MathML; the hidden twin a section read carries beside a fallback image becomes text
+  // too, and is then dropped whole with the element hiding it. All are inserted still escaped, so the
+  // single decode pass below reads each exactly once. A display formula sits between line breaks, an
+  // inline one in its sentence.
+  const formula = (tag: string, rendered: string): string =>
+    rendered && DISPLAY_FORMULA.test(tag) ? `<br>${rendered}<br>` : rendered;
   const end = text.lastIndexOf('>') + 1;
   text =
     text
       .slice(0, end)
       .replace(MATH_FALLBACK_IMAGE, (match) => formula(match, ALT_ATTRIBUTE.exec(match)?.[1] ?? ''))
-      .replace(MATH_ELEMENT, (_match, attributes: string) =>
-        formula(attributes, ALTTEXT_ATTRIBUTE.exec(attributes)?.[1] ?? ''),
+      .replace(MATH_ELEMENT, (_match, attributes: string, body: string) =>
+        formula(
+          attributes,
+          ALTTEXT_ATTRIBUTE.exec(attributes)?.[1] ||
+            linearizeMathml(body, DISPLAY_FORMULA.test(attributes)),
+        ),
       ) + text.slice(end);
 
   return renderScripts(dropElements(text));
@@ -2151,6 +2125,19 @@ export type RedirectInfo = {
   redirect_section_index?: number;
 };
 
+/**
+ * The `section_index` a `prop=tocdata` row's `index` names, or `undefined` when it names none.
+ *
+ * Only a non-negative decimal integer written the way MediaWiki writes one (`15`, never `015`,
+ * `1e1`, or ` 15`) is a section of this page. A heading transcluded from another page carries
+ * `T-N` instead, numbered per transclusion rather than per page, so `T-1` names a different heading
+ * under each parent, and `action=parse&section=T-1` reads the whole page rather than that heading.
+ */
+export function tocSectionIndex(index: string | undefined): number | undefined {
+  const value = Number(index);
+  return Number.isSafeInteger(value) && value >= 0 && String(value) === index ? value : undefined;
+}
+
 /** Resolve a redirect chain's final fragment against actual upstream anchors. */
 export function redirectInfo(
   redirects: ActionRedirectRaw[] | undefined,
@@ -2167,15 +2154,11 @@ export function redirectInfo(
     (section) => section.anchor?.replaceAll('_', ' ') === normalized,
   );
   const match = matches.length === 1 ? matches[0] : undefined;
-  const index =
-    match?.index === undefined || match.index.trim() === '' ? undefined : Number(match.index);
+  const index = tocSectionIndex(match?.index);
   return {
     ...info,
     redirect_section: match?.line ? tocLineToPlainText(match.line) : fragment,
-    ...(Number.isSafeInteger(index) &&
-      index !== undefined &&
-      String(index) === match?.index &&
-      index >= 0 && { redirect_section_index: index }),
+    ...(index !== undefined && { redirect_section_index: index }),
   };
 }
 
@@ -2685,6 +2668,79 @@ const TitleCheckSchema = z.object({
   }),
 });
 
+/**
+ * A script variant an edition's language converter accepts (`zh-cn`, `sr-el`), spelled as that
+ * edition's own variant list spells it. Only {@link WikipediaService.resolveVariant} produces one,
+ * so a read method is never handed a code upstream has not listed: MediaWiki answers an unknown
+ * variant, or any variant on an edition without a converter, with the stored text and no warning.
+ *
+ * Upstream converts the text under a variant — extracts, section and table HTML, headings and table
+ * of contents lines, footnotes, the summary's description — and leaves every identifier as stored:
+ * the title (only `displaytitle` converts, and nothing reads it), URL, revision, section indices
+ * and anchors, categories, and footnote ids. Table and references cursors therefore carry no
+ * variant, and a cursor minted under one redeems under any.
+ */
+export type ScriptVariant = string & { readonly __brand: 'ScriptVariant' };
+
+/**
+ * What {@link WikipediaService.resolveVariant} found: the variant to send (none when the caller
+ * named none), or every code the edition accepts — none at all on an edition without a converter.
+ */
+export type VariantResolution =
+  | { ok: true; variant?: ScriptVariant }
+  | { ok: false; variants: readonly string[] };
+
+/**
+ * How long an edition's variant list is trusted, in seconds, counted from its fetch. The list comes
+ * from MediaWiki's converter configuration and changes with it, never with page content.
+ */
+const VARIANTS_TTL_SECONDS = 86_400;
+
+/**
+ * The storage key of the variant list for the edition served from `base`. Hex keeps every base URL
+ * — a single-instance override's port and path included — inside the storage key alphabet.
+ */
+function variantsStorageKey(base: string): string {
+  const hex = Array.from(new TextEncoder().encode(base), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+  return `wikipedia/variants/${hex}`;
+}
+
+/** A persisted variant list and the epoch ms it was fetched at. */
+const StoredVariantsSchema = z.object({ variants: z.array(z.string()), fetchedAt: z.number() });
+
+/**
+ * The `meta=siteinfo&siprop=general` field the variant lookup reads. `general.variants` is absent on
+ * an edition without a converter; an error envelope or a body without `general` is no answer.
+ */
+const SiteVariantsSchema = z.object({
+  query: z.object({
+    general: z.object({
+      variants: z.array(z.object({ code: z.string().min(1) })).exactOptional(),
+    }),
+  }),
+});
+
+/**
+ * Await shared `work` for one caller, rejecting with `signal`'s reason once it aborts. The work runs
+ * on for everyone else: one caller leaving neither cancels it nor fails it for the others.
+ */
+async function awaitUnlessAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return await work;
+  const cancelled = Promise.withResolvers<never>();
+  const onAbort = () => cancelled.reject(signal.reason);
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    return await Promise.race([work, cancelled.promise]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export class WikipediaService {
   /** Process-local index cache, so a warm process never re-reads storage per call. */
   private indexMemo?: { index: EditionIndex; expiresAt: number };
@@ -2694,6 +2750,15 @@ export class WikipediaService {
 
   /** Epoch ms until which a failed build suppresses further attempts. */
   private indexRetryAfter = 0;
+
+  /** Process-local variant lists by edition base URL, each trusted until its `expiresAt`. */
+  private readonly variantsMemo = new Map<
+    string,
+    { variants: readonly string[]; expiresAt: number }
+  >();
+
+  /** Shared in-flight variant lookups by edition base URL: concurrent calls send one between them. */
+  private readonly variantsInFlight = new Map<string, Promise<readonly string[]>>();
 
   constructor(
     _config: AppConfig,
@@ -2715,8 +2780,8 @@ export class WikipediaService {
   }
 
   /**
-   * Fetch, JSON-parse, and retry one MediaWiki endpoint, the whole ladder bounded by
-   * {@link REQUEST_DEADLINE_MS}.
+   * Fetch, JSON-parse, and retry one MediaWiki endpoint, the whole ladder bounded by `deadlineMs`,
+   * {@link REQUEST_DEADLINE_MS} unless the caller sets a tighter one.
    *
    * MediaWiki serves an HTML error page under rate limiting and maintenance, so a 2xx body that is
    * not a JSON object — that page, an XML body, a `null`, anything else — is a retryable
@@ -2725,20 +2790,26 @@ export class WikipediaService {
    * The Action API reports its own transient refusals inside an HTTP 200 body, so those are thrown
    * here, inside the retry, and every caller gets the same backoff a 503 gets; every other body is
    * returned, `error` envelope and all, for the caller to map. The caller's signal ends a backoff
-   * as well as a request in flight.
+   * as well as a request in flight. `headers` join the shared ones on every attempt.
    */
   private async apiGet<T>(
     url: string,
     operation: string,
     apiLabel: string,
     ctx: ServiceContext,
-    options: { expectedStatuses?: number[]; timeoutMs?: number; maxRetries?: number } = {},
+    options: {
+      expectedStatuses?: number[];
+      timeoutMs?: number;
+      maxRetries?: number;
+      deadlineMs?: number;
+      headers?: Record<string, string>;
+    } = {},
   ): Promise<T> {
     const timeoutMs = options.timeoutMs ?? 15_000;
     return await withRetry(
       async ({ signal, remainingMs }) => {
         const response = await fetchWithTimeout(url, Math.min(timeoutMs, remainingMs), ctx, {
-          headers: this.headers(),
+          headers: { ...this.headers(), ...options.headers },
           ...(options.expectedStatuses && { expectedStatuses: options.expectedStatuses }),
           signal,
         });
@@ -2764,7 +2835,7 @@ export class WikipediaService {
         operation,
         context: ctx,
         baseDelayMs: 1000,
-        deadlineMs: REQUEST_DEADLINE_MS,
+        deadlineMs: options.deadlineMs ?? REQUEST_DEADLINE_MS,
         ...(ctx.signal && { signal: ctx.signal }),
         ...(options.maxRetries !== undefined && { maxRetries: options.maxRetries }),
       },
@@ -2777,12 +2848,13 @@ export class WikipediaService {
    * `expectedStatuses` lists statuses the caller treats as an outcome rather than a failure — a
    * listed status logs at `debug` instead of `error` while the thrown, status-mapped `McpError`
    * is unchanged. `getSummary` passes `[404]` because it remaps a miss to a friendly `notFound`.
+   * `headers` join the shared request headers — REST takes a script variant as `Accept-Language`.
    */
   async restGet<T>(
     language: string,
     path: string,
     ctx: ServiceContext,
-    options: { expectedStatuses?: number[] } = {},
+    options: { expectedStatuses?: number[]; headers?: Record<string, string> } = {},
   ): Promise<T> {
     const base = await this.resolveBaseUrl(language, ctx);
     return await this.apiGet<T>(
@@ -2874,17 +2946,7 @@ export class WikipediaService {
     this.indexInFlight ??= this.buildEditionIndex(buildCtx).finally(() => {
       this.indexInFlight = undefined;
     });
-    const build = this.indexInFlight;
-    if (!signal) return await build;
-
-    const cancelled = Promise.withResolvers<never>();
-    const onAbort = () => cancelled.reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    try {
-      return await Promise.race([build, cancelled.promise]);
-    } finally {
-      signal.removeEventListener('abort', onAbort);
-    }
+    return await awaitUnlessAborted(this.indexInFlight, signal);
   }
 
   private async buildEditionIndex(ctx: ServiceContext): Promise<EditionIndex | undefined> {
@@ -2964,6 +3026,134 @@ export class WikipediaService {
   }
 
   /**
+   * Check a caller's script `variant` against the variants the edition serving `language` accepts —
+   * the signal a tool handler uses to reject it with the typed `invalid_variant` contract before any
+   * read request, as {@link isUnknownEdition} gates `language`.
+   *
+   * `undefined` is no variant and costs no request. Any other code is matched case-insensitively
+   * against the edition's own list ({@link editionVariants}) and returned in its spelling (`zh-CN` →
+   * `zh-cn`), or answered with that whole list, which is empty on an edition without a converter.
+   * Throws `ServiceUnavailable` when the list cannot be read and none is cached.
+   */
+  async resolveVariant(
+    language: string,
+    variant: string | undefined,
+    ctx: ServiceContext,
+  ): Promise<VariantResolution> {
+    if (variant === undefined) return { ok: true };
+    const variants = await this.editionVariants(language, ctx);
+    const wanted = variant.toLowerCase();
+    const code = variants.find((known) => known.toLowerCase() === wanted);
+    return code === undefined
+      ? { ok: false, variants }
+      : { ok: true, variant: code as ScriptVariant };
+  }
+
+  /**
+   * The variant codes the edition serving `language` accepts, from that host's own
+   * `meta=siteinfo&siprop=general` `variants` — in single-instance override mode the configured
+   * host's, the one every read goes to.
+   *
+   * Read through the process memo, then the injected `StorageService`, then upstream, keyed by the
+   * edition's base URL, so the codes of one edition (`gsw`, `als`) and every language under an
+   * override share one entry; trusted for {@link VARIANTS_TTL_SECONDS} from the fetch. Concurrent
+   * callers share one lookup, which runs on its own deadline and never on a caller's signal, as the
+   * edition index's build does; a cancelled caller's await rejects with its signal's reason.
+   *
+   * Unlike the edition index this never degrades: upstream answers a code it does not know with the
+   * stored text, so an unchecked code would read as applied. A failed lookup with nothing cached is a
+   * `ServiceUnavailable` for each waiting caller, cached for no one, and the next call asks again.
+   */
+  private async editionVariants(language: string, ctx: ServiceContext): Promise<readonly string[]> {
+    const base = await this.resolveBaseUrl(language, ctx);
+    const memo = this.variantsMemo.get(base);
+    if (memo && memo.expiresAt > Date.now()) return memo.variants;
+    const { signal, ...lookupCtx } = ctx;
+    signal?.throwIfAborted();
+    let lookup = this.variantsInFlight.get(base);
+    if (!lookup) {
+      lookup = this.lookUpVariants(base, lookupCtx).finally(() => {
+        this.variantsInFlight.delete(base);
+      });
+      this.variantsInFlight.set(base, lookup);
+    }
+    try {
+      return await awaitUnlessAborted(lookup, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw serviceUnavailable(
+        `Could not read the script variants the "${language}" edition accepts, so variant cannot be checked. Retry the call, or omit variant to read the text as stored.`,
+        undefined,
+        { cause: err },
+      );
+    }
+  }
+
+  /** One edition's variant list from storage or, failing that, upstream; memoized either way. */
+  private async lookUpVariants(base: string, ctx: ServiceContext): Promise<readonly string[]> {
+    const key = variantsStorageKey(base);
+    try {
+      const stored = StoredVariantsSchema.safeParse(await this.storage.get<unknown>(key, ctx));
+      if (stored.success && stored.data.fetchedAt + VARIANTS_TTL_SECONDS * 1000 > Date.now()) {
+        this.memoizeVariants(base, stored.data);
+        return stored.data.variants;
+      }
+    } catch (err) {
+      logger.warning(
+        'Wikipedia variant list unreadable from storage; refetching.',
+        withExtra(ctx, { error: err instanceof Error ? err.message : String(err) }),
+      );
+    }
+
+    const entry = { variants: await this.fetchVariants(base, ctx), fetchedAt: Date.now() };
+    this.memoizeVariants(base, entry);
+    await this.storage.set(key, entry, ctx, { ttl: VARIANTS_TTL_SECONDS }).catch((err: unknown) => {
+      logger.warning(
+        'Wikipedia variant list could not be persisted; memo only.',
+        withExtra(ctx, { error: err instanceof Error ? err.message : String(err) }),
+      );
+    });
+    return entry.variants;
+  }
+
+  /**
+   * The network seam of the variant lookup: the codes in `meta=siteinfo&siprop=general` on `base`.
+   * The read it gates waits on it, and that read's own 30 s ladder still has to finish inside a
+   * client's 60 s request timeout after a cold edition-index build (two 10 s sitematrix attempts and
+   * a backoff, about 21 s), so the whole lookup, retry included, is held to 6 s: two 3 s attempts.
+   */
+  private async fetchVariants(base: string, ctx: ServiceContext): Promise<string[]> {
+    const qs = new URLSearchParams({
+      format: 'json',
+      formatversion: '2',
+      action: 'query',
+      meta: 'siteinfo',
+      siprop: 'general',
+    }).toString();
+    const body = await this.apiGet<unknown>(
+      `${base}/w/api.php?${qs}`,
+      'WikipediaService.fetchVariants',
+      'siteinfo API',
+      ctx,
+      { timeoutMs: 3_000, maxRetries: 1, deadlineMs: 6_000 },
+    );
+    const parsed = SiteVariantsSchema.safeParse(body);
+    if (!parsed.success) {
+      throw serviceUnavailable('The siteinfo response carried no variant list.', undefined, {
+        cause: parsed.error,
+      });
+    }
+    return (parsed.data.query.general.variants ?? []).map(({ code }) => code);
+  }
+
+  private memoizeVariants(base: string, entry: { variants: readonly string[]; fetchedAt: number }) {
+    this.variantsMemo.set(base, {
+      variants: entry.variants,
+      expiresAt: entry.fetchedAt + VARIANTS_TTL_SECONDS * 1000,
+    });
+  }
+
+  /**
    * The base URL every request for `language` routes at: the override when configured, otherwise
    * the origin the live registry maps the code to, falling back to {@link buildBaseUrl}'s offline
    * set when the registry is unavailable. Throws `invalid_language`-shaped validation errors,
@@ -3009,11 +3199,15 @@ export class WikipediaService {
    * REST's `content_urls` encodes with `encodeURIComponent`, escaping the `/ , : @` MediaWiki's own
    * `fullurl` leaves literal and leaving the `'` it escapes. It is present whenever REST gave a page
    * URL, and under a single-instance override, whose article path is unknown, is that URL as given.
+   *
+   * A {@link ScriptVariant} rides the REST request as `Accept-Language` and the redirect lookup as
+   * `variant`, so the extract, description, and a redirect section's heading convert.
    */
   async getSummary(
     title: string,
     language: string,
     ctx: ServiceContext,
+    variant?: ScriptVariant,
   ): Promise<{
     title: string;
     pageType: string;
@@ -3039,6 +3233,7 @@ export class WikipediaService {
       // it drops the framework's error-level log line for every article miss to debug.
       raw = await this.restGet<RestSummaryRaw>(language, `/page/summary/${encodedTitle}`, ctx, {
         expectedStatuses: [404],
+        ...(variant && { headers: { 'Accept-Language': variant } }),
       });
     } catch (err: unknown) {
       // fetchWithTimeout throws a McpError with code NotFound for 404 responses.
@@ -3066,7 +3261,7 @@ export class WikipediaService {
     const redirect: SummaryRedirect =
       raw.title === undefined || resolvesWithoutRedirect(title, raw.title)
         ? { kind: 'none' }
-        : await this.summaryRedirect(title, raw.title, language, ctx);
+        : await this.summaryRedirect(title, raw.title, language, ctx, variant);
 
     return {
       title: raw.title ?? title,
@@ -3140,8 +3335,9 @@ export class WikipediaService {
     resolvedTitle: string,
     language: string,
     ctx: ServiceContext,
+    variant: ScriptVariant | undefined,
   ): Promise<SummaryRedirect> {
-    const toc = await this.getArticleToc(title, language, ctx);
+    const toc = await this.getArticleToc(title, language, ctx, variant);
     const lookup = SummaryLookupSchema.safeParse(toc);
     if (!lookup.success || lookup.data.title !== resolvedTitle) return { kind: 'unchecked' };
     const info = redirectInfo(lookup.data.redirects, lookup.data);
@@ -3324,7 +3520,7 @@ export class WikipediaService {
    * same infoboxes, tables, and navboxes upstream, so the rendered text carries the same sections
    * under the same `== Heading ==` markers; beyond superscripts it differs only where the HTML says
    * more — a `<pre>` sample arrives fenced, a list keeps its markers and nesting, and a formula
-   * arrives once, as its TeX.
+   * arrives once, as its TeX or, where the page serves MathML alone, as linear text.
    *
    * `lastModified` is the revision's own timestamp (`revisions[0]`), never `prop=info`'s `touched`,
    * which is a cache-invalidation time that moves without an edit.
@@ -3336,6 +3532,7 @@ export class WikipediaService {
     title: string,
     language: string,
     ctx: ServiceContext,
+    variant?: ScriptVariant,
   ): Promise<{
     title: string;
     pageid: number | undefined;
@@ -3359,6 +3556,8 @@ export class WikipediaService {
         // Resolve redirects server-side so aliases (e.g. "NYC" → "New York City") return the
         // target's content, pageid, revision, and URL, matching getSummary's REST behavior.
         redirects: 'true',
+        // TextExtracts converts the extract and its headings; `fullurl` and the title stay stored.
+        ...(variant && { variant }),
       },
       ctx,
     );
@@ -3415,6 +3614,9 @@ export class WikipediaService {
    * {@link lookupDisambiguation}, sent beside the parse rather than after it. The parse's error
    * envelope is mapped inside its own promise, so a failed parse settles the read without waiting on
    * the lookup, and the `finally` stops a lookup nothing will read.
+   *
+   * A {@link ScriptVariant} rides the parse — a table continuation's `oldid` parse too — and not the
+   * text-free page-property lookup.
    */
   async getArticleSection(
     title: string,
@@ -3422,6 +3624,7 @@ export class WikipediaService {
     language: string,
     ctx: ServiceContext,
     tableRead?: ArticleTableRead,
+    variant?: ScriptVariant,
   ): Promise<{
     title: string;
     pageid: number | undefined;
@@ -3456,6 +3659,7 @@ export class WikipediaService {
             // Resolve redirects so a section read on an alias (e.g. "NYC") targets the resolved
             // article; without it the alias stub has no sections and the API returns nosuchsection.
             redirects: 'true',
+            ...(variant && { variant }),
           },
           ctx,
         ).then((body) => {
@@ -3514,7 +3718,7 @@ export class WikipediaService {
           { reason: 'invalid_table', availableCount: tableCount },
         );
       const offset = tableRead.continuation?.offset ?? 0;
-      const page = pageTable(selected.kind, selected.body, offset);
+      const page = pageTable(selected.kind, selected.body, offset, tableRead.limit);
       content = page.content;
       tablePage = {
         table_index: tableRead.index,
@@ -3523,7 +3727,6 @@ export class WikipediaService {
         row_offset: offset,
         rows_returned: page.nextOffset - offset,
         table_continued: offset > 0,
-        ...(page.oversized && { oversized_row: true }),
         ...(page.nextOffset < page.total && {
           next_cursor: encodeCursor({
             kind: 'wikipedia_table_v1',
@@ -3533,7 +3736,7 @@ export class WikipediaService {
             tableIndex: tableRead.index,
             revisionId: raw.parse?.revid,
             offset: page.nextOffset,
-            limit: DATA_TABLE_MAX_BYTES,
+            limit: tableRead.limit,
           }),
         }),
       };
@@ -3633,12 +3836,16 @@ export class WikipediaService {
    * read or does not match fails as `revision_unavailable` rather than falling back to the current
    * text, and an offset past the revision's last entry fails as `invalid_cursor`. Nothing is cached
    * between pages — each one repeats the parse, under {@link REFERENCES_PARSE_TIMEOUT_MS}.
+   *
+   * A {@link ScriptVariant} rides that parse, a continuation's included: footnote text converts, and
+   * the footnote ids and count a cursor offset counts are the stored ones.
    */
   async getReferences(
     title: string,
     language: string,
     ctx: ServiceContext,
     continuation?: ReferencesCursor,
+    variant?: ScriptVariant,
   ): Promise<{
     title: string;
     pageid: number | undefined;
@@ -3658,6 +3865,7 @@ export class WikipediaService {
         disabletoc: 'true',
         disablelimitreport: 'true',
         redirects: 'true',
+        ...(variant && { variant }),
       },
       ctx,
       { timeoutMs: REFERENCES_PARSE_TIMEOUT_MS },
@@ -3713,11 +3921,15 @@ export class WikipediaService {
    * a body that is not JSON, an error envelope, a body of another shape — returns `undefined`, so
    * the read it serves answers as it does without it. A caller cancellation propagates, and so does
    * a failure of this server's own.
+   *
+   * Under a {@link ScriptVariant} the `line`s convert and `index`, `number`, `anchor`, and `title`
+   * stay stored, so a full read in that variant matches its converted headings to verified indices.
    */
   async getArticleToc(
     title: string,
     language: string,
     ctx: ServiceContext,
+    variant?: ScriptVariant,
   ): Promise<ActionSectionsRaw['parse'] | undefined> {
     const degrade = (detail: string): undefined => {
       logger.warning(
@@ -3731,7 +3943,13 @@ export class WikipediaService {
     try {
       body = await this.actionGet<unknown>(
         language,
-        { action: 'parse', page: title, prop: 'tocdata', redirects: 'true' },
+        {
+          action: 'parse',
+          page: title,
+          prop: 'tocdata',
+          redirects: 'true',
+          ...(variant && { variant }),
+        },
         ctx,
         { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
       );
@@ -3758,15 +3976,24 @@ export class WikipediaService {
    * database key with underscores turned back into spaces, which is how `incategory:` and every
    * other title surface writes it. `disambiguation` is the page's `disambiguation` property, the one
    * the REST summary's `type` reads. Both come from the first response on the fallback path too.
+   *
+   * `sections` keeps only the rows whose `index` is a section of this page ({@link tocSectionIndex});
+   * `unindexedHeadings` counts the rows left out, headings transcluded from another page, whose text
+   * a read of the listed section above them already returns.
+   *
+   * A {@link ScriptVariant} rides the parse and the fallback's full read: section titles convert, and
+   * every index, number, level, and category stays as stored.
    */
   async getSections(
     title: string,
     language: string,
     ctx: ServiceContext,
+    variant?: ScriptVariant,
   ): Promise<{
     title: string;
     pageid: number | undefined;
     sections: Array<{ index: number; number: string; title: string; level: number }>;
+    unindexedHeadings: number;
     categories: string[];
     disambiguation: boolean;
     redirect?: RedirectInfo;
@@ -3775,7 +4002,13 @@ export class WikipediaService {
       language,
       // prop=tocdata replaces the deprecated prop=sections (same data, renamed/renested fields).
       // redirects resolves aliases (e.g. "NYC" → "New York City") like the other read paths.
-      { action: 'parse', page: title, prop: 'tocdata|categories|properties', redirects: 'true' },
+      {
+        action: 'parse',
+        page: title,
+        prop: 'tocdata|categories|properties',
+        redirects: 'true',
+        ...(variant && { variant }),
+      },
       ctx,
     );
 
@@ -3790,9 +4023,11 @@ export class WikipediaService {
       disambiguation: raw.parse?.properties?.disambiguation !== undefined,
     };
 
-    // Fallback: if tocdata has no sections, derive headers from full-article text.
+    // Fallback: if tocdata has no rows at all, derive headers from full-article text. A table of
+    // contents whose rows are all transcluded never comes here: the extract numbers headings by
+    // position, and its count would include the transcluded ones.
     if (rawSections.length === 0) {
-      const fullArticle = await this.getArticleFull(title, language, ctx);
+      const fullArticle = await this.getArticleFull(title, language, ctx, variant);
       let idx = 0;
       const fallbackSections = [...fullArticle.content.matchAll(HEADING_LINE)].flatMap((m) => {
         const level = m[1]?.length;
@@ -3805,6 +4040,7 @@ export class WikipediaService {
         title: fullArticle.title,
         pageid: fullArticle.pageid,
         sections: fallbackSections,
+        unindexedHeadings: 0,
         ...pageFacts,
         ...(raw.parse?.redirects?.length && {
           redirect: redirectInfo(raw.parse.redirects, raw.parse),
@@ -3812,21 +4048,26 @@ export class WikipediaService {
       };
     }
 
-    const sections = rawSections
-      .filter((s) => s.index !== undefined)
-      .map((s) => ({
-        index: parseInt(s.index ?? '0', 10),
-        number: s.number ?? '',
-        // `line` is rendered HTML — see tocLineToPlainText for why it is normalized here.
-        title: tocLineToPlainText(s.line ?? ''),
-        // hLevel is a number under tocdata (prop=sections' level was a string).
-        level: s.hLevel ?? 2,
-      }));
+    const sections = rawSections.flatMap((s) => {
+      const index = tocSectionIndex(s.index);
+      if (index === undefined) return [];
+      return [
+        {
+          index,
+          number: s.number ?? '',
+          // `line` is rendered HTML — see tocLineToPlainText for why it is normalized here.
+          title: tocLineToPlainText(s.line ?? ''),
+          // hLevel is a number under tocdata (prop=sections' level was a string).
+          level: s.hLevel ?? 2,
+        },
+      ];
+    });
 
     return {
       title: resolvedTitle,
       pageid: raw.parse?.pageid,
       sections,
+      unindexedHeadings: rawSections.length - sections.length,
       ...pageFacts,
       ...(raw.parse?.redirects?.length && {
         redirect: redirectInfo(raw.parse.redirects, raw.parse),

@@ -3,6 +3,7 @@
  * @module tests/mcp-server/tools/definitions/wikipedia-get-article.tool.test
  */
 
+import { readFileSync } from 'node:fs';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
@@ -11,7 +12,8 @@ import {
   createMockContext,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { decodeCursor } from '@cyanheads/mcp-ts-core/utils';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { wikipediaGetArticle } from '@/mcp-server/tools/definitions/wikipedia-get-article.tool.js';
 import { wikipediaGetSections } from '@/mcp-server/tools/definitions/wikipedia-get-sections.tool.js';
 import { quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
@@ -23,6 +25,7 @@ import {
 import { parseTargets, readBackText } from '../../../helpers/commonmark.js';
 import { listFixture } from '../../../helpers/list-fixtures.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
+import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
 describe('wikipediaGetArticle', () => {
   it('selects only the requested outer table and exposes paging metadata (#67)', async () => {
@@ -177,7 +180,15 @@ describe('wikipediaGetArticle', () => {
     const input = wikipediaGetArticle.input.parse({ title: 'United States', section_index: 0 });
     const result = await wikipediaGetArticle.handler(input, ctx);
 
-    expect(getArticleSectionFn).toHaveBeenCalledWith('United States', 0, 'en', ctx);
+    // No table read and no variant.
+    expect(getArticleSectionFn).toHaveBeenCalledWith(
+      'United States',
+      0,
+      'en',
+      ctx,
+      undefined,
+      undefined,
+    );
     expect(result.content_type).toBe('section');
     // The label the overflow outline prints for the lead, never "Section 0".
     expect(result.section_title).toBe('Introduction');
@@ -255,8 +266,8 @@ describe('wikipediaGetArticle', () => {
       ctx,
     );
 
-    expect(getArticleFullFn).toHaveBeenCalledWith(fragment, 'en', ctx);
-    expect(getArticleSectionFn).toHaveBeenCalledWith(fragment, 1, 'en', ctx);
+    expect(getArticleFullFn).toHaveBeenCalledWith(fragment, 'en', ctx, undefined);
+    expect(getArticleSectionFn).toHaveBeenCalledWith(fragment, 1, 'en', ctx, undefined, undefined);
   });
 
   it('accepts titles that only look illegal (issue #42)', async () => {
@@ -266,7 +277,7 @@ describe('wikipediaGetArticle', () => {
     for (const title of ['100% Cat', 'A_B', 'A+B', ':Cat', 'AC/DC']) {
       const ctx = createMockContext({ errors: wikipediaGetArticle.errors });
       await wikipediaGetArticle.handler(wikipediaGetArticle.input.parse({ title }), ctx);
-      expect(getArticleFullFn).toHaveBeenCalledWith(title, 'en', ctx);
+      expect(getArticleFullFn).toHaveBeenCalledWith(title, 'en', ctx, undefined);
     }
   });
 
@@ -394,7 +405,7 @@ describe('wikipediaGetArticle', () => {
     const input = wikipediaGetArticle.input.parse({ title: 'Python (langage)', language: 'fr' });
     const result = await wikipediaGetArticle.handler(input, ctx);
 
-    expect(getArticleFullFn).toHaveBeenCalledWith('Python (langage)', 'fr', ctx);
+    expect(getArticleFullFn).toHaveBeenCalledWith('Python (langage)', 'fr', ctx, undefined);
     expect(result.language).toBe('fr');
   });
 
@@ -819,6 +830,94 @@ describe('wikipediaGetArticle — lists through the real renderer (#81)', () => 
     expect(content).toBe('Steps:\n\n9. Nine a_b\n10. Ten');
     expect(text).toContain('\nSteps:\n\n9\\. Nine a\\_b\n10\\. Ten');
     expect(readBackText(text.slice(text.indexOf('Steps:')))).toBe(content);
+  });
+});
+
+describe('wikipediaGetArticle — formulas served as MathML alone, through the real renderer (#89)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'test', 'https://en.wikipedia.org');
+  });
+
+  const actionIs = (action: string) => (request: Request) =>
+    new URL(request.url).searchParams.get('action') === action;
+
+  /**
+   * `Euler's identity` at revision 1388094100 as served, from `tests/fixtures/formulas/`: section 0
+   * from `action=parse`, and the full-read extract's lead. Every formula is a visible `<math>` with
+   * no `alttext`, no TeX `<annotation>`, and no fallback image.
+   */
+  const fixture = (name: 'euler-identity-s0' | 'euler-identity-extract') =>
+    (
+      JSON.parse(
+        readFileSync(new URL(`../../../fixtures/formulas/${name}.json`, import.meta.url), 'utf8'),
+      ) as { html: string }
+    ).html;
+
+  /** The display formula alone on its line, the inline formulas in their sentences. */
+  const LEAD = [
+    "In mathematics, Euler's identity (also known as Euler's equation) is the equality",
+    'e^(iπ) + 1 = 0',
+    'where',
+    '',
+    "- e is Euler's number, the base of natural logarithms,",
+    '- i is the imaginary unit, which by definition satisfies i² = −1, and',
+    '- π is pi, the ratio of the circumference of a circle to its diameter.',
+    '',
+    "Euler's identity is named after the Swiss mathematician Leonhard Euler. It is a special case of Euler's formula e^(ix) = cos x + i sin x when evaluated for x = π.",
+  ].join('\n');
+
+  /** Both surfaces of a read whose one upstream answer is `query` or `parse`. */
+  async function read(input: { title: string; section_index?: number }) {
+    const title = "Euler's identity";
+    const http = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: Response.json({
+          parse: { title, pageid: 46740, revid: 1388094100, text: fixture('euler-identity-s0') },
+        }),
+      },
+      {
+        match: actionIs('query'),
+        respond: Response.json({
+          query: {
+            pages: [
+              {
+                pageid: 46740,
+                title,
+                extract: fixture('euler-identity-extract'),
+                revisions: [{ revid: 1388094100, timestamp: '2026-11-26T15:30:03Z' }],
+              },
+            ],
+          },
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await runToolContract(wikipediaGetArticle, input);
+      const content = (result.structuredContent as { content: string }).content;
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('');
+      return { content, text };
+    } finally {
+      http.restore();
+    }
+  }
+
+  it.each([
+    { path: 'a section 0 read', input: { title: "Euler's identity", section_index: 0 } },
+    { path: 'a full read', input: { title: "Euler's identity" } },
+  ])('reads every formula as linear text on both surfaces of $path', async ({ input }) => {
+    const { content, text } = await read(input);
+    expect(content).toContain(LEAD);
+    // content[] escapes only line-leading list markers here; the formulas pass through as written.
+    expect(text).toContain('is the equality\ne^(iπ) + 1 = 0\nwhere\n');
+    expect(text).toContain('satisfies i² = −1, and');
+    expect(text).toContain('e^(ix) = cos x + i sin x when evaluated for x = π.');
+    const from = (body: string) => body.slice(body.indexOf('In mathematics'));
+    expect(readBackText(from(text))).toBe(from(content));
   });
 });
 
@@ -1493,6 +1592,67 @@ describe('scientific rendering through real tool handlers (#68, #71)', () => {
   });
 });
 
+describe('wikipediaGetArticle — transcluded headings in an overflow outline (issue #91)', () => {
+  beforeEach(() => vi.restoreAllMocks());
+
+  it('characterizes a transcluded heading as an unindexed entry beside its indexed parent', async () => {
+    const svc = service();
+    // New Glenn's shape: a numbered heading, then one transcluded from the launch list as `T-1`.
+    const toc = {
+      title: 'New Glenn',
+      tocdata: {
+        sections: [
+          { index: '15', line: 'Statistics' },
+          { index: 'T-1', line: 'Rocket configurations' },
+        ],
+      },
+    };
+    const extract = `<h3>Statistics</h3><p>${'body '.repeat(17000)}</p><h4>Rocket configurations</h4><p>A.</p>`;
+    vi.spyOn(svc, 'actionGet').mockImplementation(async (_language, params) =>
+      params.prop === 'tocdata'
+        ? { parse: toc }
+        : { query: { pages: [{ title: 'New Glenn', pageid: 51585988, extract }] } },
+    );
+    const result = await wikipediaGetArticle.handler(
+      wikipediaGetArticle.input.parse({ title: 'New Glenn' }),
+      createMockContext({ errors: wikipediaGetArticle.errors }),
+    );
+    expect(result.truncated).toBe(true);
+    expect(result.content).toMatch(/^- Statistics — \d+ bytes \(section_index: 15\)$/m);
+    expect(result.content).toContain('- Rocket configurations — 4 bytes\n');
+  });
+
+  it.each(['05', ' 15', '1e1', ''])(
+    'outlines a heading whose tocdata index is %j without a section_index, on both surfaces',
+    async (index) => {
+      const svc = service();
+      const toc = {
+        title: 'New Glenn',
+        tocdata: {
+          sections: [
+            { index, line: 'Statistics' },
+            { index: '18', line: 'See also' },
+          ],
+        },
+      };
+      const extract = `<h3>Statistics</h3><p>${'body '.repeat(17000)}</p><h2>See also</h2><p>A.</p>`;
+      vi.spyOn(svc, 'actionGet').mockImplementation(async (_language, params) =>
+        params.prop === 'tocdata'
+          ? { parse: toc }
+          : { query: { pages: [{ title: 'New Glenn', pageid: 51585988, extract }] } },
+      );
+      const result = await runToolContract(wikipediaGetArticle, { title: 'New Glenn' });
+      const out = wikipediaGetArticle.output.parse(result.structuredContent);
+      expect(out.truncated).toBe(true);
+      expect(out.content).toMatch(/^- Statistics — \d+ bytes$/m);
+      expect(out.content).toContain('- See also — 4 bytes (section_index: 18)\n');
+      const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+      expect(text).toMatch(/^\\- Statistics — \d+ bytes$/m);
+      expect(text).toContain('\\- See also — 4 bytes (section\\_index: 18)\n');
+    },
+  );
+});
+
 describe('wikipediaGetArticle — disambiguation flag (issue #77)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -1893,6 +2053,586 @@ describe('wikipediaGetArticle — disambiguation flag (issue #77)', () => {
     } finally {
       http.restore();
     }
+  });
+});
+
+describe('wikipediaGetArticle — table pages by a caller limit (#85)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'test', 'https://en.wikipedia.org');
+  });
+
+  /** The S&P 500 list's shape: a header row above 503 data rows, rendered `| r1 |` … `| r503 |`. */
+  const TABLE = `<table class="wikitable"><tr><th>H</th></tr>${Array.from({ length: 503 }, (_, i) => `<tr><td>r${i + 1}</td></tr>`).join('')}</table>`;
+  /** A page's table text: the header row and delimiter, then data rows `from` through `to`. */
+  const page = (from: number, to: number) =>
+    [
+      '| H |',
+      '| --- |',
+      ...Array.from({ length: to - from + 1 }, (_, i) => `| r${from + i} |`),
+    ].join('\n');
+  const CLAMPED = 'Requested limit 504 was clamped to 500 rows per page.';
+  const request = { title: 'Tables', section_index: 1, table_index: 1 };
+  const PLAIN = { query: { pages: [{ pageid: 7, title: 'Tables' }] } };
+  const FLAGGED = {
+    query: { pages: [{ pageid: 7, title: 'Tables', pageprops: { disambiguation: '' } }] },
+  };
+
+  const contentText = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.map((block) => block.text ?? '').join('\n');
+  const notice = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { notice?: string }).notice;
+
+  /** A section read whose parse answers {@link TABLE} and whose page-prop lookup answers `lookup`. */
+  function upstream(lookup: unknown = PLAIN) {
+    const actionIs = (action: string) => (req: Request) =>
+      new URL(req.url).searchParams.get('action') === action;
+    const http = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: Response.json({ parse: { title: 'Tables', pageid: 7, revid: 42, text: TABLE } }),
+      },
+      { match: actionIs('query'), respond: Response.json(lookup) },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    return http;
+  }
+
+  it.each([
+    { limit: undefined, rows: 25 },
+    { limit: 3, rows: 3 },
+    { limit: 500, rows: 500 },
+  ])(
+    'reads $rows rows at limit $limit with no notice, on both surfaces',
+    async ({ limit, rows }) => {
+      upstream();
+      const result = await runToolContract(wikipediaGetArticle, {
+        ...request,
+        ...(limit !== undefined && { limit }),
+      });
+      const out = wikipediaGetArticle.output.parse(result.structuredContent);
+      expect(out).toMatchObject({
+        table_rows: 504,
+        row_offset: 0,
+        rows_returned: rows,
+        table_continued: false,
+        content: page(1, rows - 1),
+      });
+      expect(out.next_cursor).toBeTruthy();
+      expect(notice(result)).toBeUndefined();
+      const rendered = contentText(result);
+      expect(rendered).toContain(`**Rows returned:** ${rows}`);
+      expect(rendered).toContain(`**Next cursor:** ${out.next_cursor}`);
+      expect(rendered).toContain(`\n\n${page(1, rows - 1)}`);
+      expect(rendered).not.toContain('clamped');
+    },
+  );
+
+  it('clamps limit 504 to 500 with a notice naming both values on every page, on both surfaces', async () => {
+    upstream();
+    const first = await runToolContract(wikipediaGetArticle, { ...request, limit: 504 });
+    const page1 = wikipediaGetArticle.output.parse(first.structuredContent);
+    expect(page1).toMatchObject({ row_offset: 0, rows_returned: 500, content: page(1, 499) });
+    expect(notice(first)).toBe(CLAMPED);
+    expect(contentText(first)).toContain(quotedNotice(CLAMPED));
+
+    const last = await runToolContract(wikipediaGetArticle, {
+      ...request,
+      cursor: page1.next_cursor,
+      limit: 504,
+    });
+    expect(last.structuredContent).toMatchObject({
+      row_offset: 500,
+      rows_returned: 4,
+      table_continued: true,
+      content: page(500, 503),
+    });
+    expect(last.structuredContent).not.toHaveProperty('next_cursor');
+    expect(notice(last)).toBe(CLAMPED);
+    expect(contentText(last)).toContain(quotedNotice(CLAMPED));
+    expect(contentText(last)).toContain(`\n\n${page(500, 503)}`);
+  });
+
+  it('records the applied limit 500 in next_cursor, not the 504 asked for, on both surfaces', async () => {
+    upstream();
+    const result = await runToolContract(wikipediaGetArticle, { ...request, limit: 504 });
+    const { next_cursor } = wikipediaGetArticle.output.parse(result.structuredContent);
+    expect(decodeCursor(next_cursor as string, createMockContext())).toMatchObject({
+      kind: 'wikipedia_table_v1',
+      offset: 500,
+      limit: 500,
+    });
+    expect(contentText(result)).toContain(`**Next cursor:** ${next_cursor}`);
+  });
+
+  it('joins the clamp notice to the disambiguation notice in one notice, on both surfaces', async () => {
+    upstream(FLAGGED);
+    const alone = notice(await runToolContract(wikipediaGetArticle, request));
+    expect(alone).toContain('disambiguation page');
+    const result = await runToolContract(wikipediaGetArticle, { ...request, limit: 504 });
+    expect(result.structuredContent).toMatchObject({
+      page_type: 'disambiguation',
+      rows_returned: 500,
+      notice: `${alone} ${CLAMPED}`,
+    });
+    expect(contentText(result)).toContain(quotedNotice(`${alone} ${CLAMPED}`));
+  });
+
+  it.each([
+    { read: 'a section read', input: { title: 'Tables', section_index: 1, limit: 5 } },
+    { read: 'a full read', input: { title: 'Tables', limit: 5 } },
+  ])(
+    'rejects limit without table_index on $read as invalid_table before any fetch, on both surfaces',
+    async ({ input }) => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetArticle, input);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining('cursor and limit apply only to a table read'),
+          data: {
+            reason: 'invalid_table',
+            recovery: { hint: expect.stringContaining('table_index') },
+          },
+        },
+      });
+      expect(contentText(result)).toContain('invalid_table');
+      expect(contentText(result)).toContain('cursor and limit apply only to a table read');
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+});
+
+describe('wikipediaGetArticle — script variants through the real service (#88)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'test', 'https://zh.wikipedia.org');
+  });
+
+  const REVISION = 95743377;
+  const TAIWAN_URL = 'https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3';
+
+  /** zh's `meta=siteinfo&siprop=general` variant list, the nine codes its converter accepts. */
+  const ZH_SITEINFO = {
+    query: {
+      general: {
+        lang: 'zh',
+        variants: ZH_VARIANTS.map((code) => ({ code })),
+      },
+    },
+  };
+
+  /** The `section=0` parse of `臺灣` (rev 95743377), its hatnote and first sentence, trimmed from captures. */
+  const lead = (hatnote: string, sentence: string) =>
+    `<div class="mw-content-ltr mw-parser-output" lang="zh" dir="ltr"><div role="note" class="hatnote navigation-not-searchable">${hatnote}</div><p>${sentence}</p></div>`;
+  const LEAD = {
+    stored: lead(
+      '关于國際社會以「臺灣」代稱的國家政權，请见「<b><a href="/wiki/%E4%B8%AD%E8%8F%AF%E6%B0%91%E5%9C%8B" title="中華民國">中華民國</a></b>」。',
+      '<b>臺灣</b>，西隔<a href="/wiki/%E8%87%BA%E7%81%A3%E6%B5%B7%E5%B3%BD" title="臺灣海峽">臺灣海峽</a>與亚洲大陆相望。',
+    ),
+    zhCn: lead(
+      '关于国际社会以“台湾”代称的国家政权，请见“<b><a href="/wiki/%E4%B8%AD%E8%8F%AF%E6%B0%91%E5%9C%8B" title="中华民国">中华民国</a></b>”。',
+      '<b>台湾</b>，西隔<a href="/wiki/%E8%87%BA%E7%81%A3%E6%B5%B7%E5%B3%BD" title="台湾海峡">台湾海峡</a>与亚洲大陆相望。',
+    ),
+  };
+
+  /** A section-1 parse holding one wikitable of three data rows. */
+  const table = (heading: string, cells: readonly string[]) =>
+    `<div class="mw-parser-output"><h2 id="${heading}">${heading}</h2><table class="wikitable"><tr><th>${cells[0]}</th></tr>${cells
+      .slice(1)
+      .map((cell) => `<tr><td>${cell}</td></tr>`)
+      .join('')}</table></div>`;
+  const TABLE = {
+    stored: table('行政區劃', ['名稱', '臺北市', '新北市', '臺中市']),
+    zhCn: table('行政区划', ['名称', '台北市', '新北市', '台中市']),
+  };
+
+  /**
+   * A full-read extract over the outline budget. TextExtracts converts the text and headings under
+   * a variant, never `data-mw-anchor`.
+   */
+  const extract = (body: string, headings: readonly [string, string]) =>
+    `<p>${body.repeat(20000)}</p><h2 data-mw-anchor="名稱由來" data-mw-wikitext="">${headings[0]}</h2><p>${body}</p><h3 data-mw-anchor="別稱" data-mw-wikitext="">${headings[1]}</h3><p>${body}</p>`;
+  const EXTRACT = {
+    stored: extract('福爾摩沙。', ['名稱由來', '別稱']),
+    zhCn: extract('福尔摩沙。', ['名称由来', '别称']),
+  };
+
+  /** `prop=tocdata` rows of `臺灣`: under zh-cn only the `line`s convert, never index or anchor. */
+  const toc = (lines: readonly [string, string, string]) => ({
+    title: '臺灣',
+    pageid: 690,
+    revid: REVISION,
+    tocdata: {
+      sections: [
+        { tocLevel: 1, hLevel: 2, line: lines[0], number: '1', index: '1', anchor: '名稱由來' },
+        { tocLevel: 2, hLevel: 3, line: lines[1], number: '1.1', index: '2', anchor: '別稱' },
+        { tocLevel: 2, hLevel: 3, line: lines[2], number: '2.2', index: '6', anchor: '地質水文' },
+      ],
+    },
+  });
+  const TOC = {
+    stored: toc(['名稱由來', '別稱', '地質水文']),
+    zhCn: toc(['名称由来', '别称', '地质水文']),
+  };
+
+  /** An alias into the 地質水文 section of `臺灣`, read as a full article that needs no outline. */
+  const ALIAS = '台灣地質';
+  const ALIAS_EXTRACT = {
+    stored:
+      '<p>臺灣。</p><h2 data-mw-anchor="地質水文" data-mw-wikitext="">地質水文</h2><p>島嶼。</p>',
+    zhCn: '<p>台湾。</p><h2 data-mw-anchor="地質水文" data-mw-wikitext="">地质水文</h2><p>岛屿。</p>',
+  };
+
+  const params = (request: Request) => new URL(request.url).searchParams;
+  const pick = <T>(choice: { stored: T; zhCn: T }, request: Request) =>
+    params(request).get('variant') === 'zh-cn' ? choice.zhCn : choice.stored;
+
+  /** zh upstream: every text-bearing response converts under `variant=zh-cn`, as the live API does. */
+  function upstream() {
+    const http = createFetchMock([
+      {
+        match: (request) => params(request).get('meta') === 'siteinfo',
+        respond: () => Response.json(ZH_SITEINFO),
+      },
+      {
+        match: (request) => params(request).get('prop') === 'pageprops',
+        respond: () => Response.json({ query: { pages: [{ pageid: 690, title: '臺灣' }] } }),
+      },
+      {
+        match: (request) => params(request).get('prop') === 'tocdata',
+        respond: (request) => Response.json({ parse: pick(TOC, request) }),
+      },
+      {
+        match: (request) => params(request).get('action') === 'parse',
+        respond: (request) =>
+          Response.json({
+            parse: {
+              title: '臺灣',
+              pageid: 690,
+              revid: REVISION,
+              text: pick(params(request).get('section') === '0' ? LEAD : TABLE, request),
+            },
+          }),
+      },
+      {
+        match: (request) => params(request).get('action') === 'query',
+        respond: (request) => {
+          const alias = params(request).get('titles') === ALIAS;
+          return Response.json({
+            query: {
+              ...(alias && { redirects: [{ from: ALIAS, to: '臺灣', tofragment: '地質水文' }] }),
+              pages: [
+                {
+                  pageid: 690,
+                  ns: 0,
+                  title: '臺灣',
+                  extract: pick(alias ? ALIAS_EXTRACT : EXTRACT, request),
+                  fullurl: TAIWAN_URL,
+                  revisions: [{ revid: REVISION, timestamp: '2026-11-21T16:39:28Z' }],
+                },
+              ],
+            },
+          });
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    return http;
+  }
+
+  /**
+   * Each request by what it asks for, with the `variant` it sent, sorted: a section read sends its
+   * parse and its page-property lookup at once.
+   */
+  const sent = (calls: readonly { request: Request }[]) =>
+    calls
+      .map(({ request }) => {
+        const p = params(request);
+        const prop = p.get('prop') ?? '';
+        const kind =
+          p.get('meta') ??
+          (prop === 'text|revid' ? 'parse' : prop.startsWith('extracts') ? 'extracts' : prop);
+        return p.has('variant') ? `${kind} variant=${p.get('variant')}` : kind;
+      })
+      .sort();
+  const contentText = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.map((block) => block.text ?? '').join('\n');
+  const out = (result: { structuredContent?: unknown }) =>
+    wikipediaGetArticle.output.parse(result.structuredContent);
+
+  const LEAD_REQUEST = { title: '臺灣', language: 'zh', section_index: 0 };
+  const TABLE_REQUEST = {
+    title: '臺灣',
+    language: 'zh',
+    section_index: 1,
+    table_index: 1,
+    limit: 2,
+  };
+  const HATNOTE_ZH_CN = '关于国际社会以“台湾”代称的国家政权，请见“中华民国”。';
+
+  describe('without variant (characterization)', () => {
+    it('reads §0 as before: no variant parameter, no siteinfo request, no variant field', async () => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetArticle, LEAD_REQUEST);
+      expect(result.structuredContent).toEqual({
+        title: '臺灣',
+        pageid: 690,
+        content:
+          '关于國際社會以「臺灣」代稱的國家政權，请见「中華民國」。\n\n臺灣，西隔臺灣海峽與亚洲大陆相望。',
+        section_title: 'Introduction',
+        content_type: 'section',
+        truncated: false,
+        revision_id: String(REVISION),
+        language: 'zh',
+      });
+      expect(sent(http.calls)).toEqual(['pageprops', 'parse']);
+      expect(contentText(result)).not.toContain('Variant');
+    });
+
+    it('pages a table as before, its continuation included, with no variant anywhere', async () => {
+      const http = upstream();
+      const first = out(await runToolContract(wikipediaGetArticle, TABLE_REQUEST));
+      const last = out(
+        await runToolContract(wikipediaGetArticle, { ...TABLE_REQUEST, cursor: first.next_cursor }),
+      );
+      expect(first).toMatchObject({
+        content: '| 名稱 |\n| --- |\n| 臺北市 |',
+        row_offset: 0,
+        rows_returned: 2,
+        table_rows: 4,
+      });
+      expect(last).toMatchObject({
+        content: '| 名稱 |\n| --- |\n| 新北市 |\n| 臺中市 |',
+        row_offset: 2,
+        rows_returned: 2,
+        table_continued: true,
+      });
+      expect(first).not.toHaveProperty('variant');
+      expect(last).not.toHaveProperty('variant');
+      expect(sent(http.calls)).toEqual(['pageprops', 'pageprops', 'parse', 'parse']);
+    });
+
+    it('outlines a full read as before, its TOC lookup sending no variant', async () => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetArticle, { title: '臺灣', language: 'zh' });
+      const read = out(result);
+      expect(read).toMatchObject({ title: '臺灣', truncated: true, revision_id: String(REVISION) });
+      expect(read).not.toHaveProperty('variant');
+      expect(read.content).toMatch(/^- 名稱由來 — \d+ bytes \(section_index: 1\)$/m);
+      expect(read.content).toMatch(/^- 別稱 — \d+ bytes \(section_index: 2\)$/m);
+      expect(sent(http.calls)).toEqual(['extracts', 'tocdata']);
+      expect(contentText(result)).not.toContain('Variant');
+    });
+  });
+
+  describe('with variant', () => {
+    it('converts §0 under zh-cn on both surfaces, echoing the variant and keeping the stored title', async () => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetArticle, {
+        ...LEAD_REQUEST,
+        variant: 'zh-cn',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        title: '臺灣',
+        pageid: 690,
+        content: `${HATNOTE_ZH_CN}\n\n台湾，西隔台湾海峡与亚洲大陆相望。`,
+        section_title: 'Introduction',
+        revision_id: String(REVISION),
+        language: 'zh',
+        variant: 'zh-cn',
+      });
+      const rendered = contentText(result);
+      expect(rendered).toContain(HATNOTE_ZH_CN);
+      expect(rendered).toMatch(/^\*\*Variant:\*\* zh-cn$/m);
+      // The page-property lookup is text-free, so it carries no variant.
+      expect(sent(http.calls)).toEqual(['pageprops', 'parse variant=zh-cn', 'siteinfo']);
+    });
+
+    it('sends and echoes a code in the edition list spelling, matched case-insensitively', async () => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetArticle, {
+        ...LEAD_REQUEST,
+        variant: 'ZH-CN',
+      });
+      expect(out(result)).toMatchObject({ variant: 'zh-cn' });
+      expect(sent(http.calls)).toContain('parse variant=zh-cn');
+    });
+
+    it('reads an empty variant as omitted, with the output and requests of a read without one', async () => {
+      const http = upstream();
+      const plain = await runToolContract(wikipediaGetArticle, LEAD_REQUEST);
+      const empty = await runToolContract(wikipediaGetArticle, { ...LEAD_REQUEST, variant: '' });
+      expect(empty.structuredContent).toEqual(plain.structuredContent);
+      expect(empty.content).toEqual(plain.content);
+      expect(sent(http.calls)).toEqual(['pageprops', 'pageprops', 'parse', 'parse']);
+    });
+
+    it('converts each table page by its own call, and redeems a cursor minted with or without a variant', async () => {
+      const http = upstream();
+      const stored = out(await runToolContract(wikipediaGetArticle, TABLE_REQUEST));
+      const first = out(
+        await runToolContract(wikipediaGetArticle, { ...TABLE_REQUEST, variant: 'zh-cn' }),
+      );
+      expect(first).toMatchObject({
+        content: '| 名称 |\n| --- |\n| 台北市 |',
+        row_offset: 0,
+        rows_returned: 2,
+        table_rows: 4,
+        variant: 'zh-cn',
+      });
+      // Conversion leaves the row count and offsets alone, so the two cursors are the same one.
+      expect(first.next_cursor).toBe(stored.next_cursor);
+
+      const converted = out(
+        await runToolContract(wikipediaGetArticle, {
+          ...TABLE_REQUEST,
+          cursor: stored.next_cursor,
+          variant: 'zh-cn',
+        }),
+      );
+      expect(converted).toMatchObject({
+        content: '| 名称 |\n| --- |\n| 新北市 |\n| 台中市 |',
+        row_offset: 2,
+        rows_returned: 2,
+        table_continued: true,
+        variant: 'zh-cn',
+      });
+      const plain = out(
+        await runToolContract(wikipediaGetArticle, { ...TABLE_REQUEST, cursor: first.next_cursor }),
+      );
+      expect(plain).toMatchObject({ content: '| 名稱 |\n| --- |\n| 新北市 |\n| 臺中市 |' });
+      expect(plain).not.toHaveProperty('variant');
+
+      const parses = http.calls.filter(
+        ({ request }) => params(request).get('prop') === 'text|revid',
+      );
+      expect(
+        parses.map(({ request }) => [params(request).get('oldid'), params(request).get('variant')]),
+      ).toEqual([
+        [null, null],
+        [null, 'zh-cn'],
+        [String(REVISION), 'zh-cn'],
+        [String(REVISION), null],
+      ]);
+    });
+
+    it('outlines a zh-cn full read with converted headings matched to verified section_index values', async () => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetArticle, {
+        title: '臺灣',
+        language: 'zh',
+        variant: 'zh-cn',
+      });
+      const read = out(result);
+      expect(read).toMatchObject({
+        title: '臺灣',
+        truncated: true,
+        sections_suggested: true,
+        url: TAIWAN_URL,
+        revision_id: String(REVISION),
+        variant: 'zh-cn',
+      });
+      // A TOC read without the variant keeps stored lines, which match no converted heading.
+      expect(read.content).toMatch(/^- 名称由来 — \d+ bytes \(section_index: 1\)$/m);
+      expect(read.content).toMatch(/^- 别称 — \d+ bytes \(section_index: 2\)$/m);
+      expect(read.content).toMatch(/^- Introduction — \d+ bytes \(section_index: 0\)$/m);
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      const rendered = contentText(result);
+      expect(rendered).toContain('(section\\_index: 1)');
+      expect(rendered).toMatch(/^\*\*Variant:\*\* zh-cn$/m);
+      expect(sent(http.calls)).toEqual([
+        'extracts variant=zh-cn',
+        'siteinfo',
+        'tocdata variant=zh-cn',
+      ]);
+    });
+
+    it('names the converted section an alias targets, from a TOC lookup in the same variant', async () => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetArticle, {
+        title: ALIAS,
+        language: 'zh',
+        variant: 'zh-cn',
+      });
+      expect(result.structuredContent).toMatchObject({
+        title: '臺灣',
+        truncated: false,
+        redirected_from: ALIAS,
+        redirect_section: '地质水文',
+        content: '台湾。\n\n== 地质水文 ==\n\n岛屿。',
+        variant: 'zh-cn',
+        notice:
+          'The alias targets "地质水文". This remains a full-article read; use wikipedia_get_article with section_index: 6 to read that section.',
+      });
+      expect(contentText(result)).toContain('**Redirect section:** 地质水文');
+      expect(sent(http.calls)).toEqual([
+        'extracts variant=zh-cn',
+        'siteinfo',
+        'tocdata variant=zh-cn',
+      ]);
+    });
+  });
+
+  describe('a variant code passed as language', () => {
+    beforeEach(() => {
+      // The edition registry decides which codes are editions, so no base-URL override here.
+      initWikipediaService({} as AppConfig, fakeStorage(), 'test');
+      vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+        hosts: { en: 'https://en.wikipedia.org', zh: 'https://zh.wikipedia.org' },
+        fetchedAt: '2026-11-27T00:00:00.000Z',
+      });
+    });
+
+    it.each([
+      {
+        language: 'zh-cn',
+        message:
+          'Language edition "zh-cn" does not exist on Wikipedia: "zh-cn" is a script variant of the "zh" edition. Pass language: "zh" with variant: "zh-cn".',
+        hint: 'Pass language: "zh" with variant: "zh-cn".',
+        lookups: ['zh.wikipedia.org siteinfo'],
+      },
+      {
+        // Not a variant of anything: no edition answers to "xx", so no variant list is read.
+        language: 'xx-yy',
+        message:
+          'Language edition "xx-yy" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".',
+        hint: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
+        lookups: [],
+      },
+    ])(
+      'rejects language $language as invalid_language before any read, on both surfaces',
+      async ({ language, message, hint, lookups }) => {
+        const http = createFetchMock([
+          {
+            match: (request) => params(request).get('meta') === 'siteinfo',
+            respond: () => Response.json(ZH_SITEINFO),
+          },
+          { match: () => true, respond: () => new Response('read request', { status: 500 }) },
+        ]);
+        http.install();
+        onTestFinished(() => http.restore());
+        const result = await runToolContract(wikipediaGetArticle, { title: '臺灣', language });
+        expect(result.structuredContent).toEqual({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message,
+            data: { language, reason: 'invalid_language', recovery: { hint } },
+          },
+        });
+        expect(contentText(result)).toContain(message);
+        expect(contentText(result)).toContain('invalid_language');
+        expect(
+          http.calls.map(
+            ({ request }) => `${new URL(request.url).hostname} ${params(request).get('meta')}`,
+          ),
+        ).toEqual(lookups);
+      },
+    );
   });
 });
 

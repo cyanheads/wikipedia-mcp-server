@@ -10,9 +10,10 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createInMemoryStorage,
+  createMockContext,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
+import { decodeCursor, encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { wikipediaGetArticle } from '@/mcp-server/tools/definitions/wikipedia-get-article.tool.js';
@@ -20,9 +21,9 @@ import { wikipediaGetReferences } from '@/mcp-server/tools/definitions/wikipedia
 import {
   getWikipediaService,
   initWikipediaService,
-  REFERENCES_PAGE_MAX_BYTES,
 } from '@/services/wikipedia/wikipedia-service.js';
 import { parseInlineText, parseTargets, readBackText } from '../../../helpers/commonmark.js';
+import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
 /** A trimmed `action=parse` capture: `{ source, parse }` (see each file's `source` for URL and date). */
 type Capture = {
@@ -108,6 +109,7 @@ type Page = {
   }>;
   works: Array<{ id: string; text: string; urls?: string[]; dois?: string[] }>;
   next_cursor?: string;
+  variant?: string;
   notice?: string;
 };
 
@@ -119,7 +121,7 @@ function page(result: Result): Page {
 const bytes = (value: string) => Buffer.byteLength(value);
 
 /** Follow next_cursor from the first page to the end, returning every page's result. */
-async function walk(title: string, language = 'en'): Promise<Result[]> {
+async function walk(title: string, language = 'en', limit?: number): Promise<Result[]> {
   const pages: Result[] = [];
   let cursor: string | undefined;
   do {
@@ -127,6 +129,7 @@ async function walk(title: string, language = 'en'): Promise<Result[]> {
       title,
       language,
       ...(cursor && { cursor }),
+      ...(limit !== undefined && { limit }),
     });
     pages.push(result);
     cursor = page(result).next_cursor;
@@ -165,9 +168,9 @@ it('is registered with the server’s tools', () => {
 });
 
 describe('wikipedia_get_references — single-page articles', () => {
-  it('returns Seine’s 57 ungrouped footnotes on one page, on both surfaces', async () => {
+  it('returns Seine’s 57 ungrouped footnotes on one page at a limit covering them, on both surfaces', async () => {
     const http = stubParse('en.wikipedia.org', () => SEINE);
-    const result = await runToolContract(wikipediaGetReferences, { title: 'Seine' });
+    const result = await runToolContract(wikipediaGetReferences, { title: 'Seine', limit: 100 });
     const out = page(result);
 
     expect(out).toMatchObject({
@@ -326,14 +329,17 @@ describe('wikipedia_get_references — single-page articles', () => {
 });
 
 describe('wikipedia_get_references — paging (Barack Obama, 458 footnotes)', () => {
-  it('walks every footnote exactly once, each page within budget on both surfaces', async () => {
+  it('walks every footnote exactly once, 25 to a page by default', async () => {
     const http = stubParse('en.wikipedia.org', (params) => {
       if (params.has('oldid')) expect(params.get('oldid')).toBe('1382497142');
       return OBAMA;
     });
     const pages = await walk('Barack Obama');
 
-    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.map((result) => page(result).references.length)).toEqual([
+      ...Array.from({ length: 18 }, () => 25),
+      8,
+    ]);
     const ids = pages.flatMap((result) => page(result).references.map((entry) => entry.id));
     expect(ids).toHaveLength(458);
     expect(new Set(ids).size).toBe(458);
@@ -344,10 +350,9 @@ describe('wikipedia_get_references — paging (Barack Obama, 458 footnotes)', ()
       const out = page(result);
       expect(out.total_references).toBe(458);
       expect(out.revision_id).toBe('1382497142');
-      expect(bytes(JSON.stringify(result.structuredContent))).toBeLessThanOrEqual(
-        REFERENCES_PAGE_MAX_BYTES,
+      expect(text(result)).toContain(
+        `**Total references:** 458 (${out.references.length} on this page)`,
       );
-      expect(bytes(text(result))).toBeLessThanOrEqual(REFERENCES_PAGE_MAX_BYTES);
     }
     expect(page(pages.at(-1)!).next_cursor).toBeUndefined();
 
@@ -371,28 +376,65 @@ describe('wikipedia_get_references — paging (Barack Obama, 458 footnotes)', ()
     expect(text(doiPage)).not.toContain('10\\.1017');
   });
 
-  it('cuts a page where the next whole footnote would exceed the budget', async () => {
+  it("reports totalCount as the article's 458 footnotes on a page of 25, on both surfaces (#85)", async () => {
     stubParse('en.wikipedia.org', () => OBAMA);
-    const [first, second] = await walk('Barack Obama');
-    const cut = page(first!);
-    const next = page(second!).references[0]!;
+    const result = await runToolContract(wikipediaGetReferences, { title: 'Barack Obama' });
+    expect(page(result).references).toHaveLength(25);
+    expect(result.structuredContent).toMatchObject({ total_references: 458, totalCount: 458 });
+    expect(text(result)).toContain('458 total');
+  });
 
-    // The first page is short of the total, so the cut lands inside the list.
-    expect(cut.references.length).toBeGreaterThan(1);
-    expect(cut.references.length).toBeLessThan(458);
-    // Adding the next footnote — with the cursor the larger page would still carry — breaks the
-    // budget on at least one surface.
-    const grown = { ...cut, references: [...cut.references, next] };
-    const rendered = wikipediaGetReferences.format!(grown as never)
-      .map((block) => ('text' in block ? block.text : ''))
-      .join('');
-    expect(Math.max(bytes(JSON.stringify(grown)), bytes(rendered))).toBeGreaterThan(
-      REFERENCES_PAGE_MAX_BYTES,
+  it("sizes each page from the call's limit, whatever limit the cursor recorded (#85)", async () => {
+    stubParse('en.wikipedia.org', () => OBAMA);
+    const first = page(
+      await runToolContract(wikipediaGetReferences, { title: 'Barack Obama', limit: 3 }),
+    );
+    expect(first.references.map((entry) => entry.id)).toHaveLength(3);
+    const second = page(
+      await runToolContract(wikipediaGetReferences, {
+        title: 'Barack Obama',
+        cursor: first.next_cursor,
+        limit: 7,
+      }),
+    );
+    expect(second.references).toHaveLength(7);
+    const third = page(
+      await runToolContract(wikipediaGetReferences, {
+        title: 'Barack Obama',
+        cursor: second.next_cursor,
+      }),
+    );
+    expect(third.references).toHaveLength(25);
+    const all = page(
+      await runToolContract(wikipediaGetReferences, { title: 'Barack Obama', limit: 35 }),
+    );
+    expect([...first.references, ...second.references, ...third.references]).toEqual(
+      all.references,
     );
   });
 
-  it('reads the last footnote alone and rejects an offset past the end', async () => {
+  it('pages 458 footnotes at the 500 ceiling in one page, and clamps 504 to it with a notice (#85)', async () => {
     stubParse('en.wikipedia.org', () => OBAMA);
+    const ceiling = await runToolContract(wikipediaGetReferences, {
+      title: 'Barack Obama',
+      limit: 500,
+    });
+    expect(page(ceiling).references).toHaveLength(458);
+    expect(page(ceiling).next_cursor).toBeUndefined();
+    expect(page(ceiling)).not.toHaveProperty('notice');
+
+    const clamped = await runToolContract(wikipediaGetReferences, {
+      title: 'Barack Obama',
+      limit: 504,
+    });
+    expect(page(clamped).references).toHaveLength(458);
+    expect(page(clamped).notice).toBe('Requested limit 504 was clamped to 500 footnotes per page.');
+    expect(text(clamped)).toContain('Requested limit 504 was clamped to 500 footnotes per page.');
+  });
+
+  it('reads the last footnote alone from a cursor issued before #85, and rejects an offset past the end', async () => {
+    stubParse('en.wikipedia.org', () => OBAMA);
+    // 40000 is the limit every cursor recorded while pages were cut at 40,000 bytes.
     const cursor = (offset: number) =>
       encodeCursor({
         kind: 'wikipedia_references_v1',
@@ -400,7 +442,7 @@ describe('wikipedia_get_references — paging (Barack Obama, 458 footnotes)', ()
         language: 'en',
         revisionId: 1382497142,
         offset,
-        limit: REFERENCES_PAGE_MAX_BYTES,
+        limit: 40000,
       });
 
     const last = page(
@@ -420,26 +462,26 @@ describe('wikipedia_get_references — paging (Barack Obama, 458 footnotes)', ()
     expect(text(past)).toContain('omit cursor to start again');
   });
 
-  it('returns an oversized footnote alone and keeps walking', async () => {
+  it('holds a footnote over 40,000 bytes on a page of limit footnotes, beside the others (#85)', async () => {
     const big = 'Long note. '.repeat(5000);
     const html = `<p><sup class="reference"><a href="#cite_note-1">[1]</a></sup><sup class="reference"><a href="#cite_note-2">[2]</a></sup><sup class="reference"><a href="#cite_note-3">[3]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="reference-text">Small one.</span></li><li id="cite_note-2"><span class="reference-text">${big}</span></li><li id="cite_note-3"><span class="reference-text">Small three.</span></li></ol>`;
     stubParse('en.wikipedia.org', () => ({
       parse: { title: 'Big', pageid: 1, revid: 7, text: html },
     }));
-    const pages = (await walk('Big')).map(page);
-    expect(pages.map((out) => out.references.map((entry) => entry.label))).toEqual([
-      ['1'],
-      ['2'],
-      ['3'],
+    const pages = await walk('Big');
+    expect(pages.map((result) => page(result).references.map((entry) => entry.label))).toEqual([
+      ['1', '2', '3'],
     ]);
-    expect(bytes(JSON.stringify(pages[1]))).toBeGreaterThan(REFERENCES_PAGE_MAX_BYTES);
+    expect(bytes(JSON.stringify(pages[0]!.structuredContent))).toBeGreaterThan(40000);
+    expect(text(pages[0]!)).toContain(big.trim());
   });
 });
 
 describe('wikipedia_get_references — short citations and works (Augustus, 711 footnotes)', () => {
   it('links each short citation to its full citation on the same page', async () => {
     stubParse('en.wikipedia.org', () => AUGUSTUS);
-    const pages = (await walk('Augustus')).map(page);
+    const results = await walk('Augustus');
+    const pages = results.map(page);
     const entries = pages.flatMap((out) => out.references);
     expect(entries).toHaveLength(711);
     expect(entries.filter((entry) => entry.group === 'lower-alpha')).toHaveLength(46);
@@ -462,8 +504,9 @@ describe('wikipedia_get_references — short citations and works (Augustus, 711 
         text: 'Galinsky, Karl (2012). Augustus: Introduction to the Life of an Emperor. New York: Cambridge University Press. ISBN 978-0-521-74442-3.',
       },
     ]);
-    expect(pages.indexOf(galinskyPage)).toBe(0);
-    const markdown = text(await runToolContract(wikipediaGetReferences, { title: 'Augustus' }));
+    // The 46 lower-alpha notes come first, so footnote 1 is entry 46: the second page of 25.
+    expect(pages.indexOf(galinskyPage)).toBe(1);
+    const markdown = text(results[pages.indexOf(galinskyPage)]!);
     expect(markdown).toContain(
       '- \\[1\\] cite\\_note-FOOTNOTEGalinsky201275–76-1\n  Galinsky 2012, pp. 75–76.\n  Work: CITEREFGalinsky2012',
     );
@@ -481,6 +524,44 @@ describe('wikipedia_get_references — short citations and works (Augustus, 711 
       expect(new Set(listed).size).toBe(listed.length);
       expect(new Set(listed)).toEqual(named);
     }
+  });
+
+  it.each([50, 500])(
+    'walks all 711 footnotes at limit %i, each page naming exactly the works its footnotes cite (#85)',
+    async (limit) => {
+      stubParse('en.wikipedia.org', () => AUGUSTUS);
+      const pages = (await walk('Augustus', 'en', limit)).map(page);
+      const sizes = pages.map((out) => out.references.length);
+      expect(sizes.slice(0, -1).every((size) => size === limit)).toBe(true);
+      expect(sizes.at(-1)).toBe(711 - limit * (pages.length - 1));
+      if (limit === 500) expect(sizes).toEqual([500, 211]);
+      const ids = pages.flatMap((out) => out.references.map((entry) => entry.id));
+      expect(new Set(ids).size).toBe(711);
+      for (const out of pages) {
+        const named = new Set(out.references.flatMap((entry) => entry.work_ids ?? []));
+        expect(new Set(out.works.map((work) => work.id))).toEqual(named);
+        expect(out.works).toHaveLength(named.size);
+      }
+    },
+  );
+
+  it('records the applied limit 500 in next_cursor, not the 504 asked for, on both surfaces (#85)', async () => {
+    stubParse('en.wikipedia.org', () => AUGUSTUS);
+    const first = await runToolContract(wikipediaGetReferences, { title: 'Augustus', limit: 504 });
+    expect(page(first).references).toHaveLength(500);
+    const cursor = page(first).next_cursor as string;
+    expect(decodeCursor(cursor, createMockContext())).toMatchObject({
+      kind: 'wikipedia_references_v1',
+      offset: 500,
+      limit: 500,
+    });
+    expect(text(first)).toContain(cursor);
+
+    const last = page(
+      await runToolContract(wikipediaGetReferences, { title: 'Augustus', cursor, limit: 504 }),
+    );
+    expect(last.references).toHaveLength(211);
+    expect(last.next_cursor).toBeUndefined();
   });
 });
 
@@ -601,7 +682,7 @@ describe('wikipedia_get_references — errors', () => {
     language: 'en',
     revisionId: 1381786474,
     offset: 10,
-    limit: REFERENCES_PAGE_MAX_BYTES,
+    limit: 40000,
   };
 
   it.each([
@@ -622,9 +703,9 @@ describe('wikipedia_get_references — errors', () => {
       encodeCursor({ ...baseCursor, title: 'Loire' }),
       encodeCursor({ ...baseCursor, language: 'fr' }),
       encodeCursor({ ...baseCursor, offset: 0 }),
-      encodeCursor({ ...baseCursor, offset: 1.5 }),
+      // encodeCursor refuses a fractional offset, so a forged one is encoded by hand.
+      Buffer.from(JSON.stringify({ ...baseCursor, offset: 1.5 })).toString('base64url'),
       encodeCursor({ ...baseCursor, revisionId: 0 }),
-      encodeCursor({ ...baseCursor, limit: 100 }),
       encodeCursor({ ...baseCursor, kind: 'wikipedia_table_v1' }),
       encodeCursor({ ...baseCursor, extra: true }),
     ].map((cursor) => ({
@@ -639,6 +720,32 @@ describe('wikipedia_get_references — errors', () => {
     expect(result.structuredContent).toMatchObject({ error: { code, data: { reason } } });
     expect(text(result)).toContain(reason);
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('redeems a cursor whose recorded limit differs from the call, sized by the call (#85)', async () => {
+    const http = stubParse('en.wikipedia.org', () => SEINE);
+    const out = page(
+      await runToolContract(wikipediaGetReferences, {
+        title: 'Seine',
+        cursor: encodeCursor({ ...baseCursor, limit: 100 }),
+        limit: 4,
+      }),
+    );
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('oldid')).toBe('1381786474');
+    const head = page(await runToolContract(wikipediaGetReferences, { title: 'Seine', limit: 14 }));
+    expect(out.references).toEqual(head.references.slice(10, 14));
+  });
+
+  it('joins the clamp notice with the no-footnotes notice on both surfaces (#85)', async () => {
+    stubParse('en.wikipedia.org', () => ALGERIA);
+    const result = await runToolContract(wikipediaGetReferences, {
+      title: 'Districts of Algeria',
+      limit: 600,
+    });
+    const notice = `Requested limit 600 was clamped to 500 footnotes per page. ${'This article has no footnotes.'}`;
+    expect(page(result).notice?.startsWith(notice)).toBe(true);
+    expect(page(result).notice).toContain('find it with wikipedia_get_sections');
+    expect(text(result)).toContain(notice);
   });
 
   it('maps upstream missingtitle and invalidtitle envelopes to the declared reasons', async () => {
@@ -830,6 +937,208 @@ describe('wikipedia_get_references — errors', () => {
     expect(text(result)).toContain('was aborted');
     expect(http.calls).toHaveLength(1);
   });
+});
+
+describe('wikipedia_get_references — script variants (#88)', () => {
+  beforeEach(() => {
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { ...EDITIONS, zh: 'https://zh.wikipedia.org' },
+      fetchedAt: '2026-10-29T00:00:00.000Z',
+    });
+  });
+
+  /** Two footnotes of `珍珠奶茶` (rev 95384724), stored and under zh-cn, trimmed from a full-parse capture. */
+  const REVISION = 95384724;
+  const refs = (texts: readonly [string, string]) =>
+    `<div class="mw-parser-output"><p>珍珠奶茶<sup id="cite_ref-1" class="reference"><a href="#cite_note-1">[1]</a></sup><sup id="cite_ref-2" class="reference"><a href="#cite_note-2">[2]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="mw-cite-backlink"><a href="#cite_ref-1">^</a></span> <span class="reference-text">${texts[0]}</span></li><li id="cite_note-2"><span class="mw-cite-backlink"><a href="#cite_ref-2">^</a></span> <span class="reference-text">${texts[1]}</span></li></ol></div>`;
+  const STORED = [
+    '吳德亮. 珍奶效應另一章　兩大龍頭爭奪發明權. 新台灣新聞週刊. 2004-09-30.',
+    '賴俊廷. 十花堂 茶飲連鎖業新悍將. 經濟日報. 2011-12-17.',
+  ] as const;
+  // Upstream converts the prose and leaves quoted work titles as written.
+  const ZH_CN = [
+    '吴德亮. 珍奶效應另一章　兩大龍頭爭奪發明權. 新台湾新闻周刊. 2004-09-30.',
+    '赖俊廷. 十花堂 茶飲連鎖業新悍將. 经济日报. 2011-12-17.',
+  ] as const;
+  /** A footnote's text as the renderer returns it: the ideographic space folds to a plain one. */
+  const rendered = (footnote: string) => footnote.replace('　', ' ');
+  /** zh's siteinfo and its full parse of `珍珠奶茶`, converted under `variant=zh-cn` as live. */
+  function upstream() {
+    const http = createFetchMock([
+      {
+        match: (request) => {
+          const url = new URL(request.url);
+          return url.hostname === 'zh.wikipedia.org' && url.searchParams.get('meta') === 'siteinfo';
+        },
+        respond: () =>
+          Response.json({
+            query: { general: { lang: 'zh', variants: ZH_VARIANTS.map((code) => ({ code })) } },
+          }),
+      },
+      {
+        match: (request) => {
+          const url = new URL(request.url);
+          return url.hostname === 'zh.wikipedia.org' && url.searchParams.get('action') === 'parse';
+        },
+        respond: (request) =>
+          Response.json({
+            parse: {
+              title: '珍珠奶茶',
+              pageid: 51434,
+              revid: REVISION,
+              text: refs(
+                new URL(request.url).searchParams.get('variant') === 'zh-cn' ? ZH_CN : STORED,
+              ),
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => {
+      http.restore();
+    });
+    return http;
+  }
+
+  /** Each request as what it asks for, its pinned revision, and its variant. */
+  const sent = (http: ReturnType<typeof createFetchMock>) =>
+    http.calls.map(({ request }) => {
+      const params = new URL(request.url).searchParams;
+      return [
+        params.get('meta') ?? params.get('action'),
+        params.get('oldid'),
+        params.get('variant'),
+      ];
+    });
+  const REQUEST = { title: '珍珠奶茶', language: 'zh', limit: 1 };
+
+  it('reads without variant as before: no variant parameter, no siteinfo request, no variant field (characterization)', async () => {
+    const http = upstream();
+    const first = await runToolContract(wikipediaGetReferences, REQUEST);
+    const firstPage = page(first);
+    const last = page(
+      await runToolContract(wikipediaGetReferences, { ...REQUEST, cursor: firstPage.next_cursor }),
+    );
+    expect(firstPage.references.map((entry) => entry.text)).toEqual([rendered(STORED[0])]);
+    expect(last.references.map((entry) => entry.text)).toEqual([STORED[1]]);
+    expect(firstPage).not.toHaveProperty('variant');
+    expect(last).not.toHaveProperty('variant');
+    expect(text(first)).not.toContain('Variant');
+    expect(sent(http)).toEqual([
+      ['parse', null, null],
+      ['parse', String(REVISION), null],
+    ]);
+  });
+
+  it('converts footnote text under zh-cn on both surfaces, the continuation parse included', async () => {
+    const http = upstream();
+    const first = await runToolContract(wikipediaGetReferences, { ...REQUEST, variant: 'zh-cn' });
+    const firstPage = page(first);
+    expect(firstPage).toMatchObject({
+      title: '珍珠奶茶',
+      revision_id: String(REVISION),
+      total_references: 2,
+      references: [{ id: 'cite_note-1', label: '1', text: rendered(ZH_CN[0]) }],
+      variant: 'zh-cn',
+    });
+    expect(text(first)).toContain(rendered(ZH_CN[0]));
+    expect(text(first)).toMatch(/^\*\*Variant:\*\* zh-cn$/m);
+
+    const last = await runToolContract(wikipediaGetReferences, {
+      ...REQUEST,
+      cursor: firstPage.next_cursor,
+      variant: 'zh-cn',
+    });
+    expect(page(last)).toMatchObject({
+      references: [{ id: 'cite_note-2', label: '2', text: ZH_CN[1] }],
+      variant: 'zh-cn',
+    });
+    expect(page(last)).not.toHaveProperty('next_cursor');
+    expect(text(last)).toContain(ZH_CN[1]);
+    expect(sent(http)).toEqual([
+      ['siteinfo', null, null],
+      ['parse', null, 'zh-cn'],
+      ['parse', String(REVISION), 'zh-cn'],
+    ]);
+  });
+
+  it('redeems a cursor minted with or without a variant, each page converting by its own call', async () => {
+    const http = upstream();
+    const plain = page(await runToolContract(wikipediaGetReferences, REQUEST));
+    const converted = page(
+      await runToolContract(wikipediaGetReferences, { ...REQUEST, variant: 'ZH-CN' }),
+    );
+    // Conversion leaves footnote ids and the count alone, so both reads mint the same cursor.
+    expect(converted.next_cursor).toBe(plain.next_cursor);
+    expect(converted.variant).toBe('zh-cn');
+
+    const intoVariant = page(
+      await runToolContract(wikipediaGetReferences, {
+        ...REQUEST,
+        cursor: plain.next_cursor,
+        variant: 'zh-cn',
+      }),
+    );
+    expect(intoVariant.references.map((entry) => entry.text)).toEqual([ZH_CN[1]]);
+    const outOfVariant = page(
+      await runToolContract(wikipediaGetReferences, { ...REQUEST, cursor: converted.next_cursor }),
+    );
+    expect(outOfVariant.references.map((entry) => entry.text)).toEqual([STORED[1]]);
+    expect(outOfVariant).not.toHaveProperty('variant');
+    expect(sent(http)).toEqual([
+      ['parse', null, null],
+      ['siteinfo', null, null],
+      ['parse', null, 'zh-cn'],
+      ['parse', String(REVISION), 'zh-cn'],
+      ['parse', String(REVISION), null],
+    ]);
+  });
+
+  it('reads an empty variant as omitted, with the output and requests of a read without one', async () => {
+    const http = upstream();
+    const plain = await runToolContract(wikipediaGetReferences, REQUEST);
+    const empty = await runToolContract(wikipediaGetReferences, { ...REQUEST, variant: '' });
+    expect(empty.structuredContent).toEqual(plain.structuredContent);
+    expect(empty.content).toEqual(plain.content);
+    expect(sent(http)).toEqual([
+      ['parse', null, null],
+      ['parse', null, null],
+    ]);
+  });
+
+  it.each([
+    {
+      language: 'zh-cn',
+      message:
+        'Language edition "zh-cn" does not exist on Wikipedia: "zh-cn" is a script variant of the "zh" edition. Pass language: "zh" with variant: "zh-cn".',
+      hint: 'Pass language: "zh" with variant: "zh-cn".',
+      requests: [['siteinfo', null, null]],
+    },
+    {
+      // Not a variant of anything: no edition answers to "xx", so no variant list is read.
+      language: 'xx-yy',
+      message:
+        'Language edition "xx-yy" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".',
+      hint: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
+      requests: [],
+    },
+  ])(
+    'rejects language $language as invalid_language before any read, on both surfaces',
+    async ({ language, message, hint, requests }) => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetReferences, { title: '珍珠奶茶', language });
+      expect(result.structuredContent).toEqual({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message,
+          data: { language, reason: 'invalid_language', recovery: { hint } },
+        },
+      });
+      expect(text(result)).toContain(message);
+      expect(text(result)).toContain('invalid_language');
+      expect(sent(http)).toEqual(requests);
+    },
+  );
 });
 
 describe('wikipedia_get_article — section reads still drop footnotes (#72 regression)', () => {

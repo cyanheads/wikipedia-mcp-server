@@ -7,7 +7,6 @@ import { describe, expect, it } from 'vitest';
 import {
   escapeMarkdown,
   escapeMarkdownOutsideBlocks,
-  formatTablePage,
   quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
@@ -67,10 +66,14 @@ describe('escapeMarkdown', () => {
 });
 
 describe('escapeMarkdownOutsideBlocks (issues #49, #50)', () => {
-  it('keeps headerless continuation rows literal even when a data row resembles a delimiter (#67)', () => {
-    expect(formatTablePage('| a \\| b | <script> |\n| --- | --- |\n| tail | value |', true)).toBe(
-      '\\| a \\| b \\| \\<script\\> \\|  \n\\| --- \\| --- \\|  \n\\| tail \\| value \\|',
-    );
+  it('keeps a delimiter-shaped data row below the header a body row on a continuation page (#85)', () => {
+    // A table-page continuation repeats its header row and delimiter, so a later row shaped like a
+    // delimiter sits in the body, where GFM reads it as data.
+    expect(
+      escapeMarkdownOutsideBlocks(
+        '| a \\| b | <script> |\n| --- | --- |\n| --- | --- |\n| tail | value |',
+      ),
+    ).toBe('| a \\| b | \\<script\\> |\n| --- | --- |\n| --- | --- |\n| tail | value |');
   });
   it('matches escapeMarkdown on text with no code block or table row', () => {
     for (const text of [

@@ -28,11 +28,19 @@ const TEST_EDITIONS = new Set([
  *
  * The edition guard every tool handler calls pre-fetch is defaulted to a lookup over
  * {@link TEST_EDITIONS}, so no tool test reaches the live sitematrix endpoint. Pass
- * `isUnknownEdition` in `methods` to override it.
+ * `isUnknownEdition` in `methods` to override it. The script-variant check accepts any code as
+ * spelled, with no siteinfo request; pass `resolveVariant` to model an edition's own list.
  */
 export function mockWikipediaService(methods: Record<string, unknown> = {}): void {
   vi.spyOn(svcModule, 'getWikipediaService').mockReturnValue({
     isUnknownEdition: async (language: string) => !TEST_EDITIONS.has(language.toLowerCase()),
+    resolveVariant: async (
+      _language: string,
+      variant: string | undefined,
+    ): Promise<svcModule.VariantResolution> =>
+      variant === undefined
+        ? { ok: true }
+        : { ok: true, variant: variant as svcModule.ScriptVariant },
     getArticleToc: async () => undefined,
     ...methods,
   } as unknown as svcModule.WikipediaService);

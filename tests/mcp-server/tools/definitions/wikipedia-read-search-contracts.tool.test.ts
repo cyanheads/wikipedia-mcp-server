@@ -1,4 +1,5 @@
 /** @fileoverview Contract regressions for summary, redirects, outlines, and search controls. */
+import { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
@@ -8,8 +9,9 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { wikipediaGetArticle } from '@/mcp-server/tools/definitions/wikipedia-get-article.tool.js';
+import { wikipediaGetReferences } from '@/mcp-server/tools/definitions/wikipedia-get-references.tool.js';
 import { wikipediaGetSections } from '@/mcp-server/tools/definitions/wikipedia-get-sections.tool.js';
 import { wikipediaGetSummary } from '@/mcp-server/tools/definitions/wikipedia-get-summary.tool.js';
 import { wikipediaSearchArticles } from '@/mcp-server/tools/definitions/wikipedia-search-articles.tool.js';
@@ -18,6 +20,7 @@ import {
   getWikipediaService,
   initWikipediaService,
 } from '@/services/wikipedia/wikipedia-service.js';
+import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -111,13 +114,13 @@ it.each([
   { input: { title: 'Tables', section_index: 1, cursor: 'bad' }, reason: 'invalid_table' },
   ...[
     'bad',
-    encodeCursor({ ...tableCursor, offset: 1.5 }),
+    // encodeCursor refuses a fractional offset, so a forged one is encoded by hand.
+    Buffer.from(JSON.stringify({ ...tableCursor, offset: 1.5 })).toString('base64url'),
     encodeCursor({ ...tableCursor, revisionId: 0 }),
     encodeCursor({ ...tableCursor, title: 'Other' }),
     encodeCursor({ ...tableCursor, language: 'fr' }),
     encodeCursor({ ...tableCursor, sectionIndex: 2 }),
     encodeCursor({ ...tableCursor, tableIndex: 2 }),
-    encodeCursor({ ...tableCursor, limit: 100 }),
     encodeCursor({ ...tableCursor, extra: true }),
   ].map((cursor) => ({ input: { ...tableRequest, cursor }, reason: 'invalid_cursor' })),
 ])('rejects $reason before any upstream call on both surfaces (#67)', async ({ input, reason }) => {
@@ -304,7 +307,7 @@ it('declares the table revision_unavailable with a recovery true for a gone and 
   });
 });
 
-it('carries paged rows, revision, cursor and oversize disclosure on both surfaces (#67)', async () => {
+it('carries paged rows, revision, cursor and the repeated header on both surfaces (#67, #85)', async () => {
   const value = 'é_*'.repeat(7000);
   const html = `<table class="wikitable"><caption>Cap</caption><tr><th>H</th></tr><tr><td>${value}</td></tr><tr><td>tail</td></tr></table>`;
   const http = createFetchMock([
@@ -315,7 +318,11 @@ it('carries paged rows, revision, cursor and oversize disclosure on both surface
   ]);
   http.install();
   try {
-    const first = await runToolContract(wikipediaGetArticle, { ...tableRequest, cursor: '' });
+    const first = await runToolContract(wikipediaGetArticle, {
+      ...tableRequest,
+      cursor: '',
+      limit: 1,
+    });
     const page1 = wikipediaGetArticle.output.parse(first.structuredContent);
     expect(page1.content).toBe('Cap\n\n| H |\n| --- |');
     expect(page1.next_cursor).toBeTruthy();
@@ -323,32 +330,33 @@ it('carries paged rows, revision, cursor and oversize disclosure on both surface
     const second = await runToolContract(wikipediaGetArticle, {
       ...tableRequest,
       cursor: page1.next_cursor,
+      limit: 1,
     });
     const page2 = wikipediaGetArticle.output.parse(second.structuredContent);
-    expect(page2.content).toBe(`| ${value} |`);
+    expect(page2.content).toBe(`| H |\n| --- |\n| ${value} |`);
     expect(page2).toMatchObject({
-      oversized_row: true,
       revision_id: '42',
       rows_returned: 1,
       row_offset: 1,
       table_continued: true,
       truncated: false,
     });
-    expect(text(second)).toContain('**Oversized row:** true');
+    expect(page2).not.toHaveProperty('oversized_row');
     expect(text(second)).toContain('**Revision ID:** 42');
-    expect(text(second)).toContain(`\\| ${'é\\_\\*'.repeat(7000)} \\|`);
+    // A continuation page reads as a GFM table: raw delimiters, escaped cells.
+    expect(text(second)).toContain(`| H |\n| --- |\n| ${'é\\_\\*'.repeat(7000)} |`);
     expect(text(second)).toContain(page2.next_cursor);
     const last = await runToolContract(wikipediaGetArticle, {
       ...tableRequest,
       cursor: page2.next_cursor,
     });
     expect(last.structuredContent).toMatchObject({
-      content: '| tail |',
+      content: '| H |\n| --- |\n| tail |',
       row_offset: 2,
       rows_returned: 1,
     });
     expect(last.structuredContent).not.toHaveProperty('next_cursor');
-    expect(text(last)).toContain('\\| tail \\|');
+    expect(text(last)).toContain('| H |\n| --- |\n| tail |');
     // Three pages, each a parse beside its own page-property lookup.
     const parses = callsFor(http.calls, 'parse');
     expect(parses).toHaveLength(3);
@@ -365,6 +373,277 @@ it('carries paged rows, revision, cursor and oversize disclosure on both surface
   } finally {
     http.restore();
   }
+});
+
+describe('table and reference pages by a caller limit (#85)', () => {
+  /** A table read whose parse answers `html` at revision 42 and whose page-prop lookup flags nothing. */
+  function tableUpstream(html: string) {
+    const http = createFetchMock([
+      {
+        match: (request) => new URL(request.url).searchParams.get('action') === 'parse',
+        respond: () => Response.json({ parse: { title: 'Tables', revid: 42, text: html } }),
+      },
+      {
+        match: () => true,
+        respond: () => Response.json({ query: { pages: [{ pageid: 1, title: 'Tables' }] } }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    return http;
+  }
+
+  /** Every surface a caller reads before calling: description, input/output/enrichment schemas, errors. */
+  const declared = (definition: typeof wikipediaGetArticle | typeof wikipediaGetReferences) =>
+    JSON.stringify([
+      definition.description,
+      z.toJSONSchema(definition.input, { io: 'input' }),
+      z.toJSONSchema(definition.output),
+      z.toJSONSchema(z.object(definition.enrichment ?? {})),
+      definition.errors,
+    ]);
+  const BYTE_BUDGET = /40,000|40000|UTF-8 bytes|byte budget|table-text budget/;
+  /** A row or footnote over 40,000 bytes: what a byte cut flagged as oversized or split off alone. */
+  const HUGE = 'x'.repeat(40_001);
+
+  it.each([40000, 100])(
+    "continues a table cursor recording limit %i at its offset, sized by the call's limit",
+    async (recorded) => {
+      const rows = Array.from({ length: 30 }, (_, i) => `<tr><td>r${i + 1}</td></tr>`).join('');
+      const http = tableUpstream(`<table class="wikitable"><tr><th>H</th></tr>${rows}</table>`);
+      const cursor = encodeCursor({ ...tableCursor, limit: recorded });
+      const firstRows = (count: number) =>
+        ['| H |', '| --- |', ...Array.from({ length: count }, (_, i) => `| r${i + 1} |`)].join(
+          '\n',
+        );
+
+      const byDefault = await runToolContract(wikipediaGetArticle, { ...tableRequest, cursor });
+      expect(byDefault.structuredContent).toMatchObject({
+        revision_id: '42',
+        table_rows: 31,
+        row_offset: 1,
+        rows_returned: 25,
+        table_continued: true,
+        content: firstRows(25),
+      });
+      expect(text(byDefault)).toContain(firstRows(25));
+      const sized = await runToolContract(wikipediaGetArticle, {
+        ...tableRequest,
+        cursor,
+        limit: 3,
+      });
+      expect(sized.structuredContent).toMatchObject({
+        row_offset: 1,
+        rows_returned: 3,
+        content: firstRows(3),
+      });
+      expect(text(sized)).toContain('**Rows returned:** 3');
+      const parses = callsFor(http.calls, 'parse');
+      expect(parses).toHaveLength(2);
+      for (const { request } of parses)
+        expect(new URL(request.url).searchParams.get('oldid')).toBe('42');
+    },
+  );
+
+  it('reads the last row alone from a cursor at its offset, and rejects one at table_rows as past the end', async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => `<tr><td>r${i + 1}</td></tr>`).join('');
+    tableUpstream(`<table class="wikitable"><tr><th>H</th></tr>${rows}</table>`);
+    const read = (offset: number) =>
+      runToolContract(wikipediaGetArticle, {
+        ...tableRequest,
+        cursor: encodeCursor({ ...tableCursor, offset }),
+      });
+
+    const last = await read(6);
+    expect(last.structuredContent).toMatchObject({
+      table_rows: 7,
+      row_offset: 6,
+      rows_returned: 1,
+      content: '| H |\n| --- |\n| r6 |',
+    });
+    expect(last.structuredContent).not.toHaveProperty('next_cursor');
+
+    const past = await read(7);
+    expect(past.isError).toBe(true);
+    expect(past.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: 'The table cursor row offset is past the end of the pinned table.',
+        data: {
+          reason: 'invalid_cursor',
+          recovery: { hint: expect.stringContaining('omit cursor') },
+        },
+      },
+    });
+    expect(text(past)).toContain('invalid_cursor');
+    expect(text(past)).toContain('past the end of the pinned table');
+    expect(text(past)).toContain('omit cursor to restart');
+  });
+
+  it('declares no byte budget for table or reference pages, and a references page renders none', () => {
+    expect(declared(wikipediaGetArticle)).not.toMatch(BYTE_BUDGET);
+    expect(declared(wikipediaGetReferences)).not.toMatch(BYTE_BUDGET);
+    const rendered = wikipediaGetReferences.format!({
+      title: 'Big',
+      pageid: 1,
+      url: 'https://example.org/wiki/Big',
+      revision_id: '7',
+      total_references: 2,
+      references: [
+        { id: 'cite_note-1', label: '1', text: HUGE },
+        { id: 'cite_note-2', label: '2', text: 'Small.' },
+      ],
+      works: [],
+      next_cursor: 'next',
+    })
+      .map((block) => ('text' in block ? block.text : ''))
+      .join('\n');
+    expect(rendered).toContain(HUGE);
+    expect(rendered.replaceAll(HUGE, '')).not.toMatch(BYTE_BUDGET);
+  });
+
+  it('returns a row over 40,000 bytes beside the rows after it, with no byte-budget line', async () => {
+    tableUpstream(
+      `<table class="wikitable"><tr><th>H</th></tr><tr><td>${HUGE}</td></tr><tr><td>tail</td></tr></table>`,
+    );
+    const result = await runToolContract(wikipediaGetArticle, {
+      ...tableRequest,
+      cursor: encodeCursor(tableCursor),
+    });
+    expect(result.structuredContent).toMatchObject({
+      row_offset: 1,
+      rows_returned: 2,
+      content: `| H |\n| --- |\n| ${HUGE} |\n| tail |`,
+    });
+    expect(result.structuredContent).not.toHaveProperty('oversized_row');
+    expect(text(result)).toContain(`| ${HUGE} |\n| tail |`);
+    expect(text(result).replaceAll(HUGE, '')).not.toMatch(BYTE_BUDGET);
+  });
+});
+
+describe('script variants checked before any read request (#88)', () => {
+  /** The configured host's `meta=siteinfo&siprop=general`: zh lists its converter's codes, en has no `variants`. */
+  const SITEINFO = {
+    zh: { query: { general: { lang: 'zh', variants: ZH_VARIANTS.map((code) => ({ code })) } } },
+    en: { query: { general: { lang: 'en' } } },
+  };
+  const LIST_UNREADABLE =
+    'Could not read the script variants the "zh" edition accepts, so variant cannot be checked. Retry the call, or omit variant to read the text as stored.';
+
+  type Result = Awaited<ReturnType<typeof runToolContract>>;
+  /** Every read a `variant` gates, each on both sides of the branch its handler takes. */
+  const READS: Array<{
+    read: string;
+    call: (language: string, variant: string) => Promise<Result>;
+  }> = [
+    {
+      read: 'wikipedia_get_summary',
+      call: (language, variant) =>
+        runToolContract(wikipediaGetSummary, { title: '臺灣', language, variant }),
+    },
+    {
+      read: 'wikipedia_get_sections',
+      call: (language, variant) =>
+        runToolContract(wikipediaGetSections, { title: '臺灣', language, variant }),
+    },
+    {
+      read: 'a wikipedia_get_article full read',
+      call: (language, variant) =>
+        runToolContract(wikipediaGetArticle, { title: '臺灣', language, variant }),
+    },
+    {
+      read: 'a wikipedia_get_article section read',
+      call: (language, variant) =>
+        runToolContract(wikipediaGetArticle, {
+          title: '臺灣',
+          language,
+          section_index: 0,
+          variant,
+        }),
+    },
+    {
+      read: 'a wikipedia_get_article table continuation',
+      call: (language, variant) =>
+        runToolContract(wikipediaGetArticle, {
+          ...tableRequest,
+          language,
+          cursor: encodeCursor({ ...tableCursor, language }),
+          variant,
+        }),
+    },
+    {
+      read: 'a wikipedia_get_references first page',
+      call: (language, variant) =>
+        runToolContract(wikipediaGetReferences, { title: '臺灣', language, variant }),
+    },
+  ];
+
+  /** The host answers siteinfo with `siteinfo`; any other request is a read the check should have preceded. */
+  function variantUpstream(siteinfo: () => Response) {
+    const http = createFetchMock([
+      {
+        match: (request) => new URL(request.url).searchParams.get('meta') === 'siteinfo',
+        respond: siteinfo,
+      },
+      { match: () => true, respond: () => new Response('read request', { status: 500 }) },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    return http;
+  }
+  const requested = (http: ReturnType<typeof createFetchMock>) =>
+    http.calls.map(({ request }) => new URL(request.url).searchParams.get('meta') ?? 'read');
+
+  it.each(
+    READS.flatMap((read) => [
+      { ...read, edition: 'zh' as const, variant: 'zh-xx', variants: ZH_VARIANTS },
+      { ...read, edition: 'en' as const, variant: 'zh-cn', variants: [] },
+    ]),
+  )(
+    'rejects $variant on $edition as invalid_variant on $read before any read request, on both surfaces',
+    async ({ call, edition, variant, variants }) => {
+      const http = variantUpstream(() => Response.json(SITEINFO[edition]));
+      const result = await call(edition, variant);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_variant',
+            language: edition,
+            variant,
+            variants,
+            recovery: { hint: expect.any(String) },
+          },
+        },
+      });
+      const { message } = (result.structuredContent as { error: { message: string } }).error;
+      // This file runs the service under a single-instance override, whose host's list governs.
+      expect(message).toContain('the configured Wikipedia host');
+      for (const code of variants) expect(message).toContain(`"${code}"`);
+      expect(text(result)).toContain(message);
+      expect(text(result)).toContain('invalid_variant');
+      expect(requested(http)).toEqual(['siteinfo']);
+    },
+  );
+
+  it.each(READS)(
+    'fails $read as ServiceUnavailable when the variant list cannot be read, before any read request',
+    async ({ call }) => {
+      vi.useFakeTimers();
+      const http = variantUpstream(() => new Response('Unavailable', { status: 503 }));
+      const pending = call('zh', 'zh-cn');
+      await vi.runAllTimersAsync();
+      const result = await pending;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.ServiceUnavailable, message: LIST_UNREADABLE },
+      });
+      expect(text(result)).toContain(LIST_UNREADABLE);
+      // Two attempts at the list, then the failure, and never a read.
+      expect(requested(http)).toEqual(['siteinfo', 'siteinfo']);
+    },
+  );
 });
 
 it('characterizes an empty valid regex search through the HTTP seam', async () => {
@@ -1072,9 +1351,15 @@ it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFIN
       for (const result of [
         await runToolContract(wikipediaSearchArticles, { query: 'Physics', limit }),
         await runToolContract(wikipediaSearchNearby, { latitude: 0, longitude: 0, limit }),
+        await runToolContract(wikipediaGetArticle, { ...tableRequest, limit }),
+        await runToolContract(wikipediaGetReferences, { title: 'Seine', limit }),
       ]) {
+        // The issue names the limit value, not an unrecognized key.
         expect(result.structuredContent).toMatchObject({
-          error: { code: JsonRpcErrorCode.InvalidParams },
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            data: { issues: [expect.objectContaining({ path: ['limit'] })] },
+          },
         });
       }
       expect(http.calls).toHaveLength(0);

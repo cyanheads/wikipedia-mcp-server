@@ -7,6 +7,12 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
 import {
+  checkVariant,
+  unknownEditionFailure,
+  variantInput,
+  variantOutput,
+} from '@/mcp-server/tools/utils/script-variant.js';
+import {
   getWikipediaService,
   isBlankTitle,
   isInvalidTitle,
@@ -29,10 +35,21 @@ const LEAD_SECTION_ENTRY = {
   level: 1,
 } as const;
 
+/**
+ * The notice for table-of-contents rows left out because their `index` names no section of this
+ * page — headings transcluded from another page. Their text sits inside the wikitext span of the
+ * last local heading before the transclusion, so that listed section's read returns it.
+ */
+function unindexedNotice(count: number): string {
+  return count === 1
+    ? '1 heading is not listed: it is transcluded from another page and has no section_index of its own. wikipedia_get_article returns it inside the listed section above it.'
+    : `${count} headings are not listed: they are transcluded from another page and have no section_index of their own. wikipedia_get_article returns each inside the listed section above it.`;
+}
+
 export const wikipediaGetSections = tool('wikipedia_get_sections', {
   title: 'Get Wikipedia Article Sections',
   description:
-    'Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. "2.1"), and section_index values. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia\'s own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically.',
+    'Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. "2.1"), and section_index values. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia\'s own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section. Headings transcluded from another page have no section_index of their own and are left out, with a notice giving their count; wikipedia_get_article returns each inside the listed section above it. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -44,6 +61,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       .string()
       .default('en')
       .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    variant: variantInput,
   }),
   output: z.object({
     redirected_from: z.string().optional().describe('Original alias followed to this article.'),
@@ -100,6 +118,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       .describe(
         'Visible categories the article belongs to, without the namespace prefix and with spaces for underscores. Pass one to wikipedia_search_articles as incategory:"<name>", writing any double quote in the name as \\".',
       ),
+    variant: variantOutput,
     language: z.string().describe('Language edition queried.'),
   }),
 
@@ -107,7 +126,9 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
     notice: z
       .string()
       .optional()
-      .describe('Guidance for a disambiguation page, whose sections group candidate articles.'),
+      .describe(
+        'Guidance for a disambiguation page, whose sections group candidate articles, and the count of transcluded headings left out of sections.',
+      ),
   },
 
   errors: [
@@ -138,6 +159,12 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
+    {
+      reason: 'invalid_variant',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
+    },
   ],
 
   async handler(input, ctx) {
@@ -155,11 +182,8 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
     // Reject a code that names no Wikipedia edition, checked against the live sitematrix registry
     // (skipped when a single-instance base-URL override is set — that host may serve any editions).
     if (await svc.isUnknownEdition(language, ctx)) {
-      throw ctx.fail(
-        'invalid_language',
-        `Language edition "${language}" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".`,
-        { language },
-      );
+      const failure = await unknownEditionFailure(svc, language, ctx);
+      throw ctx.fail('invalid_language', failure.message, failure.data);
     }
 
     // Reject a blank/whitespace-only title before any fetch — the parse API otherwise returns a
@@ -186,11 +210,16 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       );
     }
 
-    ctx.log.info('Fetching sections', { title: input.title, language });
+    // Every gate before the read has passed; an unchecked code would read as applied upstream.
+    const check = await checkVariant(svc, language, input.variant, ctx);
+    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+    const { variant } = check;
+
+    ctx.log.info('Fetching sections', { title: input.title, language, variant });
 
     let result: Awaited<ReturnType<typeof svc.getSections>>;
     try {
-      result = await svc.getSections(input.title, language, ctx);
+      result = await svc.getSections(input.title, language, ctx, variant);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
@@ -202,7 +231,8 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       throw err;
     }
 
-    if (result.sections.length === 0) {
+    // A table of contents of transcluded rows alone still answers: the lead entry holds them all.
+    if (result.sections.length === 0 && result.unindexedHeadings === 0) {
       throw ctx.fail(
         'no_sections',
         result.disambiguation
@@ -221,11 +251,15 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
 
     ctx.log.info('Sections fetched', { title: input.title, count: result.sections.length });
 
+    // One notice call carries both: a second ctx.enrich.notice() would replace the first.
+    const notices: string[] = [];
     if (result.disambiguation) {
-      ctx.enrich.notice(
+      notices.push(
         'This is a disambiguation page: its sections group the articles the title can refer to rather than covering one topic. Use wikipedia_search_articles to find the intended article, or pass a candidate title the page lists to wikipedia_get_article.',
       );
     }
+    if (result.unindexedHeadings > 0) notices.push(unindexedNotice(result.unindexedHeadings));
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     // The lead is prepended here rather than in the service so `no_sections` keeps meaning "this
     // article has no headed sections" — upstream's own table of contents is what that judges.
@@ -240,6 +274,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       total_sections: sections.length,
       ...(result.disambiguation && { page_type: 'disambiguation' as const }),
       categories: result.categories,
+      ...(variant && { variant }),
       language,
     };
   },
@@ -253,6 +288,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       '',
     ];
     if (result.page_type) lines.push(`**Page type:** ${result.page_type}`);
+    if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
     if (result.redirected_from)
       lines.push(`**Redirected from:** ${escapeMarkdown(result.redirected_from)}`);
     if (result.redirect_section)

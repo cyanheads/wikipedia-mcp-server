@@ -20,6 +20,7 @@ import {
 import { parseTargets, readBackText } from '../../../helpers/commonmark.js';
 import { mercurySummary } from '../../../helpers/list-fixtures.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
+import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
 /** The joined text of every text block format() returns. */
 function renderText(output: Parameters<NonNullable<typeof wikipediaGetSummary.format>>[0]): string {
@@ -84,7 +85,7 @@ describe('wikipediaGetSummary', () => {
     const input = wikipediaGetSummary.input.parse({ title: 'Ayiti', language: 'ht' });
     const result = await wikipediaGetSummary.handler(input, ctx);
 
-    expect(getSummaryFn).toHaveBeenCalledWith('Ayiti', 'ht', ctx);
+    expect(getSummaryFn).toHaveBeenCalledWith('Ayiti', 'ht', ctx, undefined);
     expect(result.language).toBe('ht');
   });
 
@@ -101,7 +102,12 @@ describe('wikipediaGetSummary', () => {
     });
     const result = await wikipediaGetSummary.handler(input, ctx);
 
-    expect(getSummaryFn).toHaveBeenCalledWith('Python (programming language)', 'simple', ctx);
+    expect(getSummaryFn).toHaveBeenCalledWith(
+      'Python (programming language)',
+      'simple',
+      ctx,
+      undefined,
+    );
     expect(result.language).toBe('simple');
   });
 
@@ -280,7 +286,7 @@ describe('wikipediaGetSummary', () => {
     ]) {
       const ctx = createMockContext({ errors: wikipediaGetSummary.errors });
       await wikipediaGetSummary.handler(wikipediaGetSummary.input.parse({ title }), ctx);
-      expect(getSummaryFn).toHaveBeenCalledWith(title, 'en', ctx);
+      expect(getSummaryFn).toHaveBeenCalledWith(title, 'en', ctx, undefined);
     }
   });
 
@@ -302,7 +308,7 @@ describe('wikipediaGetSummary', () => {
     const input = wikipediaGetSummary.input.parse({ title: 'Python (langage)', language: 'fr' });
     const result = await wikipediaGetSummary.handler(input, ctx);
 
-    expect(getSummaryFn).toHaveBeenCalledWith('Python (langage)', 'fr', ctx);
+    expect(getSummaryFn).toHaveBeenCalledWith('Python (langage)', 'fr', ctx, undefined);
     expect(result.language).toBe('fr');
   });
 
@@ -1024,6 +1030,272 @@ describe('wikipedia_get_summary — redirects through the real service (issue #8
     });
     expect(contentText(result)).toContain('was aborted');
     expect(http.calls).toHaveLength(2);
+  });
+});
+
+describe('wikipedia_get_summary — script variants through the real service (#88)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'wikipedia-mcp-server/test');
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { en: 'https://en.wikipedia.org', zh: 'https://zh.wikipedia.org' },
+      fetchedAt: '2026-11-27T00:00:00.000Z',
+    });
+  });
+
+  /** The REST summary of `台灣` (rev 95743377), stored and under `Accept-Language: zh-cn`, trimmed. */
+  const taiwanRest = (extract: string, description: string) => ({
+    type: 'standard',
+    title: '臺灣',
+    pageid: 690,
+    wikibase_item: 'Q22502',
+    description,
+    extract,
+    extract_html: `<p>${extract}</p>`,
+    content_urls: { desktop: { page: 'https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3' } },
+    revision: '95743377',
+    timestamp: '2026-11-21T16:39:28Z',
+  });
+  const REST_STORED = taiwanRest(
+    '臺灣，是位於東亞的島嶼，西隔臺灣海峽與亚洲大陆相望。',
+    '位於西太平洋的東亞島嶼，現今中華民國的主要國土',
+  );
+  const REST_ZH_CN = taiwanRest(
+    '台湾，是位于东亚的岛屿，西隔台湾海峡与亚洲大陆相望。',
+    '位于西太平洋的东亚岛屿，现今中华民国的主要国土',
+  );
+
+  /**
+   * zh and en upstream: siteinfo per host, and the REST summary and redirect lookup of `台灣`, each
+   * converted only when the request asked for zh-cn — so converted text proves the variant reached
+   * the wire. `siteinfo` replaces every siteinfo answer when given. Any other request fails.
+   */
+  function upstream(siteinfo?: unknown) {
+    const http = createFetchMock([
+      {
+        match: (request) => new URL(request.url).searchParams.get('meta') === 'siteinfo',
+        respond: (request) =>
+          Response.json(
+            siteinfo ??
+              (new URL(request.url).host === 'zh.wikipedia.org'
+                ? { query: { general: { variants: ZH_VARIANTS.map((code) => ({ code })) } } }
+                : { query: { general: { lang: 'en' } } }),
+          ),
+      },
+      {
+        match: (request) => new URL(request.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+        respond: (request) =>
+          Response.json(
+            request.headers.get('accept-language') === 'zh-cn' ? REST_ZH_CN : REST_STORED,
+          ),
+      },
+      {
+        match: (request) => new URL(request.url).searchParams.get('prop') === 'tocdata',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: '臺灣',
+              pageid: 690,
+              redirects: [{ from: '台灣', to: '臺灣' }],
+              tocdata: { sections: [] },
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => {
+      http.restore();
+    });
+    return http;
+  }
+
+  /** Each request as `<what> <variant sent>`: `rest` for REST, else its `meta` or `prop`. */
+  const requestsOf = (http: ReturnType<typeof upstream>) =>
+    http.calls.map(({ request }) => {
+      const url = new URL(request.url);
+      return url.pathname.startsWith('/api/rest_v1/')
+        ? `rest ${request.headers.get('accept-language') ?? '-'}`
+        : `${url.searchParams.get('meta') ?? url.searchParams.get('prop')} ${url.searchParams.get('variant') ?? '-'}`;
+    });
+
+  const text = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('');
+
+  /** The answer for `台灣` on both surfaces, stored or converted; `variant` rides only the second. */
+  const taiwanOutput = (rest: typeof REST_STORED) => ({
+    title: '臺灣',
+    redirected_from: '台灣',
+    page_type: 'standard',
+    pageid: 690,
+    wikibase_item: 'Q22502',
+    description: rest.description,
+    extract: rest.extract,
+    url: 'https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3',
+    revision_id: '95743377',
+    last_modified: '2026-11-21T16:39:28Z',
+    language: 'zh',
+  });
+  const taiwanText = (rest: typeof REST_STORED, variantLine: string[]) =>
+    [
+      '# 臺灣',
+      `*${rest.description}*`,
+      '**Type:** standard | **Language:** zh',
+      ...variantLine,
+      '**Redirected from:** 台灣',
+      '**Page ID:** 690',
+      '**Wikidata QID:** Q22502',
+      '**URL:** [zh.wikipedia.org](<https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3>)',
+      '**Revision ID:** 95743377',
+      '**Last modified:** 2026-11-21T16:39:28Z',
+      '',
+      rest.extract,
+    ].join('\n');
+
+  it('converts the extract and description under a variant, echoing it in the list spelling', async () => {
+    const http = upstream();
+    const result = await runToolContract(wikipediaGetSummary, {
+      title: '台灣',
+      language: 'zh',
+      variant: 'zh-CN',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual({ ...taiwanOutput(REST_ZH_CN), variant: 'zh-cn' });
+    expect(result.structuredContent).toMatchObject({
+      extract: expect.stringContaining('西隔台湾海峡与亚洲大陆相望'),
+    });
+    expect(text(result)).toBe(taiwanText(REST_ZH_CN, ['**Variant:** zh-cn']));
+    expect(requestsOf(http)).toEqual(['siteinfo -', 'rest zh-cn', 'tocdata zh-cn']);
+  });
+
+  it.each([
+    ['omitted', {}],
+    ['""', { variant: '' }],
+  ])(
+    'reads the stored text with no lookup and no variant field when variant is %s',
+    async (_name, extra) => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetSummary, {
+        title: '台灣',
+        language: 'zh',
+        ...extra,
+      });
+
+      expect(result.structuredContent).toEqual(taiwanOutput(REST_STORED));
+      expect(text(result)).toBe(taiwanText(REST_STORED, []));
+      expect(requestsOf(http)).toEqual(['rest -', 'tocdata -']);
+    },
+  );
+
+  it.each([
+    {
+      name: "a code zh does not list, naming zh's codes",
+      language: 'zh',
+      variant: 'zh-xx',
+      message:
+        'Variant "zh-xx" is not one the "zh" edition converts to. Its variants are "zh", "zh-hans", "zh-hant", "zh-cn", "zh-hk", "zh-mo", "zh-my", "zh-sg", "zh-tw".',
+      variants: ZH_VARIANTS,
+      hint: 'Pass one of the listed variants as variant, or omit variant to read the text as stored.',
+    },
+    {
+      name: 'any code on en, which has none',
+      language: 'en',
+      variant: 'zh-cn',
+      message:
+        'Variant "zh-cn" cannot apply: the "en" edition has no script variants. Omit variant to read its text as stored.',
+      variants: [],
+      hint: 'Omit variant: the "en" edition has no script variants.',
+    },
+  ])(
+    'refuses $name as invalid_variant before any read',
+    async ({ language, variant, message, variants, hint }) => {
+      const http = upstream();
+      const result = await runToolContract(wikipediaGetSummary, {
+        title: '台灣',
+        language,
+        variant,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toEqual({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message,
+          data: { language, variant, variants, reason: 'invalid_variant', recovery: { hint } },
+        },
+      });
+      expect(text(result)).toBe(
+        `Error: ${message}\n\nRecovery: ${hint}\n\n(reason invalid_variant)`,
+      );
+      expect(requestsOf(http)).toEqual(['siteinfo -']);
+    },
+  );
+
+  it('refuses a title that names no page before the variant lookup', async () => {
+    const http = upstream();
+    const result = await runToolContract(wikipediaGetSummary, {
+      title: 'Cat|Dog',
+      language: 'zh',
+      variant: 'zh-xx',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_title' } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('fails as ServiceUnavailable, with nothing read, when the variant list cannot be read', async () => {
+    const http = upstream({ error: { code: 'internal_api_error' } });
+    const result = await runToolContract(wikipediaGetSummary, {
+      title: '台灣',
+      language: 'zh',
+      variant: 'zh-cn',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message:
+          'Could not read the script variants the "zh" edition accepts, so variant cannot be checked. Retry the call, or omit variant to read the text as stored.',
+      },
+    });
+    expect(requestsOf(http)).toEqual(['siteinfo -']);
+  });
+
+  it('names language: "zh" with variant: "zh-cn" when the variant code is passed as language', async () => {
+    const http = upstream();
+    const result = await runToolContract(wikipediaGetSummary, { title: '台灣', language: 'zh-cn' });
+    const hint = 'Pass language: "zh" with variant: "zh-cn".';
+    const message = `Language edition "zh-cn" does not exist on Wikipedia: "zh-cn" is a script variant of the "zh" edition. ${hint}`;
+
+    expect(result.structuredContent).toEqual({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message,
+        data: { language: 'zh-cn', reason: 'invalid_language', recovery: { hint } },
+      },
+    });
+    expect(text(result)).toBe(`Error: ${message}\n\n(reason invalid_language)`);
+    expect(requestsOf(http)).toEqual(['siteinfo -']);
+  });
+
+  it('keeps the plain invalid_language message for a code that is no variant of its edition', async () => {
+    const http = upstream();
+    const result = await runToolContract(wikipediaGetSummary, { title: '台灣', language: 'zh-xx' });
+
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message:
+          'Language edition "zh-xx" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".',
+        data: {
+          language: 'zh-xx',
+          reason: 'invalid_language',
+          recovery: { hint: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".' },
+        },
+      },
+    });
+    expect(requestsOf(http)).toEqual(['siteinfo -']);
   });
 });
 

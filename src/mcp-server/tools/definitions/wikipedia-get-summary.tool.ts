@@ -12,6 +12,12 @@ import {
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
 import {
+  checkVariant,
+  unknownEditionFailure,
+  variantInput,
+  variantOutput,
+} from '@/mcp-server/tools/utils/script-variant.js';
+import {
   getWikipediaService,
   isBlankTitle,
   isInvalidTitle,
@@ -36,7 +42,7 @@ function redirectSectionNotice(index: number | undefined): string {
 export const wikipediaGetSummary = tool('wikipedia_get_summary', {
   title: 'Get Wikipedia Summary',
   description:
-    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the revision the extract was read from, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". For the lead section in full, call wikipedia_get_article with section_index 0. Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
+    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the revision the extract was read from, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". For the lead section in full, call wikipedia_get_article with section_index 0. Wikipedia\'s summary service removes formulas from the extract, leaving gaps ("is the equality where"); that section_index 0 read carries them. variant is passed to the same summary service, which does not convert on every edition: on sr the extract and description can come back in either script whatever variant asks for, so read section_index 0 with wikipedia_get_article and the same variant for converted text. Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -48,6 +54,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       .string()
       .default('en')
       .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    variant: variantInput,
   }),
   output: z.object({
     title: z.string().describe('Resolved article title (may differ from input for redirects).'),
@@ -113,6 +120,9 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       .string()
       .optional()
       .describe('ISO 8601 timestamp of that revision, for dating the content.'),
+    variant: variantOutput.describe(
+      'Script variant requested from the summary service, spelled as the edition lists it ("zh-cn" for "zh-CN"). That service does not convert on every edition (on sr the text can come back in either script); wikipedia_get_article with section_index 0 and the same variant returns converted text. Absent when no variant was requested.',
+    ),
     language: z.string().describe('Language edition queried.'),
   }),
 
@@ -146,6 +156,12 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
+    {
+      reason: 'invalid_variant',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
+    },
   ],
 
   async handler(input, ctx) {
@@ -163,11 +179,8 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
     // Reject a code that names no Wikipedia edition, checked against the live sitematrix registry
     // (skipped when a single-instance base-URL override is set — that host may serve any editions).
     if (await svc.isUnknownEdition(language, ctx)) {
-      throw ctx.fail(
-        'invalid_language',
-        `Language edition "${language}" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".`,
-        { language },
-      );
+      const failure = await unknownEditionFailure(svc, language, ctx);
+      throw ctx.fail('invalid_language', failure.message, failure.data);
     }
 
     // Reject a blank/whitespace-only title before any fetch — otherwise the REST endpoint returns a
@@ -194,11 +207,16 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       );
     }
 
-    ctx.log.info('Fetching summary', { title: input.title, language });
+    // Every gate before the read has passed; an unchecked code would read as applied upstream.
+    const check = await checkVariant(svc, language, input.variant, ctx);
+    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+    const { variant } = check;
+
+    ctx.log.info('Fetching summary', { title: input.title, language, variant });
 
     let result: Awaited<ReturnType<typeof svc.getSummary>>;
     try {
-      result = await svc.getSummary(input.title, language, ctx);
+      result = await svc.getSummary(input.title, language, ctx, variant);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
@@ -242,6 +260,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       url: result.url,
       revision_id: result.revisionId,
       last_modified: result.lastModified,
+      ...(variant && { variant }),
       language,
     };
   },
@@ -252,6 +271,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
     lines.push(`# ${escapeMarkdown(result.title)}`);
     if (result.description) lines.push(`*${escapeMarkdown(result.description)}*`);
     lines.push(`**Type:** ${result.page_type} | **Language:** ${result.language}`);
+    if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
     if (result.redirected_from)
       lines.push(`**Redirected from:** ${escapeMarkdown(result.redirected_from)}`);
     if (result.redirect_section)

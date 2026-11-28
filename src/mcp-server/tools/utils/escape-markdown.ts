@@ -4,12 +4,7 @@
  */
 
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import {
-  fenceCodeBlock,
-  parseTableRow,
-  splitTextBlocks,
-  tableRow,
-} from '@/services/wikipedia/text-blocks.js';
+import { fenceCodeBlock, splitTextBlocks, tableRow } from '@/services/wikipedia/text-blocks.js';
 
 /**
  * A URL field as a Markdown link labelled with its host: `[example.org](<https://example.org/a_-_b>)`.
@@ -117,16 +112,4 @@ export function quotedNotice(notice: unknown): string {
     .split('\n')
     .map((line) => `> ${line}`)
     .join('\n');
-}
-
-/** Keep headerless table-page rows on separate visible lines in Markdown. */
-export function formatTablePage(text: string, continuation: boolean): string {
-  if (!continuation) return escapeMarkdownOutsideBlocks(text);
-  return text
-    .split('\n')
-    .map((line) => {
-      const cells = parseTableRow(line);
-      return escapeMarkdown(cells ? tableRow(cells, (cell) => cell) : line);
-    })
-    .join('  \n');
 }
