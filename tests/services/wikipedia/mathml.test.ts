@@ -6,6 +6,7 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { escapeMarkdownOutsideBlocks } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { linearizeMathml } from '@/services/wikipedia/mathml.js';
 import {
   htmlSectionToPlainText,
@@ -178,6 +179,77 @@ describe('htmlSectionToPlainText — a page that carries TeX keeps it (character
         '<p>Here <span class="mwe-math-element"><span class="mwe-math-mathml-inline mwe-math-mathml-a11y" style="display: none;"><math><msup><mi>x</mi><mn>2</mn></msup></math></span><img src="s" class="mwe-math-fallback-image-inline" alt="{\\displaystyle x^{2}}"></span> holds.</p>',
       ),
     ).toBe('Here {\\displaystyle x^{2}} holds.');
+  });
+});
+
+describe('htmlSectionToPlainText — {{oiint}}, {{oiiint}}, and {{intorient}} integral images (#94)', () => {
+  it("renders Maxwell's equations section 17 {{oiint}} on both structuredContent and content[]", () => {
+    const plain = htmlSectionToPlainText(formula('maxwells-equations/oiint-s17'));
+    expect(plain).toBe('∯ _(∂Ω)𝐄 ⋅ d𝐒 = ∭_Ω ∇ ⋅ 𝐄 dV.');
+    expect(escapeMarkdownOutsideBlocks(plain)).toBe('∯ \\_(∂Ω)𝐄 ⋅ d𝐒 = ∭\\_Ω ∇ ⋅ 𝐄 dV.');
+  });
+
+  it("renders Maxwell's equations section 13 {{oiint}} list item on both structuredContent and content[]", () => {
+    const plain = htmlSectionToPlainText(formula('maxwells-equations/oiint-s13'));
+    expect(plain).toBe(
+      '- ∯ _(∂Ω) is a surface integral over the boundary surface ∂Ω, with the loop indicating the surface is closed',
+    );
+    expect(escapeMarkdownOutsideBlocks(plain)).toBe(
+      '\\- ∯ \\_(∂Ω) is a surface integral over the boundary surface ∂Ω, with the loop indicating the surface is closed',
+    );
+  });
+
+  it.each([
+    ['{{oiint}}', '\\oiint', '∯'],
+    ['{{oiiint}}', '\\oiiint', '∰'],
+    ['{{intorient}} clockwise', '\\ointclockwise', '∲'],
+    ['{{intorient}} var clockwise', '\\varointclockwise', '∲'],
+    ['{{intorient}} counterclockwise', '\\ointctrclockwise', '∳'],
+    ['{{intorient}} var counterclockwise', '\\varointctrclockwise', '∳'],
+  ])(
+    'maps %s (%s) to %s regardless of attribute order or surrounding spaces',
+    (_label, alt, glyph) => {
+      const altFirst = `<p><span typeof="mw:File"><span><img alt="${alt}" src="/x.png" class="mw-file-element" /></span></span> f dS</p>`;
+      const classFirst = `<p><span typeof="mw:File"><span><img class="skin-invert mw-file-element" src="/x.png" alt=" ${alt} "></span></span> f dS</p>`;
+      expect(htmlSectionToPlainText(altFirst)).toBe(`${glyph} f dS`);
+      expect(escapeMarkdownOutsideBlocks(htmlSectionToPlainText(altFirst))).toBe(`${glyph} f dS`);
+      expect(htmlSectionToPlainText(classFirst)).toBe(`${glyph} f dS`);
+    },
+  );
+
+  it.each([
+    [
+      'unmapped mw-file-element alt',
+      '<p>before <img alt="icon" src="/x.png" class="mw-file-element" /> after</p>',
+    ],
+    [
+      'mw-file-element without alt',
+      '<p>before <img src="/x.png" class="mw-file-element" /> after</p>',
+    ],
+    [
+      'unmapped intorient command without Unicode glyph',
+      '<p>before <img alt="\\oiintclockwise" src="/x.png" class="mw-file-element" /> after</p>',
+    ],
+    [
+      'non-mw-file-element image with integral alt',
+      '<p>before <img alt="\\oiint" src="/x.png" class="thumbimage" /> after</p>',
+    ],
+    [
+      'prefix-similar class token',
+      '<p>before <img alt="\\oiint" src="/x.png" class="mw-file-element-extra" /> after</p>',
+    ],
+    [
+      'integral image inside dropped figure',
+      '<p>before</p><figure><img alt="\\oiint" src="/x.png" class="mw-file-element" /></figure><p>after</p>',
+    ],
+    [
+      'integral image inside display:none container',
+      '<p>before <span style="display:none"><img alt="\\oiint" src="/x.png" class="mw-file-element" /></span> after</p>',
+    ],
+  ])('keeps %s dropped', (_label, html) => {
+    const plain = htmlSectionToPlainText(html);
+    expect(plain).not.toContain('∯');
+    expect(plain).not.toContain('\\oiint');
   });
 });
 
@@ -625,6 +697,27 @@ describe('htmlSectionToPlainText — formulas stay linear in the payload (#89)',
       'one display table',
       (n: number) =>
         `<math display="block"><mtable>${fill('<mtr><mtd><mi>x</mi></mtd></mtr>', n)}</mtable></math>`,
+    ],
+    ['unclosed img tags', (n: number) => `${fill('<img ', n)}>`],
+    [
+      'one img tag with repeated class attributes',
+      (n: number) => `<img${fill(' class="x"', n)} alt="\\oiint">`,
+    ],
+    [
+      'one img tag with an unclosed class quote',
+      (n: number) => `<img class="${fill('a ', n)} alt="\\oiint">`,
+    ],
+    [
+      'repeated mw-file-element integral images',
+      (n: number) => `<p>${fill('<img alt="\\oiint" class="mw-file-element">', n)}</p>`,
+    ],
+    [
+      'img tag beside long line ending in a break',
+      (n: number) => `<p><img alt="\\oiint" class="mw-file-element">${fill('§1 x', n)}\ny</p>`,
+    ],
+    [
+      'img tag beside repeated CRLF breaks',
+      (n: number) => `<p><img alt="\\oiint" class="mw-file-element">${fill('  \r\n', n)}</p>`,
     ],
   ])(
     'stays linear on %s',

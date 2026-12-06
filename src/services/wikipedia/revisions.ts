@@ -1,0 +1,326 @@
+/**
+ * @fileoverview Pure MediaWiki revision-history domain helpers — date/timestamp parsing and
+ * UTC normalization, direction-to-rvstart/rvend mapping, opaque `wikipedia_revisions_v1` cursor
+ * encoding/decoding, and raw revision entry normalization.
+ * @module services/wikipedia/revisions
+ */
+
+import { z } from '@cyanheads/mcp-ts-core';
+import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { decodeCursor, encodeCursor, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
+import type { ActionRevisionItemRaw, RevisionDirection, RevisionEntry } from './types.js';
+
+/** Valid traversal directions for `prop=revisions` (`rvdir`). */
+export const REVISION_DIRECTIONS: readonly [RevisionDirection, ...RevisionDirection[]] = [
+  'older',
+  'newer',
+];
+
+/** Maximum accepted length for a caller-supplied date or ISO 8601 timestamp string. */
+const MAX_BOUND_LENGTH = 64;
+
+const BARE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:([Zz])|([+-])(\d{2}):?(\d{2}))$/;
+
+/** Number of calendar days in `(year, month)` where `month` is 1–12. */
+function daysInMonth(year: number, month: number): number {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month, 0);
+  return date.getUTCDate();
+}
+
+/** Validate real calendar `(year, month, day)`. */
+function isRealCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12) return false;
+  return day >= 1 && day <= daysInMonth(year, month);
+}
+
+/** Format a UTC epoch millisecond instant as `YYYY-MM-DDTHH:MM:SSZ` (returns `undefined` if year is outside 0000–9999). */
+function formatUtcIsoSecond(utcMs: number): string | undefined {
+  const date = new Date(utcMs);
+  const year = date.getUTCFullYear();
+  if (!Number.isFinite(year) || year < 0 || year > 9999) return undefined;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${String(year).padStart(4, '0')}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}T${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}:${pad2(date.getUTCSeconds())}Z`;
+}
+
+/**
+ * Parse and normalize one revision date bound to canonical UTC `YYYY-MM-DDTHH:MM:SSZ`.
+ *
+ * Accepts either a real calendar date `YYYY-MM-DD` (expanded to `T00:00:00Z` when `edge` is
+ * `'start'` or `T23:59:59Z` when `edge` is `'end'`) or an ISO 8601 timestamp with `Z` or an
+ * explicit `±HH:MM` / `±HHMM` offset (converted to UTC, second precision). Returns `undefined`
+ * for malformed strings, timezone-less timestamps, or impossible calendar dates/times.
+ */
+export function parseRevisionBound(value: string, edge: 'start' | 'end'): string | undefined {
+  if (value.length === 0 || value.length > MAX_BOUND_LENGTH) return undefined;
+
+  const bare = BARE_DATE_RE.exec(value);
+  if (bare) {
+    const year = Number(bare[1]);
+    const month = Number(bare[2]);
+    const day = Number(bare[3]);
+    if (!isRealCalendarDate(year, month, day)) return undefined;
+    return edge === 'start' ? `${value}T00:00:00Z` : `${value}T23:59:59Z`;
+  }
+
+  const dt = ISO_DATETIME_RE.exec(value);
+  if (!dt) return undefined;
+
+  const year = Number(dt[1]);
+  const month = Number(dt[2]);
+  const day = Number(dt[3]);
+  const hour = Number(dt[4]);
+  const minute = Number(dt[5]);
+  const second = Number(dt[6]);
+
+  if (!isRealCalendarDate(year, month, day)) return undefined;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+
+  let offsetMinutes = 0;
+  if (!dt[8]) {
+    const sign = dt[9] === '-' ? -1 : 1;
+    const tzHour = Number(dt[10]);
+    const tzMinute = Number(dt[11]);
+    if (tzHour > 23 || tzMinute > 59) return undefined;
+    offsetMinutes = sign * (tzHour * 60 + tzMinute);
+  }
+
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, 0);
+  const utcMs = date.getTime() - offsetMinutes * 60_000;
+  return formatUtcIsoSecond(utcMs);
+}
+
+/** Result of parsing and validating optional revision `start` and `end` bounds. */
+export type RevisionDateRangeResult =
+  | { ok: true; start?: string; end?: string }
+  | { ok: false; message: string };
+
+/**
+ * Parse and validate optional revision `start` and `end` bounds.
+ *
+ * Empty strings are treated as omitted (for form-based clients). Non-empty values must parse via
+ * {@link parseRevisionBound}, and when both are supplied, normalized `start` must be on or before
+ * normalized `end`.
+ */
+export function parseRevisionDateRange(
+  start: string | undefined,
+  end: string | undefined,
+): RevisionDateRangeResult {
+  let normalizedStart: string | undefined;
+  if (start !== undefined && start !== '') {
+    normalizedStart = parseRevisionBound(start, 'start');
+    if (!normalizedStart) {
+      return {
+        ok: false,
+        message: `Invalid start bound "${start}". Use a real YYYY-MM-DD date or an ISO 8601 timestamp with UTC "Z" or an explicit ±HH:MM offset.`,
+      };
+    }
+  }
+
+  let normalizedEnd: string | undefined;
+  if (end !== undefined && end !== '') {
+    normalizedEnd = parseRevisionBound(end, 'end');
+    if (!normalizedEnd) {
+      return {
+        ok: false,
+        message: `Invalid end bound "${end}". Use a real YYYY-MM-DD date or an ISO 8601 timestamp with UTC "Z" or an explicit ±HH:MM offset.`,
+      };
+    }
+  }
+
+  if (normalizedStart && normalizedEnd && normalizedStart > normalizedEnd) {
+    return {
+      ok: false,
+      message: `Start bound "${normalizedStart}" must be on or before end bound "${normalizedEnd}".`,
+    };
+  }
+
+  return {
+    ok: true,
+    ...(normalizedStart && { start: normalizedStart }),
+    ...(normalizedEnd && { end: normalizedEnd }),
+  };
+}
+
+/**
+ * Map normalized UTC `[start, end]` bounds onto MediaWiki's `rvstart` / `rvend` query parameters
+ * for the requested traversal `direction`.
+ *
+ * MediaWiki treats `rvstart` as the timestamp where enumeration begins and `rvend` as where it
+ * stops: for `older` (newest-first), `rvstart` is the newer (`end`) bound and `rvend` is the older
+ * (`start`) bound; for `newer` (oldest-first), `rvstart` is `start` and `rvend` is `end`.
+ */
+export function mapRevisionBounds(
+  direction: RevisionDirection,
+  start: string | undefined,
+  end: string | undefined,
+): { rvstart?: string; rvend?: string } {
+  if (direction === 'older') {
+    return {
+      ...(end && { rvstart: end }),
+      ...(start && { rvend: start }),
+    };
+  }
+  return {
+    ...(start && { rvstart: start }),
+    ...(end && { rvend: end }),
+  };
+}
+
+/** Opaque continuation payload bound to a `wikipedia_get_revisions` query (independent of `limit`). */
+const RevisionsCursorSchema = z.strictObject({
+  kind: z.literal('wikipedia_revisions_v1'),
+  offset: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+  title: z.string().min(1),
+  resolvedTitle: z.string().min(1).optional(),
+  language: z.string().min(1),
+  direction: z.enum(REVISION_DIRECTIONS),
+  start: z.string().min(1).optional(),
+  end: z.string().min(1).optional(),
+  rvcontinue: z.string().min(1),
+});
+
+type RevisionsCursorPayload = z.infer<typeof RevisionsCursorSchema>;
+
+/** Inputs used to mint a `wikipedia_revisions_v1` continuation cursor. */
+export type EncodeRevisionsCursorInput = {
+  title: string;
+  resolvedTitle?: string;
+  language: string;
+  direction: RevisionDirection;
+  start?: string;
+  end?: string;
+  rvcontinue: string;
+  /** Applied page size of the issuing page (recorded for PaginationState envelope; never compared on decode). */
+  limit?: number;
+};
+
+/** Request parameters that a `wikipedia_revisions_v1` cursor must match on decode. */
+export type RevisionsCursorBinding = {
+  title: string;
+  language: string;
+  direction: RevisionDirection;
+  start?: string | undefined;
+  end?: string | undefined;
+};
+
+/** Encode an opaque `wikipedia_revisions_v1` continuation token wrapping upstream `rvcontinue`. */
+export function encodeRevisionsCursor(input: EncodeRevisionsCursorInput): string {
+  const payload: RevisionsCursorPayload = {
+    kind: 'wikipedia_revisions_v1',
+    offset: 0,
+    limit: input.limit ?? 1,
+    title: input.title,
+    ...(input.resolvedTitle && input.resolvedTitle !== input.title
+      ? { resolvedTitle: input.resolvedTitle }
+      : {}),
+    language: input.language.toLowerCase(),
+    direction: input.direction,
+    ...(input.start ? { start: input.start } : {}),
+    ...(input.end ? { end: input.end } : {}),
+    rvcontinue: input.rvcontinue,
+  };
+  return encodeCursor(payload);
+}
+
+/**
+ * Decode and verify a `wikipedia_revisions_v1` continuation cursor against the active request
+ * binding (`title`, `language`, `direction`, normalized `start`/`end`), returning the upstream
+ * `rvcontinue` parameter.
+ *
+ * Accepts either the original caller `title` or the canonical `resolvedTitle` recorded when page 1
+ * followed a redirect or normalization, and never binds `limit` so callers may vary page size.
+ * Throws `ValidationError` (`reason: 'invalid_cursor'`) on any malformed token or binding mismatch.
+ */
+export function decodeRevisionsCursor(
+  cursor: string,
+  binding: RevisionsCursorBinding,
+  ctx: RequestContext,
+): string {
+  const malformed = (cause: unknown) =>
+    validationError(
+      'The revisions cursor is malformed. Pass the previous next_cursor unchanged.',
+      { reason: 'invalid_cursor' },
+      { cause },
+    );
+
+  let decoded: unknown;
+  try {
+    decoded = decodeCursor(cursor, ctx);
+  } catch (error) {
+    if (!(error instanceof McpError) || error.data?.reason !== 'invalid_cursor') throw error;
+    throw malformed(error);
+  }
+
+  const parsed = RevisionsCursorSchema.safeParse(decoded);
+  if (!parsed.success) throw malformed(parsed.error);
+
+  const data = parsed.data;
+  const titleMatches =
+    binding.title === data.title ||
+    (data.resolvedTitle !== undefined && binding.title === data.resolvedTitle);
+  const languageMatches = binding.language.toLowerCase() === data.language.toLowerCase();
+  const directionMatches = binding.direction === data.direction;
+  const startMatches = binding.start === data.start;
+  const endMatches = binding.end === data.end;
+
+  if (!titleMatches || !languageMatches || !directionMatches || !startMatches || !endMatches) {
+    throw validationError(
+      'The revisions cursor does not match this article, language, date range, or direction.',
+      { reason: 'invalid_cursor' },
+    );
+  }
+
+  return data.rvcontinue;
+}
+
+/**
+ * Normalize raw MediaWiki `revisions[]` items into {@link RevisionEntry} records.
+ *
+ * Preserves empty edit summaries (`comment: ""`) and zero-byte revisions (`size: 0`), omits
+ * `parent_id` when `parentid` is `0` (initial revision), and replaces revision-deleted `user` /
+ * `comment` values with `user_hidden: true` / `comment_hidden: true`. Throws `ServiceUnavailable`
+ * when a revision lacks a numeric `revid` or string `timestamp` rather than fabricating identifiers.
+ */
+export function normalizeRevisionEntries(
+  rawRevisions: readonly ActionRevisionItemRaw[],
+): RevisionEntry[] {
+  const entries: RevisionEntry[] = [];
+  for (const raw of rawRevisions) {
+    if (typeof raw.revid !== 'number' || !Number.isFinite(raw.revid)) {
+      throw serviceUnavailable('Wikipedia revisions API returned a revision with no valid revid.');
+    }
+    if (typeof raw.timestamp !== 'string' || !raw.timestamp) {
+      throw serviceUnavailable(
+        'Wikipedia revisions API returned a revision with no valid timestamp.',
+      );
+    }
+
+    const entry: RevisionEntry = {
+      revision_id: String(raw.revid),
+      ...(typeof raw.parentid === 'number' && raw.parentid > 0
+        ? { parent_id: String(raw.parentid) }
+        : {}),
+      timestamp: raw.timestamp,
+      ...(raw.userhidden === true
+        ? { user_hidden: true }
+        : typeof raw.user === 'string'
+          ? { user: raw.user }
+          : {}),
+      ...(raw.commenthidden === true
+        ? { comment_hidden: true }
+        : typeof raw.comment === 'string'
+          ? { comment: raw.comment }
+          : {}),
+      ...(typeof raw.size === 'number' && Number.isFinite(raw.size) ? { size: raw.size } : {}),
+      minor: Boolean(raw.minor),
+    };
+    entries.push(entry);
+  }
+  return entries;
+}

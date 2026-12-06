@@ -1038,7 +1038,11 @@ describe('wikipedia_get_summary — script variants through the real service (#8
     vi.restoreAllMocks();
     initWikipediaService({} as AppConfig, fakeStorage(), 'wikipedia-mcp-server/test');
     vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
-      hosts: { en: 'https://en.wikipedia.org', zh: 'https://zh.wikipedia.org' },
+      hosts: {
+        en: 'https://en.wikipedia.org',
+        zh: 'https://zh.wikipedia.org',
+        sr: 'https://sr.wikipedia.org',
+      },
       fetchedAt: '2026-11-27T00:00:00.000Z',
     });
   });
@@ -1088,6 +1092,27 @@ describe('wikipedia_get_summary — script variants through the real service (#8
           Response.json(
             request.headers.get('accept-language') === 'zh-cn' ? REST_ZH_CN : REST_STORED,
           ),
+      },
+      {
+        match: (request) => new URL(request.url).searchParams.get('prop') === 'extracts',
+        respond: (request) => {
+          const rest =
+            new URL(request.url).searchParams.get('variant') === 'zh-cn' ? REST_ZH_CN : REST_STORED;
+          return Response.json({
+            batchcomplete: true,
+            query: {
+              redirects: [{ from: '台灣', to: '臺灣' }],
+              pages: [
+                {
+                  pageid: 690,
+                  ns: 0,
+                  title: '臺灣',
+                  extract: `${rest.extract_html}<p>第二段。</p>`,
+                },
+              ],
+            },
+          });
+        },
       },
       {
         match: (request) => new URL(request.url).searchParams.get('prop') === 'tocdata',
@@ -1165,7 +1190,12 @@ describe('wikipedia_get_summary — script variants through the real service (#8
       extract: expect.stringContaining('西隔台湾海峡与亚洲大陆相望'),
     });
     expect(text(result)).toBe(taiwanText(REST_ZH_CN, ['**Variant:** zh-cn']));
-    expect(requestsOf(http)).toEqual(['siteinfo -', 'rest zh-cn', 'tocdata zh-cn']);
+    expect(requestsOf(http)).toEqual([
+      'siteinfo -',
+      'rest zh-cn',
+      'extracts zh-cn',
+      'tocdata zh-cn',
+    ]);
   });
 
   it.each([
@@ -1296,6 +1326,219 @@ describe('wikipedia_get_summary — script variants through the real service (#8
       },
     });
     expect(requestsOf(http)).toEqual(['siteinfo -']);
+  });
+
+  describe('sr extract conversion through Action API (#95)', () => {
+    const SR_SITEINFO = {
+      query: {
+        general: { lang: 'sr', variants: [{ code: 'sr' }, { code: 'sr-ec' }, { code: 'sr-el' }] },
+      },
+    };
+    const BELGRADE_REST = {
+      type: 'standard',
+      title: 'Београд',
+      pageid: 119450,
+      wikibase_item: 'Q3711',
+      description: 'главни и највећи град Србије',
+      extract: 'Београд је главни и највећи град Србије.',
+      extract_html: '<p><b>Београд</b> је главни и највећи град Србије.</p>',
+      content_urls: {
+        desktop: {
+          page: 'https://sr.wikipedia.org/wiki/%D0%91%D0%B5%D0%BE%D0%B3%D1%80%D0%B0%D0%B4',
+        },
+      },
+      revision: '30945112',
+      timestamp: '2026-11-28T10:00:00Z',
+    };
+
+    it('returns Latin extract on sr with variant sr-el on both surfaces while keeping REST metadata', async () => {
+      const http = createFetchMock([
+        {
+          match: (request) => new URL(request.url).searchParams.get('meta') === 'siteinfo',
+          respond: () => Response.json(SR_SITEINFO),
+        },
+        {
+          match: (request) =>
+            new URL(request.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+          respond: () => Response.json(BELGRADE_REST),
+        },
+        {
+          match: (request) => new URL(request.url).searchParams.get('prop') === 'extracts',
+          respond: () =>
+            Response.json({
+              query: {
+                pages: [
+                  {
+                    pageid: 119450,
+                    title: 'Београд',
+                    extract:
+                      '<p><b>Beograd</b> je glavni i najveći grad Srbije.</p><p>Drugi pasus.</p>',
+                  },
+                ],
+              },
+            }),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+
+      const result = await runToolContract(wikipediaGetSummary, {
+        title: 'Београд',
+        language: 'sr',
+        variant: 'sr-el',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        title: 'Београд',
+        page_type: 'standard',
+        pageid: 119450,
+        wikibase_item: 'Q3711',
+        description: 'главни и највећи град Србије',
+        extract: 'Beograd je glavni i najveći grad Srbije.',
+        variant: 'sr-el',
+        language: 'sr',
+      });
+      const rendered = text(result);
+      expect(rendered).toContain('# Београд');
+      expect(rendered).toContain('**Variant:** sr-el');
+      expect(rendered).toContain('Beograd je glavni i najveći grad Srbije.');
+      expect(rendered).not.toContain('Drugi pasus.');
+      expect(requestsOf(http)).toEqual(['siteinfo -', 'rest sr-el', 'extracts sr-el']);
+    });
+
+    it('preserves empty extract and fires no-extract notice on both surfaces with variant set', async () => {
+      const http = createFetchMock([
+        {
+          match: (request) => new URL(request.url).searchParams.get('meta') === 'siteinfo',
+          respond: () => Response.json(SR_SITEINFO),
+        },
+        {
+          match: (request) =>
+            new URL(request.url).searchParams.get('action') === 'query' &&
+            !new URL(request.url).searchParams.get('prop'),
+          respond: () =>
+            Response.json({
+              query: { pages: [{ pageid: 11823, ns: 14, title: 'Категорија:Београд' }] },
+            }),
+        },
+        {
+          match: (request) =>
+            new URL(request.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+          respond: () =>
+            Response.json({
+              type: 'no-extract',
+              title: 'Категорија:Београд',
+              pageid: 11823,
+            }),
+        },
+        {
+          match: (request) => new URL(request.url).searchParams.get('prop') === 'extracts',
+          respond: () =>
+            Response.json({
+              query: { pages: [{ pageid: 11823, title: 'Категорија:Београд', extract: '' }] },
+            }),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+
+      const result = await runToolContract(wikipediaGetSummary, {
+        title: 'Категорија:Београд',
+        language: 'sr',
+        variant: 'sr-el',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        title: 'Категорија:Београд',
+        page_type: 'no-extract',
+        extract: '',
+        variant: 'sr-el',
+        notice: expect.stringContaining('This page has no summary extract.'),
+      });
+      expect(text(result)).toContain('This page has no summary extract.');
+    });
+
+    it('maps REST 404 to not_found on both surfaces and aborts the parallel Action extract', async () => {
+      let extractSignal: AbortSignal | undefined;
+      const extractStarted = Promise.withResolvers<void>();
+      const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : (input as Request).url);
+        if (url.searchParams.get('meta') === 'siteinfo') return Response.json(SR_SITEINFO);
+        if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
+          await extractStarted.promise;
+          return new Response(JSON.stringify({ status: 404, title: 'Not found.' }), {
+            status: 404,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        extractSignal = init?.signal ?? undefined;
+        extractStarted.resolve();
+        return await new Promise<Response>((_resolve, reject) => {
+          extractSignal?.addEventListener('abort', () => reject(extractSignal?.reason), {
+            once: true,
+          });
+        });
+      });
+      onTestFinished(() => spy.mockRestore());
+
+      const result = await runToolContract(wikipediaGetSummary, {
+        title: 'Непостојећи',
+        language: 'sr',
+        variant: 'sr-el',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'not_found', title: 'Непостојећи', language: 'sr' },
+        },
+      });
+      expect(text(result)).toContain('No Wikipedia article found for "Непостојећи"');
+      expect(text(result)).toContain('(reason not_found)');
+      expect(extractSignal?.aborted).toBe(true);
+    });
+
+    it('surfaces Action extract failure instead of unconverted REST text on both surfaces', async () => {
+      const http = createFetchMock([
+        {
+          match: (request) => new URL(request.url).searchParams.get('meta') === 'siteinfo',
+          respond: () => Response.json(SR_SITEINFO),
+        },
+        {
+          match: (request) =>
+            new URL(request.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+          respond: () => Response.json(BELGRADE_REST),
+        },
+        {
+          match: (request) => new URL(request.url).searchParams.get('prop') === 'extracts',
+          respond: () =>
+            Response.json({
+              error: { code: 'internal_api_error', info: 'TextExtracts error' },
+            }),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+
+      const result = await runToolContract(wikipediaGetSummary, {
+        title: 'Београд',
+        language: 'sr',
+        variant: 'sr-el',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: expect.stringContaining('TextExtracts error'),
+        },
+      });
+      expect(text(result)).toContain('TextExtracts error');
+      expect(text(result)).not.toContain('Београд је главни');
+    });
   });
 });
 

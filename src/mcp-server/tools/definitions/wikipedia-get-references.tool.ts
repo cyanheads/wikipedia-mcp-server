@@ -10,6 +10,7 @@ import {
   escapeMarkdownOutsideBlocks,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { parseRevisionId, revisionIdInputField } from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -128,7 +129,7 @@ type ReferencesOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetReferences = tool('wikipedia_get_references', {
   title: 'Get Wikipedia References',
   description:
-    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed; the revision_id and url cite the article read.',
+    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision\'s footnotes. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed; the revision_id and url cite the article read.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -140,7 +141,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       .string()
       .optional()
       .describe(
-        'Opaque next_cursor from the previous page. Keep title and language unchanged. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.',
+        "Opaque next_cursor from the previous page. Keep title and language unchanged; if revision_id is also supplied, it must match the cursor's pinned revision. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.",
       ),
     limit: z
       .number()
@@ -150,6 +151,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       .describe(
         `Footnotes per page (default ${PAGE_DEFAULT_LIMIT}). Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
+    revision_id: revisionIdInputField,
     language: z
       .string()
       .default('en')
@@ -200,17 +202,33 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
     {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The cursor is malformed, was issued for another title or language, or points past the last footnote.',
+      when: 'The cursor is malformed, was issued for another title, language, or revision_id, or points past the last footnote.',
       recovery:
-        'Pass the previous next_cursor unchanged with the same title and language, or omit cursor to start again.',
+        'Pass the previous next_cursor unchanged with the same title, language, and matching revision_id (if passed), or omit cursor to start again.',
       thrownBy: 'service',
     },
     {
       reason: 'revision_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The revision the cursor is pinned to no longer exists, is hidden, or cannot be read or verified.',
+      when: 'The requested revision_id or cursor-pinned revision no longer exists, is hidden, or cannot be read or verified.',
       recovery:
-        'Retry the same cursor if the failure was transient; if the pinned revision no longer exists or is hidden, omit cursor to start over at the current revision.',
+        'Retry if the failure was transient; if the revision no longer exists or is hidden, omit cursor and revision_id to read the current revision, or omit cursor and pick another revision_id from wikipedia_get_revisions.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_revision_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The revision_id is not a positive safe integer.',
+      recovery:
+        'Pass a positive integer revision_id from wikipedia_get_revisions or a prior read, or omit revision_id for the current revision.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'revision_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The requested revision_id belongs to a different Wikipedia article than title.',
+      recovery:
+        'Call wikipedia_get_revisions for this article to find valid revision_id values, or omit revision_id to read the current revision.',
       thrownBy: 'service',
     },
   ],
@@ -218,7 +236,14 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
   async handler(input, ctx) {
     const { language } = input;
     const svc = getWikipediaService();
-    const continuation = referencesContinuation(input.title, language, input.cursor, ctx);
+    const revisionId = parseRevisionId(input.revision_id);
+    const continuation = referencesContinuation(
+      input.title,
+      language,
+      input.cursor,
+      ctx,
+      revisionId,
+    );
 
     if (isMalformedLanguage(language)) {
       throw ctx.fail(
@@ -259,10 +284,18 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       language,
       variant,
       offset: continuation?.offset ?? 0,
+      ...(revisionId !== undefined && { revisionId }),
     });
     let result: Awaited<ReturnType<typeof svc.getReferences>>;
     try {
-      result = await svc.getReferences(input.title, language, ctx, continuation, variant);
+      result = await svc.getReferences(
+        input.title,
+        language,
+        ctx,
+        continuation,
+        variant,
+        revisionId,
+      );
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {

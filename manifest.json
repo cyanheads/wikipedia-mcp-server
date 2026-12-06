@@ -1,8 +1,8 @@
 {
   "manifest_version": "0.3",
   "name": "wikipedia-mcp-server",
-  "version": "0.4.0",
-  "description": "Search Wikipedia articles, read summaries and full text, target sections, list an article's cited references, find nearby pages, and list language editions via MCP. STDIO or Streamable HTTP.",
+  "version": "0.5.0",
+  "description": "Search Wikipedia articles, read summaries, full text, sections, and historical revisions, list cited references and edit history, fetch pageviews, find nearby pages, and list language editions via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads"
   },

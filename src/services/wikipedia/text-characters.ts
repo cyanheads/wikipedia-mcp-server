@@ -13,14 +13,14 @@ export const BLOCK_MARK = '\u{FFFF}';
 const BLOCK_MARK_CODE = BLOCK_MARK.charCodeAt(0);
 
 /** Named HTML entities the MediaWiki parser emits, beyond the numeric escapes handled generically. */
-const NAMED_ENTITIES: Readonly<Record<string, string>> = {
-  amp: '&',
-  apos: "'",
-  gt: '>',
-  lt: '<',
-  nbsp: ' ',
-  quot: '"',
-};
+const NAMED_ENTITIES: ReadonlyMap<string, string> = new Map([
+  ['amp', '&'],
+  ['apos', "'"],
+  ['gt', '>'],
+  ['lt', '<'],
+  ['nbsp', ' '],
+  ['quot', '"'],
+]);
 
 /** One entity: a decimal reference, a hex reference, or a name. */
 const HTML_ENTITY = /&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi;
@@ -40,7 +40,7 @@ export function decodeEntities(text: string): string {
   return text.replace(
     HTML_ENTITY,
     (match, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
-      if (name !== undefined) return NAMED_ENTITIES[name.toLowerCase()] ?? match;
+      if (name !== undefined) return NAMED_ENTITIES.get(name.toLowerCase()) ?? match;
       const code = dec === undefined ? Number.parseInt(hex as string, 16) : Number(dec);
       return code <= 0x10ffff && code !== BLOCK_MARK_CODE ? String.fromCodePoint(code) : match;
     },

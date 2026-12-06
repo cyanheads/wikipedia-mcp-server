@@ -1,0 +1,297 @@
+/**
+ * @fileoverview wikipedia_get_pageviews tool — fetch daily or monthly article pageview counts
+ * from the Wikimedia Analytics Pageviews API.
+ * @module mcp-server/tools/definitions/wikipedia-get-pageviews.tool
+ */
+
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
+import {
+  PAGEVIEW_ACCESS,
+  PAGEVIEW_AGENTS,
+  PAGEVIEW_EARLIEST_DATE,
+  PAGEVIEW_GRANULARITIES,
+  validatePageviewDateRange,
+} from '@/services/wikipedia/pageviews.js';
+import {
+  getWikipediaService,
+  isBlankTitle,
+  isInvalidTitle,
+  isMalformedLanguage,
+} from '@/services/wikipedia/wikipedia-service.js';
+
+const NO_VIEWS_NOTICE =
+  'No pageview counts were recorded for this article in the requested date range and filters. The article may not have existed yet, may have received zero views, or data for very recent dates may not be loaded yet; try broadening the date range or setting access to "all-access" and agent to "all-agents".';
+
+const PARTIAL_MONTHLY_EDGES_NOTICE =
+  'One or both date boundaries fall mid-month; Wikimedia Analytics returns partial-month totals for boundary months, stamped with the first of the month (YYYY-MM-01). Align start to the first day of a month and end to the last day of a month for complete monthly counts.';
+
+export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
+  title: 'Get Wikipedia Article Pageviews',
+  description:
+    'Fetch daily or monthly pageview counts for a Wikipedia article from the Wikimedia Analytics Pageviews API (coverage from 2015-07-01 onward). Redirects are resolved automatically through the Wikipedia edition before querying Analytics, reporting the canonical title and redirected_from when an alias was followed, so aliases like "USA" report the target article\'s readership instead of the redirect\'s own traffic. Returns per-period view counts verbatim (upstream may omit zero-view days or return explicit 0 rows), the summed total, and the peak period (earliest date on ties; omitted when no views were recorded). Use granularity "monthly" for multi-month trends (requires at least one complete calendar month in the range) and "daily" for day-level spikes; filter by access ("all-access", "desktop", "mobile-app", "mobile-web") and agent ("user" by default to exclude automated/spider traffic). Unavailable when WIKIPEDIA_BASE_URL points at a non-Wikimedia host.',
+  annotations: { readOnlyHint: true, openWorldHint: true },
+  input: z.object({
+    title: z
+      .string()
+      .describe(
+        'Article title (URL-decoded), e.g. "2026 FIFA World Cup final" or "AC/DC". Redirects are followed automatically and a trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
+      ),
+    language: z
+      .string()
+      .default('en')
+      .describe(
+        'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple", "gsw", "nb".',
+      ),
+    start: z
+      .string()
+      .describe(
+        `Inclusive start date in YYYY-MM-DD format (earliest ${PAGEVIEW_EARLIEST_DATE}). For monthly granularity, align to the 1st of a month to avoid partial-month totals.`,
+      ),
+    end: z
+      .string()
+      .describe(
+        'Inclusive end date in YYYY-MM-DD format (on or after start). For monthly granularity, align to the last day of a month and cover at least one complete calendar month.',
+      ),
+    granularity: z
+      .enum(PAGEVIEW_GRANULARITIES)
+      .default('daily')
+      .describe(
+        'Aggregation bucket size: "daily" (default) or "monthly" (requires at least one complete calendar month between start and end).',
+      ),
+    agent: z
+      .enum(PAGEVIEW_AGENTS)
+      .default('user')
+      .describe(
+        'Traffic agent filter: "user" (default, human readers), "all-agents", "automated", or "spider".',
+      ),
+    access: z
+      .enum(PAGEVIEW_ACCESS)
+      .default('all-access')
+      .describe(
+        'Client access filter: "all-access" (default), "desktop", "mobile-app", or "mobile-web".',
+      ),
+  }),
+  output: z.object({
+    title: z.string().describe('Resolved canonical article title queried in Analytics.'),
+    redirected_from: z
+      .string()
+      .optional()
+      .describe(
+        'Original redirect alias followed to the canonical title. Absent when not a redirect.',
+      ),
+    language: z.string().describe('Wikipedia language edition code queried.'),
+    project: z
+      .string()
+      .describe(
+        'Wikimedia Analytics project identifier derived from the resolved host (e.g. "en.wikipedia", "als.wikipedia").',
+      ),
+    access: z.enum(PAGEVIEW_ACCESS).describe('Client access filter applied.'),
+    agent: z.enum(PAGEVIEW_AGENTS).describe('Traffic agent filter applied.'),
+    granularity: z
+      .enum(PAGEVIEW_GRANULARITIES)
+      .describe('Time bucket granularity ("daily" or "monthly").'),
+    start: z.string().describe('Inclusive start date requested (YYYY-MM-DD).'),
+    end: z.string().describe('Inclusive end date requested (YYYY-MM-DD).'),
+    total: z
+      .number()
+      .describe('Sum of views across all returned items (0 when none were recorded).'),
+    peak: z
+      .object({
+        date: z
+          .string()
+          .describe('Date of the highest-view bucket (YYYY-MM-DD; earliest date on ties).'),
+        views: z.number().describe('View count on the peak date.'),
+      })
+      .optional()
+      .describe(
+        'Highest-view bucket in items (earliest date on ties). Absent when items is empty.',
+      ),
+    items: z
+      .array(
+        z
+          .object({
+            date: z
+              .string()
+              .describe('Bucket date in YYYY-MM-DD format (YYYY-MM-01 for monthly buckets).'),
+            views: z.number().describe('Recorded view count for this bucket.'),
+          })
+          .describe('One pageview time bucket.'),
+      )
+      .describe('Per-period pageview buckets returned verbatim from Wikimedia Analytics.'),
+  }),
+
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Guidance when no pageview counts were recorded for the range or when monthly boundaries fall mid-month.',
+      ),
+  },
+
+  errors: [
+    {
+      reason: 'invalid_language',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      recovery: 'Use a valid Wikipedia language code such as "en", "fr", "de", or "ja".',
+    },
+    {
+      reason: 'not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'No Wikipedia article exists for the given title, or the title is blank.',
+      recovery:
+        'Use wikipedia_search_articles to discover the correct article title and try again.',
+    },
+    {
+      reason: 'invalid_title',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      recovery:
+        'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
+    },
+    {
+      reason: 'invalid_date_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The start or end date is not a valid YYYY-MM-DD calendar date, start is before 2015-07-01, start is after end, or granularity is "monthly" without a complete calendar month.',
+      recovery:
+        'Pass valid YYYY-MM-DD dates with start >= 2015-07-01 and start <= end; for monthly granularity cover at least one full calendar month, or switch to daily.',
+    },
+    {
+      reason: 'pageviews_unavailable',
+      code: JsonRpcErrorCode.InvalidRequest,
+      when: 'Pageview counts are unavailable because WIKIPEDIA_BASE_URL points at a non-Wikimedia host.',
+      recovery:
+        'Unset WIKIPEDIA_BASE_URL or point it at a Wikimedia *.wikipedia.org edition to query pageviews.',
+      thrownBy: 'service',
+    },
+  ],
+
+  async handler(input, ctx) {
+    const { language, start, end, granularity, access, agent } = input;
+    const svc = getWikipediaService();
+
+    if (isMalformedLanguage(language)) {
+      throw ctx.fail(
+        'invalid_language',
+        `Invalid language code "${language}". Use a BCP 47 language code such as "fr", "de", or "ja".`,
+        { language },
+      );
+    }
+
+    if (await svc.isUnknownEdition(language, ctx)) {
+      throw ctx.fail(
+        'invalid_language',
+        `Language edition "${language}" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".`,
+        { language },
+      );
+    }
+
+    if (isBlankTitle(input.title)) {
+      throw ctx.fail(
+        'not_found',
+        'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
+        {
+          recovery: {
+            hint: 'Provide a non-empty article title, or use wikipedia_search_articles to discover one.',
+          },
+        },
+      );
+    }
+
+    if (isInvalidTitle(input.title)) {
+      throw ctx.fail(
+        'invalid_title',
+        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title: input.title },
+      );
+    }
+
+    const dateCheck = validatePageviewDateRange(start, end, granularity);
+    if (!dateCheck.ok) {
+      throw ctx.fail('invalid_date_range', dateCheck.message, { start, end, granularity });
+    }
+
+    ctx.log.info('Fetching pageviews', {
+      title: input.title,
+      language,
+      start,
+      end,
+      granularity,
+      access,
+      agent,
+    });
+
+    let result: Awaited<ReturnType<typeof svc.getPageviews>>;
+    try {
+      result = await svc.getPageviews(
+        { title: input.title, language, start, end, granularity, access, agent },
+        ctx,
+      );
+    } catch (err) {
+      if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+        throw ctx.fail('not_found', err.message, {
+          title: input.title,
+          language,
+          recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
+        });
+      }
+      throw err;
+    }
+
+    // `notice` is last-wins, so combine all applicable notices into one call.
+    const notices: string[] = [];
+    if (result.noViews) notices.push(NO_VIEWS_NOTICE);
+    if (result.partialMonthlyEdges) notices.push(PARTIAL_MONTHLY_EDGES_NOTICE);
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
+
+    ctx.log.info('Pageviews fetched', {
+      title: result.title,
+      project: result.project,
+      items: result.items.length,
+      total: result.total,
+    });
+
+    return {
+      title: result.title,
+      ...(result.redirectedFrom && { redirected_from: result.redirectedFrom }),
+      language: result.language,
+      project: result.project,
+      access: result.access,
+      agent: result.agent,
+      granularity: result.granularity,
+      start: result.start,
+      end: result.end,
+      total: result.total,
+      ...(result.peak && { peak: result.peak }),
+      items: result.items,
+    };
+  },
+
+  // Render every output field with raw integers (no locale commas) for format-parity, and escape
+  // upstream title strings so CommonMark reads them back unchanged.
+  format: (result) => {
+    const lines: string[] = [`# Pageviews for "${escapeMarkdown(result.title)}"`];
+    if (result.redirected_from) {
+      lines.push(`**Redirected from:** ${escapeMarkdown(result.redirected_from)}`);
+    }
+    lines.push(
+      `**Project:** ${result.project} | **Language:** ${result.language} | **Granularity:** ${result.granularity}`,
+    );
+    lines.push(`**Access:** ${result.access} | **Agent:** ${result.agent}`);
+    lines.push(`**Range:** ${result.start} to ${result.end}`);
+    lines.push(`**Total views:** ${result.total}`);
+    if (result.peak) {
+      lines.push(`**Peak:** ${result.peak.date} (${result.peak.views} views)`);
+    }
+    if (result.items.length > 0) {
+      lines.push('');
+      for (const item of result.items) {
+        lines.push(`- ${item.date}: ${item.views}`);
+      }
+    }
+    return [{ type: 'text', text: lines.join('\n') }];
+  },
+});

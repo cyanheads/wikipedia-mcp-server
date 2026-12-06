@@ -1,0 +1,457 @@
+/**
+ * @fileoverview Tests for wikipedia_get_pageviews tool definition, contract, formatting, and host gating.
+ * @module tests/mcp-server/tools/definitions/wikipedia-get-pageviews.tool.test
+ */
+
+import { validateDefinitions } from '@cyanheads/mcp-ts-core';
+import {
+  invalidRequest,
+  JsonRpcErrorCode,
+  notFound,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { wikipediaGetPageviews } from '@/mcp-server/tools/definitions/wikipedia-get-pageviews.tool.js';
+import type { PageviewsResult } from '@/services/wikipedia/types.js';
+import { parseInlineText } from '../../../helpers/commonmark.js';
+import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
+
+const baseResult: PageviewsResult = {
+  title: '2026 FIFA World Cup final',
+  language: 'en',
+  project: 'en.wikipedia',
+  access: 'all-access',
+  agent: 'user',
+  granularity: 'daily',
+  start: '2026-07-01',
+  end: '2026-07-02',
+  total: 406554,
+  peak: { date: '2026-07-02', views: 383141 },
+  items: [
+    { date: '2026-07-01', views: 23413 },
+    { date: '2026-07-02', views: 383141 },
+  ],
+  noViews: false,
+  partialMonthlyEdges: false,
+};
+
+function joinedText(content: Array<{ type: string; text?: string }>): string {
+  return content.map((block) => (block.type === 'text' ? (block.text ?? '') : '')).join('\n');
+}
+
+describe('wikipediaGetPageviews', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    mockWikipediaService();
+  });
+
+  it('passes MCP definition linter with zero errors and zero warnings', () => {
+    const report = validateDefinitions({ tools: [wikipediaGetPageviews] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+    expect(report.passed).toBe(true);
+  });
+
+  it('returns structuredContent and raw-integer format() output with defaults applied', async () => {
+    const getPageviewsFn = vi.fn().mockResolvedValue(baseResult);
+    mockWikipediaService({ getPageviews: getPageviewsFn });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: '2026 FIFA World Cup final',
+      start: '2026-07-01',
+      end: '2026-07-02',
+    });
+
+    expect(res.isError).toBeUndefined();
+    expect(getPageviewsFn).toHaveBeenCalledWith(
+      {
+        title: '2026 FIFA World Cup final',
+        language: 'en',
+        start: '2026-07-01',
+        end: '2026-07-02',
+        granularity: 'daily',
+        access: 'all-access',
+        agent: 'user',
+      },
+      expect.anything(),
+    );
+
+    expect(res.structuredContent).toEqual({
+      title: '2026 FIFA World Cup final',
+      language: 'en',
+      project: 'en.wikipedia',
+      access: 'all-access',
+      agent: 'user',
+      granularity: 'daily',
+      start: '2026-07-01',
+      end: '2026-07-02',
+      total: 406554,
+      peak: { date: '2026-07-02', views: 383141 },
+      items: [
+        { date: '2026-07-01', views: 23413 },
+        { date: '2026-07-02', views: 383141 },
+      ],
+    });
+
+    const text = joinedText(res.content);
+    expect(text).toContain('2026 FIFA World Cup final');
+    expect(text).toContain('en.wikipedia');
+    expect(text).toContain('all-access');
+    expect(text).toContain('user');
+    expect(text).toContain('daily');
+    expect(text).toContain('406554');
+    expect(text).toContain('383141');
+    expect(text).toContain('23413');
+    // Raw integers (no locale commas) for format-parity consistency.
+    expect(text).not.toContain('406,554');
+  });
+
+  it('round-trips markdown-active title and redirected_from cleanly through CommonMark', async () => {
+    const trickyTitle = 'A*B_C [link](x) <tag> &amp; #1 | ~tilde `code`';
+    const trickyAlias = '*alias* _old_ `ref` &amp; ~x';
+    mockWikipediaService({
+      getPageviews: vi.fn().mockResolvedValue({
+        ...baseResult,
+        title: trickyTitle,
+        redirectedFrom: trickyAlias,
+      }),
+    });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: trickyAlias,
+      start: '2026-07-01',
+      end: '2026-07-02',
+    });
+
+    expect(res.isError).toBeUndefined();
+    expect(res.structuredContent).toMatchObject({
+      title: trickyTitle,
+      redirected_from: trickyAlias,
+    });
+
+    const parsedLines = parseInlineText(joinedText(res.content)).flatMap((block) =>
+      block.split('\n'),
+    );
+    expect(parsedLines[0]).toBe(`Pageviews for "${trickyTitle}"`);
+    expect(parsedLines).toContain(`Redirected from: ${trickyAlias}`);
+  });
+
+  it('emits an enrichment notice on both surfaces when an existing article has zero recorded views (404)', async () => {
+    mockWikipediaService({
+      getPageviews: vi.fn().mockResolvedValue({
+        ...baseResult,
+        total: 0,
+        peak: undefined,
+        items: [],
+        noViews: true,
+      }),
+    });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: '2026 FIFA World Cup final',
+      start: '2015-07-01',
+      end: '2015-07-03',
+    });
+
+    expect(res.isError).toBeUndefined();
+    const sc = res.structuredContent as Record<string, unknown>;
+    expect(sc.items).toEqual([]);
+    expect(sc.total).toBe(0);
+    expect(sc.peak).toBeUndefined();
+    expect(typeof sc.notice).toBe('string');
+    expect(sc.notice).toMatch(/no pageview/i);
+    expect(joinedText(res.content)).toMatch(/no pageview/i);
+  });
+
+  it('emits a partial-month notice on both surfaces for mid-month monthly boundaries', async () => {
+    mockWikipediaService({
+      getPageviews: vi.fn().mockResolvedValue({
+        ...baseResult,
+        granularity: 'monthly',
+        start: '2026-07-15',
+        end: '2026-08-31',
+        total: 1732044,
+        peak: { date: '2026-08-01', views: 1081649 },
+        items: [
+          { date: '2026-07-01', views: 650395 },
+          { date: '2026-08-01', views: 1081649 },
+        ],
+        noViews: false,
+        partialMonthlyEdges: true,
+      }),
+    });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'United States',
+      start: '2026-07-15',
+      end: '2026-08-31',
+      granularity: 'monthly',
+    });
+
+    expect(res.isError).toBeUndefined();
+    const sc = res.structuredContent as Record<string, unknown>;
+    expect(typeof sc.notice).toBe('string');
+    expect(sc.notice).toMatch(/partial-month|mid-month/i);
+    expect(joinedText(res.content)).toMatch(/partial-month|mid-month/i);
+  });
+
+  it('combines empty-views and partial-month notices when both apply', async () => {
+    mockWikipediaService({
+      getPageviews: vi.fn().mockResolvedValue({
+        ...baseResult,
+        granularity: 'monthly',
+        start: '2015-07-15',
+        end: '2015-08-31',
+        total: 0,
+        peak: undefined,
+        items: [],
+        noViews: true,
+        partialMonthlyEdges: true,
+      }),
+    });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: '2026 FIFA World Cup final',
+      start: '2015-07-15',
+      end: '2015-08-31',
+      granularity: 'monthly',
+    });
+
+    expect(res.isError).toBeUndefined();
+    const sc = res.structuredContent as Record<string, unknown>;
+    expect(sc.notice).toMatch(/no pageview/i);
+    expect(sc.notice).toMatch(/partial-month|mid-month/i);
+    expect(joinedText(res.content)).toMatch(/no pageview/i);
+    expect(joinedText(res.content)).toMatch(/partial-month|mid-month/i);
+  });
+
+  it('fails invalid_language for malformed or unknown edition on both surfaces', async () => {
+    for (const language of ['INVALID!!', 'zz']) {
+      const res = await runToolContract(wikipediaGetPageviews, {
+        title: 'Python',
+        language,
+        start: '2026-07-01',
+        end: '2026-07-02',
+      });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_language' },
+        },
+      });
+      expect(joinedText(res.content)).toContain('invalid_language');
+    }
+  });
+
+  it('fails not_found for blank titles and missing articles on both surfaces', async () => {
+    for (const title of ['', '   ']) {
+      const res = await runToolContract(wikipediaGetPageviews, {
+        title,
+        start: '2026-07-01',
+        end: '2026-07-02',
+      });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'not_found' },
+        },
+      });
+      expect(joinedText(res.content)).toContain('wikipedia_search_articles');
+    }
+
+    mockWikipediaService({
+      getPageviews: vi.fn().mockRejectedValue(notFound('No Wikipedia article found.')),
+    });
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'MissingArticleXYZ',
+      start: '2026-07-01',
+      end: '2026-07-02',
+    });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'not_found' },
+      },
+    });
+    expect(joinedText(res.content)).toContain('wikipedia_search_articles');
+  });
+
+  it('fails invalid_title for pre-fetch illegal titles and service-rejected unnameable titles', async () => {
+    const preFetch = await runToolContract(wikipediaGetPageviews, {
+      title: 'Cat|Dog',
+      start: '2026-07-01',
+      end: '2026-07-02',
+    });
+    expect(preFetch.isError).toBe(true);
+    expect(preFetch.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_title' },
+      },
+    });
+    expect(joinedText(preFetch.content)).toContain('wikipedia_search_articles');
+
+    mockWikipediaService({
+      getPageviews: vi.fn().mockRejectedValue(
+        validationError('"Special:RecentChanges" is not a valid Wikipedia page name.', {
+          title: 'Special:RecentChanges',
+          reason: 'invalid_title',
+        }),
+      ),
+    });
+    const serviceRejected = await runToolContract(wikipediaGetPageviews, {
+      title: 'Special:RecentChanges',
+      start: '2026-07-01',
+      end: '2026-07-02',
+    });
+    expect(serviceRejected.isError).toBe(true);
+    expect(serviceRejected.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_title' },
+      },
+    });
+  });
+
+  it.each([
+    [
+      'bad calendar date',
+      { start: '2026-02-30', end: '2026-03-01', granularity: 'daily' as const },
+    ],
+    ['inverted range', { start: '2026-08-01', end: '2026-07-01', granularity: 'daily' as const }],
+    ['pre-2015-07-01', { start: '2015-06-30', end: '2015-07-05', granularity: 'daily' as const }],
+    [
+      'sub-month monthly',
+      { start: '2026-07-15', end: '2026-08-15', granularity: 'monthly' as const },
+    ],
+  ])('fails invalid_date_range for %s without calling service', async (_label, range) => {
+    const getPageviewsFn = vi.fn().mockResolvedValue(baseResult);
+    mockWikipediaService({ getPageviews: getPageviewsFn });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'United States',
+      ...range,
+    });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_date_range',
+          recovery: { hint: expect.stringMatching(/2015-07-01/) },
+        },
+      },
+    });
+    expect(joinedText(res.content)).toContain('invalid_date_range');
+    expect(getPageviewsFn).not.toHaveBeenCalled();
+  });
+
+  it('propagates pageviews_unavailable with contract recovery on both surfaces', async () => {
+    mockWikipediaService({
+      getPageviews: vi.fn().mockRejectedValue(
+        invalidRequest('Pageview counts are unavailable for the configured WIKIPEDIA_BASE_URL.', {
+          reason: 'pageviews_unavailable',
+        }),
+      ),
+    });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'United States',
+      start: '2026-07-01',
+      end: '2026-07-02',
+    });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidRequest,
+        data: {
+          reason: 'pageviews_unavailable',
+          recovery: { hint: expect.stringMatching(/WIKIPEDIA_BASE_URL/) },
+        },
+      },
+    });
+    expect(joinedText(res.content)).toContain('WIKIPEDIA_BASE_URL');
+  });
+
+  it('settles as RequestCancelled when context signal is aborted', async () => {
+    const controller = new AbortController();
+    mockWikipediaService({
+      getPageviews: vi.fn().mockImplementation(async (_opts, ctx: { signal?: AbortSignal }) => {
+        controller.abort();
+        ctx.signal?.throwIfAborted();
+        return baseResult;
+      }),
+    });
+
+    const res = await runToolContract(
+      wikipediaGetPageviews,
+      { title: 'United States', start: '2026-07-01', end: '2026-07-02' },
+      { context: { signal: controller.signal } },
+    );
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+  });
+});
+
+describe('wikipedia_get_pageviews host gating', () => {
+  const disabledMeta = (entry: object | undefined): unknown =>
+    entry ? Reflect.get(entry, '__mcpDisabled') : undefined;
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.unstubAllEnvs();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('registers wikipedia_get_pageviews enabled when WIKIPEDIA_BASE_URL is unset or a Wikimedia host', async () => {
+    vi.stubEnv('WIKIPEDIA_BASE_URL', '');
+    const defaultDefs = await import('@/mcp-server/tools/definitions/index.js');
+    const entry = defaultDefs.allToolDefinitions.find((t) => t.name === 'wikipedia_get_pageviews');
+    expect(entry).toBeDefined();
+    expect(disabledMeta(entry)).toBeUndefined();
+
+    vi.resetModules();
+    vi.stubEnv('WIKIPEDIA_BASE_URL', 'https://de.wikipedia.org');
+    const wikiOverrideDefs = await import('@/mcp-server/tools/definitions/index.js');
+    const overrideEntry = wikiOverrideDefs.allToolDefinitions.find(
+      (t) => t.name === 'wikipedia_get_pageviews',
+    );
+    expect(overrideEntry).toBeDefined();
+    expect(disabledMeta(overrideEntry)).toBeUndefined();
+  });
+
+  it('wraps wikipedia_get_pageviews with disabledTool() on non-Wikimedia WIKIPEDIA_BASE_URL and ignores unrelated invalid env vars at import', async () => {
+    vi.stubEnv('WIKIPEDIA_BASE_URL', 'https://wiki.internal.example');
+    vi.stubEnv('WIKIPEDIA_ARTICLE_OVERFLOW_BYTES', 'notanumber');
+
+    // Module import must NOT throw ConfigurationError on unrelated env vars so createApp()'s
+    // startup banner in setup() can report them cleanly.
+    const defs = await import('@/mcp-server/tools/definitions/index.js');
+    const entry = defs.allToolDefinitions.find((t) => t.name === 'wikipedia_get_pageviews');
+    expect(entry).toBeDefined();
+    expect(disabledMeta(entry)).toMatchObject({
+      reason: expect.stringMatching(/wikipedia\.org/i),
+      hint: expect.stringMatching(/WIKIPEDIA_BASE_URL/),
+    });
+  });
+
+  it('does not crash module import when WIKIPEDIA_BASE_URL is unset and an unrelated env var is invalid', async () => {
+    vi.stubEnv('WIKIPEDIA_BASE_URL', '');
+    vi.stubEnv('WIKIPEDIA_ARTICLE_OVERFLOW_BYTES', 'notanumber');
+
+    const defs = await import('@/mcp-server/tools/definitions/index.js');
+    const entry = defs.allToolDefinitions.find((t) => t.name === 'wikipedia_get_pageviews');
+    expect(entry).toBeDefined();
+    expect(disabledMeta(entry)).toBeUndefined();
+  });
+});

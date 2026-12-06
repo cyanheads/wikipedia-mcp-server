@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-05
+
+Add wikipedia_get_revisions, wikipedia_get_pageviews, historical revision_id reads, opt-in usage reports, and Serbian summary variant conversion alongside renderer and configuration fixes.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-27 · ⚠️ Breaking
 
 Four read tools take a script variant on zh, sr, and uz editions; table and footnote pages are sized by a caller limit; formulas the page serves as MathML read as linear text; wikipedia_get_sections no longer fails on pages with transcluded headings.

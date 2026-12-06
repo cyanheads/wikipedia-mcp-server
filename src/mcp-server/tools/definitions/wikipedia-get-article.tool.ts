@@ -13,6 +13,7 @@ import {
   quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { parseRevisionId, revisionIdInputField } from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -41,7 +42,7 @@ const DISAMBIGUATION_NOTICE =
 export const wikipediaGetArticle = tool('wikipedia_get_article', {
   title: 'Get Wikipedia Article',
   description:
-    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read instead of the full text. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders data tables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; a table too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. The full-article path carries no data tables or infoboxes, so read the section for those. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the full-article path drops them, so read the section for those lists. Page furniture is omitted as well — maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Every read returns the canonical article URL and the ID of the revision it was read from, for citation; a full read also returns that revision\'s timestamp. Redirect pages are followed automatically, and the citation fields name the target article.',
+    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read instead of the full text. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders data tables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; a table too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. The full-article path carries no data tables or infoboxes on current reads, so read the section for those. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the current full-article path drops them, so read the section for those lists. Page furniture is omitted as well — maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Every read returns the canonical article URL and the ID of the revision it was read from, for citation; a current full read also returns that revision\'s timestamp. Redirect pages are followed automatically, and the citation fields name the target article.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -69,7 +70,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'Opaque next_cursor from the previous table page. Keep title, language, section_index and table_index unchanged. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.',
+        "Opaque next_cursor from the previous table page. Keep title, language, section_index and table_index unchanged; if revision_id is also supplied, it must match the cursor's pinned revision. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.",
       ),
     limit: z
       .number()
@@ -79,6 +80,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .describe(
         `Rows per page of a table read (default ${PAGE_DEFAULT_LIMIT}), counted from row_offset; the header row is row 0 of the first page. Requires table_index. Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
+    revision_id: revisionIdInputField,
     language: z
       .string()
       .default('en')
@@ -183,7 +185,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'ISO 8601 timestamp of that revision, for dating the content. Full-article reads only; a section read carries none.',
+        'ISO 8601 timestamp of that revision, for dating the content. Current full-article reads only; historical and section reads carry none.',
       ),
     language: z.string().describe('Language edition queried.'),
     variant: variantOutput,
@@ -213,17 +215,33 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A table cursor is malformed, mismatched, or points past the pinned table.',
+      when: 'A table cursor is malformed, mismatched (including conflicting with revision_id), or points past the pinned table.',
       recovery:
-        'Pass the previous next_cursor unchanged with the same title, language, section_index and table_index, or omit cursor to restart.',
+        'Pass the previous next_cursor unchanged with the same title, language, section_index, table_index, and revision_id (if passed), or omit cursor to restart.',
       thrownBy: 'service',
     },
     {
       reason: 'revision_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The table revision the cursor is pinned to no longer exists, is hidden, or cannot be read or verified.',
+      when: 'The requested revision_id or cursor-pinned table revision no longer exists, is hidden, or cannot be read or verified.',
       recovery:
-        'Retry the same cursor if the failure was transient; if the pinned revision no longer exists or is hidden, omit cursor to start over at the current revision.',
+        'Retry if the failure was transient; if the revision no longer exists or is hidden, omit cursor and revision_id to read the current revision, or omit cursor and pick another revision_id from wikipedia_get_revisions.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_revision_id',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The revision_id is not a positive safe integer.',
+      recovery:
+        'Pass a positive integer revision_id from wikipedia_get_revisions or a prior read, or omit revision_id for the current revision.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'revision_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The requested revision_id belongs to a different Wikipedia article than title.',
+      recovery:
+        'Call wikipedia_get_revisions for this article to find valid revision_id values, or omit revision_id to read the current revision.',
       thrownBy: 'service',
     },
     {
@@ -264,6 +282,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
   async handler(input, ctx) {
     const { language } = input;
     const svc = getWikipediaService();
+    const revisionId = parseRevisionId(input.revision_id);
     const tableRead = articleTableRead(
       input.title,
       language,
@@ -272,6 +291,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       input.cursor,
       input.limit,
       ctx,
+      revisionId,
     );
 
     // Validate language code eagerly so the contract reason appears in data.reason.
@@ -330,6 +350,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         sectionIndex: input.section_index,
         language,
         variant,
+        ...(revisionId !== undefined && { revisionId }),
       });
       let result: Awaited<ReturnType<typeof svc.getArticleSection>>;
       try {
@@ -340,6 +361,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
           ctx,
           tableRead,
           variant,
+          revisionId,
         );
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
@@ -359,7 +381,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       // `notice` is last-wins, so every condition that has something to say contributes a segment.
       const notices: string[] = [];
       if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
-      else if (result.disambiguation === undefined)
+      else if (result.disambiguation === undefined && revisionId === undefined)
         notices.push(
           'Whether this page is a disambiguation page could not be checked because the optional page-property lookup was unavailable. Call wikipedia_get_summary to check its page_type.',
         );
@@ -381,18 +403,23 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
           redirected_from: result.redirect.redirected_from,
           redirect_section: result.redirect.redirect_section,
         }),
-        url: result.url,
-        revision_id: result.revisionId,
+        ...(result.url !== undefined && { url: result.url }),
+        ...(result.revisionId !== undefined && { revision_id: result.revisionId }),
         language,
         ...(variant && { variant }),
       };
     }
 
     // Full-article path
-    ctx.log.info('Fetching full article', { title: input.title, language, variant });
+    ctx.log.info('Fetching full article', {
+      title: input.title,
+      language,
+      variant,
+      ...(revisionId !== undefined && { revisionId }),
+    });
     let result: Awaited<ReturnType<typeof svc.getArticleFull>>;
     try {
-      result = await svc.getArticleFull(input.title, language, ctx, variant);
+      result = await svc.getArticleFull(input.title, language, ctx, variant, revisionId);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
@@ -429,29 +456,35 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       outlineHeadings.set(name, heading);
     }
 
-    const reCallNotice = `This article is large. Use a listed section_index with wikipedia_get_article to read a specific section; call wikipedia_get_sections for unindexed entries. section_index 0 reads ${LEAD_SECTION_TITLE}, the text above the first heading.`;
+    const reCallNotice =
+      revisionId !== undefined
+        ? `This article is large. Use a listed section_index together with revision_id ${revisionId} on wikipedia_get_article to read a specific section of this revision; call wikipedia_get_sections with revision_id ${revisionId} for unindexed entries. section_index 0 reads ${LEAD_SECTION_TITLE}, the text above the first heading.`
+        : `This article is large. Use a listed section_index with wikipedia_get_article to read a specific section; call wikipedia_get_sections for unindexed entries. section_index 0 reads ${LEAD_SECTION_TITLE}, the text above the first heading.`;
     const overflow = outlineOnOverflow(sectionDoc, {
       budget: getServerConfig().articleOverflowBytes,
       notice: () => reCallNotice,
     });
 
     // In the read's variant, so its lines match the converted headings the outline names.
+    // Historical reads already carry the revision's own tocdata from action=parse&oldid.
     const needsToc = overflow.kind === 'outline' || Boolean(result.redirect?.redirect_section);
-    const toc = needsToc
-      ? await svc.getArticleToc(result.title, language, ctx, variant)
-      : undefined;
+    const toc =
+      result.toc ??
+      (needsToc && revisionId === undefined
+        ? await svc.getArticleToc(result.title, language, ctx, variant)
+        : undefined);
     const redirect = result.redirects ? redirectInfo(result.redirects, toc) : result.redirect;
     const notices: string[] = [];
     if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
     if (needsToc && !toc)
       notices.push(
-        'Section indices could not be verified because the optional table of contents lookup was unavailable. Call wikipedia_get_sections to retry.',
+        `Section indices could not be verified because the optional table of contents lookup was unavailable. Call wikipedia_get_sections${revisionId !== undefined ? ` with revision_id ${revisionId}` : ''} to retry.`,
       );
     if (redirect?.redirect_section) {
       notices.push(
         redirect.redirect_section_index === undefined
-          ? `The alias targets "${redirect.redirect_section}". This remains a full-article read. Open the canonical URL or call wikipedia_get_sections to locate the target.`
-          : `The alias targets "${redirect.redirect_section}". This remains a full-article read; use wikipedia_get_article with section_index: ${redirect.redirect_section_index} to read that section.`,
+          ? `The alias targets "${redirect.redirect_section}". This remains a full-article read. Open the canonical URL or call wikipedia_get_sections${revisionId !== undefined ? ` with revision_id ${revisionId}` : ''} to locate the target.`
+          : `The alias targets "${redirect.redirect_section}". This remains a full-article read; use wikipedia_get_article with section_index: ${redirect.redirect_section_index}${revisionId !== undefined ? ` and revision_id: ${revisionId}` : ''} to read that section.`,
       );
     }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
@@ -468,9 +501,9 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         redirected_from: redirect.redirected_from,
         redirect_section: redirect.redirect_section,
       }),
-      url: result.url,
-      revision_id: result.revisionId,
-      last_modified: result.lastModified,
+      ...(result.url !== undefined && { url: result.url }),
+      ...(result.revisionId !== undefined && { revision_id: result.revisionId }),
+      ...(result.lastModified !== undefined && { last_modified: result.lastModified }),
     };
     const pageType = result.disambiguation ? { page_type: 'disambiguation' as const } : {};
 

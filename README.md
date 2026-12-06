@@ -1,19 +1,19 @@
 <div align="center">
   <h1>@cyanheads/wikipedia-mcp-server</h1>
-  <p><b>Search Wikipedia articles, read summaries and full text, target sections, list an article's cited references, find nearby pages, and list language editions via MCP. STDIO or Streamable HTTP.</b>
-  <div>7 Tools</div>
+  <p><b>Search Wikipedia articles, read summaries, full text, sections, and historical revisions, list cited references and edit history, fetch pageviews, find nearby pages, and list language editions via MCP. STDIO or Streamable HTTP.</b>
+  <div>9 Tools</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/wikipedia-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/wikipedia-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/wikipedia-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/wikipedia-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/wikipedia-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/wikipedia-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
 <div align="center">
 
-[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/wikipedia-mcp-server/releases/latest/download/wikipedia-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=wikipedia-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvd2lraXBlZGlhLW1jcC1zZXJ2ZXIiXX0=) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22wikipedia-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fwikipedia-mcp-server%22%5D%7D)
+[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/wikipedia-mcp-server/releases/latest/download/wikipedia-mcp-server.mcpb) [![Install in Codex](https://img.shields.io/badge/Install_in-Codex-000000?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU%2BT3BlbkFJPC90aXRsZT48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)](https://developers.openai.com/codex/mcp) [![Install in GitHub Copilot](https://img.shields.io/badge/Install_in-GitHub_Copilot-000000?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22wikipedia-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fwikipedia-mcp-server%22%5D%7D)
 
 [![Framework](https://img.shields.io/badge/Built%20on-@cyanheads/mcp--ts--core-67E8F9?style=flat-square)](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Wikipedia in any language edition. Search articles, read summaries or just the sections you need, list the footnotes an article cites, find geotagged pages near a coordinate, and list an article's language editions. Ships the `wikipedia-guide` agent skill (`skill://wikipedia-guide/SKILL.md`), which MCP clients read for the gates that span tools: switching editions, disambiguation pages, section numbers versus `section_index`, and what to check before reporting something absent.
+Wikipedia in any language edition. Search articles, read summaries or just the sections you need (current or historical), list the footnotes an article cites, inspect edit history, fetch Wikimedia Analytics pageview counts, find geotagged pages near a coordinate, and list an article's language editions. Ships the `wikipedia-guide` agent skill (`skill://wikipedia-guide/SKILL.md`), which MCP clients read for the gates that span tools: switching editions, disambiguation pages, section numbers versus `section_index`, historical revisions, pageview boundaries, and what to check before reporting something absent.
 
 ### Tools
 
@@ -37,11 +37,13 @@ Wikipedia in any language edition. Search articles, read summaries or just the s
 |:---|:---|
 | `wikipedia_search_articles` | Full-text search across Wikipedia, returning ranked results with short descriptions, Wikidata QIDs, plain-text snippets, and page IDs, plus Wikipedia's spelling suggestion. |
 | `wikipedia_get_summary` | Short summary for any article — plain text, Wikidata QID, description, thumbnail URL, page type, canonical URL, revision, and coordinates. |
-| `wikipedia_get_article` | Full article or a targeted section as clean plain text, with section markers preserved, the canonical URL, and the revision it was read from. |
-| `wikipedia_get_sections` | Table of contents with `section_index` values for targeted section reads. |
+| `wikipedia_get_article` | Full article or a targeted section (current or historical via `revision_id`) as clean plain text, with section markers preserved, canonical URL, and revision ID. |
+| `wikipedia_get_sections` | Table of contents (current or historical via `revision_id`) with `section_index` values for targeted section reads, visible categories, and `revision_id`. |
 | `wikipedia_search_nearby` | Geotagged Wikipedia articles within a radius of a WGS 84 coordinate, sorted by distance, with short descriptions and Wikidata QIDs. |
 | `wikipedia_get_languages` | All language editions available for an article, with titles and URLs, or just the editions you ask for. |
-| `wikipedia_get_references` | The footnotes an article cites, in document order, with each footnote's text, external links (archive copies included), and DOIs, plus the full citations that short citations point to. |
+| `wikipedia_get_references` | The footnotes an article cites (current or historical via `revision_id`), in document order, with each footnote's text, external links (archive copies included), and DOIs, plus the full citations that short citations point to. |
+| `wikipedia_get_revisions` | Revision history metadata for an article with UTC date-window filtering, traversal direction, and cursor pagination. |
+| `wikipedia_get_pageviews` | Daily or monthly readership counts from the Wikimedia Analytics Pageviews API (from `2015-07-01` onward), with redirect resolution, summed total, and peak period. |
 
 ## Capability reference
 
@@ -61,7 +63,7 @@ Wikipedia in any language edition. Search articles, read summaries or just the s
 - Redirects are followed and reported in `redirected_from`, and in `redirect_section` when the alias points into a section, with a notice naming the `section_index` to read once the table of contents confirms the heading (otherwise pointing to `wikipedia_get_sections`); the extract still covers the whole article. The redirect lookup is best-effort: when it fails the summary returns without the fields and a notice says so
 - An existing page without a summary extract succeeds with metadata, an empty `extract`, and guidance to open the canonical URL or try `section_index: 0`. Namespace pages may contain documentation rather than article prose. An empty description is absent; a missing title still fails with `not_found`
 - The REST extract arrives with formulas already removed upstream; read a formula in the lead with `wikipedia_get_article` and `section_index: 0`
-- Optional `variant` selects a script variant on an edition with a language converter (`zh-cn`, `zh-hant`, `sr-el`, `uz-cyrl`, …), matched case-insensitively against the edition's own list; `""` means omitted. It is sent to Wikipedia's summary service, which converts `extract` and `description` on zh and uz but not reliably on sr, where the text can come back in either script; `wikipedia_get_article` with `section_index: 0` and the same `variant` returns converted text on every converting edition. The output echoes the `variant` requested. `title`, `url`, `revision_id`, and the other identifiers stay as stored, so `title` still chains into other calls. A code the edition does not list, or any code on an edition without a converter such as `en`, fails with `invalid_variant`; `language: "zh-cn"` fails `invalid_language` with a message naming `language: "zh"` and `variant: "zh-cn"`
+- Optional `variant` selects a script variant on an edition with a language converter (`zh-cn`, `zh-hant`, `sr-el`, `uz-cyrl`, …), matched case-insensitively against the edition's own list; `""` means omitted. `extract` converts on every converting edition; `description` converts only where Wikidata carries a variant-specific entry (such as `zh`). The output echoes `variant`, while `title`, `url`, `revision_id`, and the other identifiers stay as stored so `title` still chains into other calls. A code the edition does not list, or any code on an edition without a converter such as `en`, fails with `invalid_variant`; `language: "zh-cn"` fails `invalid_language` with a message naming `language: "zh"` and `variant: "zh-cn"`
 
 ---
 
@@ -72,7 +74,8 @@ Wikipedia in any language edition. Search articles, read summaries or just the s
 - Redirects expose `redirected_from` and, for a section target, `redirect_section`. A full read remains full and includes targeted-read guidance; an explicit `section_index`, including 0, takes precedence
 - `page_type: "disambiguation"` appears only on a disambiguation page, on full, outline, section, and table reads. Full and outline reads take it from their own request; on section and table reads it comes from a best-effort lookup beside the parse, and when that fails the read returns unflagged with a notice pointing to `wikipedia_get_summary`
 - List items render as `- ` or numbered `N.` lines (an `<ol>`'s `start`, `reversed`, and item `value` honored), indented two spaces per nesting level up to 16 levels
-- Every read returns `url` and `revision_id` (`?oldid=<revision_id>` is a permanent link to the text read); a full read, outline included, also returns `last_modified`. With `WIKIPEDIA_BASE_URL` set, a section read omits `url`
+- Every read returns `url` and `revision_id` (`?oldid=<revision_id>` is a permanent link to the text read); a current full read, outline included, also returns `last_modified`. With `WIKIPEDIA_BASE_URL` set, section and historical reads omit `url`
+- Optional `revision_id` (positive integer or decimal string, from `wikipedia_get_revisions` or a prior read) reads a historical revision for full articles, sections, and tables; historical reads omit `last_modified` and fail `invalid_revision_id`, `revision_mismatch` (when the revision belongs to another article), `revision_unavailable` (missing, hidden, or unreadable), or `invalid_cursor` when paired with a `cursor` pinned to a different revision
 - Section reads render phylogenetic clade trees as fenced, indented branches, pairing each row’s label with its leaf and preserving unnamed forks. An unparseable tree leaves `[table omitted: unparseable clade]`; trees have no `table_index`
 - Section reads also carry data tables as pipe-delimited rows and infoboxes as `label: value` lines, which the full-article extract strips; a table over 40,000 rendered bytes leaves a `[table omitted: N rows (table T)]` marker. Pass `table_index: T` with the section to read that table, `limit` rows per page (default 25, clamped to 500 with a notice; the header row counts as row 0; `limit` without `table_index` fails `invalid_table`), then follow `next_cursor` as `cursor` with the same inputs. Continuations read the first page’s revision; the caption opens the first page only, and every later page of a wikitable repeats the header row and delimiter, so each page reads as a table on its own. Each page repeats the section parse, so read a whole table in as few pages as it allows with a `limit` up to `table_rows` (at most 500 per page); a `limit` that differs from the one that issued a cursor is accepted
 - Optional `variant` selects a script variant on an edition with a language converter (`zh-cn`, `zh-hant`, `sr-el`, `uz-cyrl`, …), matched case-insensitively against the edition's own list; `""` means omitted. It converts the text, outline headings (with their verified `section_index`), table pages, `section_title`, and a full read's `redirect_section` when the table of contents confirms it (a section read reports the alias's fragment as stored), and the output echoes `variant` when one was applied. `title`, `url`, `revision_id`, `pageid`, and section indices stay as stored. A cursor carries no variant, so pass `variant` on every page that should convert. A code the edition does not list, or any code on an edition without a converter such as `en`, fails with `invalid_variant` before any read; `language: "zh-cn"` fails `invalid_language` with a message naming `language: "zh"` and `variant: "zh-cn"`
@@ -81,7 +84,7 @@ Wikipedia in any language edition. Search articles, read summaries or just the s
 
 ### `wikipedia_get_sections` <sub>tool</sub>
 
-- Takes a `title`; returns section titles, heading levels, hierarchical numbering (e.g. `"2.1"`), and the `section_index` to pass to `wikipedia_get_article` — the first entry is the lead (`index: 0`, titled `Introduction`)
+- Takes a `title` and optional `revision_id` (positive integer or decimal string); returns section titles, heading levels, hierarchical numbering (e.g. `"2.1"`), the `section_index` to pass to `wikipedia_get_article`, and the `revision_id` read — the first entry is the lead (`index: 0`, titled `Introduction`). Historical reads fail `invalid_revision_id`, `revision_mismatch`, or `revision_unavailable`
 - Heading titles use the article renderer’s script, formula, whitespace and single-pass entity normalization, so `CO₂` stays identical across the section list, article reads and verified outline entries
 - Returns `categories`, the article's visible categories in upstream order, without the namespace prefix; pass one to `wikipedia_search_articles` as `incategory:"<name>"`. `page_type: "disambiguation"` appears only on a disambiguation page, with a notice
 - Headings transcluded from another page have no `section_index` of their own and are left out, with a notice giving their count; `wikipedia_get_article` returns each inside the listed section above it, so every `index` returned is one it accepts
@@ -110,8 +113,24 @@ Wikipedia in any language edition. Search articles, read summaries or just the s
 
 - Takes a `title`; returns `references[]` in document order across every reference list, each with `id`, `label` (the in-text marker), `group` (a notes list such as `lower-alpha`, absent for the main list), `text`, `urls` (archive copies included), and `dois` (from `doi.org` links, percent-decoded). `total_references` counts the footnotes on all pages. `wikipedia_get_article` drops footnote markers and reference lists. Redirects expose `redirected_from` and, for a section target, `redirect_section`
 - A short citation such as "Galinsky 2012, pp. 75–76" carries `work_ids`, and `works` on the same page holds the full citations they name, each once. Bibliography and further-reading entries no footnote points to are not listed — read those sections with `wikipedia_get_article`
-- Each page holds `limit` whole footnotes (default 25, clamped to 500 with a notice); each page repeats the full-article parse, so read the whole list in as few pages as it allows with a `limit` up to `total_references` (at most 500 per page), which enrichment `totalCount` repeats. Follow `next_cursor` as `cursor` with the same `title` and `language`; a `limit` that differs from the one that issued a cursor is accepted. Continuations read the first page's `revision_id`, and a cursor past the last footnote fails `invalid_cursor`. An unreadable pinned revision fails `revision_unavailable`. An article with no footnotes returns an empty list with a `notice`, not an error
+- Each page holds `limit` whole footnotes (default 25, clamped to 500 with a notice); each page repeats the full-article parse, so read the whole list in as few pages as it allows with a `limit` up to `total_references` (at most 500 per page), which enrichment `totalCount` repeats. Follow `next_cursor` as `cursor` with the same `title` and `language`; a `limit` that differs from the one that issued a cursor is accepted. Optional `revision_id` (positive integer or decimal string) reads a historical revision's footnotes, failing `invalid_revision_id`, `revision_mismatch`, `revision_unavailable`, or `invalid_cursor` when conflicting with `cursor`. Continuations read the first page's `revision_id`, a cursor past the last footnote fails `invalid_cursor`, and an unreadable pinned revision fails `revision_unavailable`. An article with no footnotes returns an empty list with a `notice`, not an error
 - Optional `variant` selects a script variant on an edition with a language converter (`zh-cn`, `zh-hant`, `sr-el`, `uz-cyrl`, …), matched case-insensitively against the edition's own list; `""` means omitted. It converts footnote and citation text only, and the output echoes `variant` when one was applied; footnote ids, labels, and the count stay as stored. A cursor carries no variant, so pass `variant` on every page that should convert. A code the edition does not list, or any code on an edition without a converter such as `en`, fails with `invalid_variant`; `language: "zh-cn"` fails `invalid_language` with a message naming `language: "zh"` and `variant: "zh-cn"`
+
+---
+
+### `wikipedia_get_revisions` <sub>tool</sub>
+
+- Takes `title`, optional inclusive UTC `start` / `end` bounds (bare `YYYY-MM-DD` expands to `T00:00:00Z` / `T23:59:59Z`; ISO 8601 timestamps require `Z` or a `±HH:MM` offset), `direction` (`"older"` newest-first default, or `"newer"` oldest-first), `limit` (default 25, clamped to 500 with a notice), and `cursor` (`next_cursor` bound to `title`, `language`, `start`, `end`, and `direction`; `limit` may vary between pages)
+- Returns `revisions[]` (`revision_id`, optional `parent_id` omitted on the initial revision, `timestamp`, `user` or `user_hidden: true`, `comment` — `""` when empty — or `comment_hidden: true`, `size`, `minor`), canonical `url`, and redirect fields (`redirected_from`, `redirect_section`); no total count is available upstream, so page until `next_cursor` is absent to count edits in a window
+- Fails `invalid_date_range` on malformed or inverted bounds, `invalid_cursor` on malformed, mismatched, or upstream-rejected cursors, `not_found`, `invalid_title`, or `invalid_language`; an empty date window succeeds with `revisions: []` and a notice
+
+---
+
+### `wikipedia_get_pageviews` <sub>tool</sub>
+
+- Takes `title`, inclusive `start` / `end` (`YYYY-MM-DD`, earliest `2015-07-01`), `granularity` (`"daily"` default, or `"monthly"` requiring at least one full calendar month — mid-month bounds return partial-month totals stamped `YYYY-MM-01` with a notice), `access` (`"all-access"` default, `"desktop"`, `"mobile-app"`, `"mobile-web"`), and `agent` (`"user"` default, `"all-agents"`, `"automated"`, `"spider"`)
+- Resolves redirects to the canonical title before querying Wikimedia Analytics (`redirected_from` reported); returns `project`, `total`, `peak` (earliest date on ties; absent when empty), and verbatim `items[]` (`{ date, views }` — upstream may omit zero-view days or emit `views: 0`; no recorded views returns `items: []`, `total: 0`, and a notice)
+- Unavailable when `WIKIPEDIA_BASE_URL` points at a non-Wikimedia host (disabled at startup; direct calls fail `pageviews_unavailable`). Also fails `invalid_date_range`, `not_found`, `invalid_title`, or `invalid_language`
 
 ## Features
 
@@ -119,7 +138,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Wikipedia-specific:
 
-- Dual API integration — MediaWiki REST API (`/api/rest_v1/`) for summaries, Action API (`/w/api.php`) for search, full text, sections, geo search, and language links
+- Triple API integration — MediaWiki REST API (`/api/rest_v1/`) for summaries, Action API (`/w/api.php`) for search, current and historical articles/sections/references, revision history, geo search, and language links, and Wikimedia Analytics Pageviews API (`wikimedia.org`) for per-article readership counts
 - Retry and backoff on every required request, including the transient refusals (search too busy, rate-limited, read-only) the Action API returns inside an HTTP 200 body, with an upstream `Retry-After` honored and each request's retries bounded at 30 s. The best-effort description lookup on search results gets one short attempt; `User-Agent` header per Wikimedia API policy
 - Every read path renders HTML through one renderer to the same plain-text shape — `== Heading ==` markers, list items as `- ` / `N.` lines kept at their nesting, superscripts kept, code fenced: the full article from the Action API's HTML extract, a section from the parser's own HTML for that section, the summary from the REST `extract_html`. A section read additionally carries data tables, infoboxes, and the lists inside layout tables, none of which the extract carries. Footnote markers, reference lists, and the hidden Citation Style 1 maintenance messages (`CS1 maint: …`) are dropped on every path; `wikipedia_get_references` returns the footnotes
 - Per-call `language` parameter on every tool (default `en`) — all Wikipedia language editions accessible in a single session; every title read follows redirects
@@ -167,8 +186,8 @@ No API key is required — Wikipedia's API is public. For Docker or a source bui
 
 | Variable | Description | Default |
 |:---------|:------------|:--------|
-| `WIKIPEDIA_USER_AGENT` | User-Agent header sent with every Wikimedia API request. Customize for your deployment. | `wikipedia-mcp-server/0.4.0 (https://github.com/cyanheads/wikipedia-mcp-server)` |
-| `WIKIPEDIA_BASE_URL` | Optional single-instance override. Unset (default): compose per-language hosts, `language` selects the edition per call. Set to a full base URL (e.g. a private MediaWiki mirror): route every call at that one fixed host — `language` no longer varies it. | *(unset)* |
+| `WIKIPEDIA_USER_AGENT` | User-Agent header sent with every Wikimedia API request, built at runtime from the running server version. Customize for your deployment. | `wikipedia-mcp-server/<version> (https://github.com/cyanheads/wikipedia-mcp-server)` |
+| `WIKIPEDIA_BASE_URL` | Optional single-instance override. Unset (default): compose per-language hosts, `language` selects the edition per call. Set to a full base URL (e.g. a private MediaWiki mirror): route every call at that one fixed host — `language` no longer varies it, and non-Wikimedia hosts disable `wikipedia_get_pageviews`. | *(unset)* |
 | `WIKIPEDIA_ARTICLE_OVERFLOW_BYTES` | Byte budget above which a full-article read (`wikipedia_get_article` without `section_index`) returns a section outline instead of the full text. Tuned for this domain — ordinary articles stay whole; only genuine mega-articles (World War II ~86 KB, United States ~94 KB) outline. Section-targeted reads are never affected. | `80000` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | Port for HTTP server. | `3010` |
@@ -178,8 +197,15 @@ No API key is required — Wikipedia's API is public. For Docker or a source bui
 | `LOGS_DIR` | Directory for log files (Node.js only). A relative path resolves against the application root, which for an installed server is the server package's own directory. | `<app-root>/logs` |
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log each failed tool call's arguments and result, redacted by key name and capped at `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES` (default `16384`). A secret inside a free-form value is not redacted. | `false` |
 | `OTEL_ENABLED` | Enable OpenTelemetry instrumentation (spans, metrics, completion logs). | `false` |
+| `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
+
+### Usage reports
+
+Usage reports (telemetry) are **off by default**. Nothing is sent unless you set `MCP_USAGE_REPORTING=true`, and `DO_NOT_TRACK` is respected: any value other than `0`, `false`, `no`, or `off` keeps reports off.
+
+When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/reports` once a day and at shutdown: tool-call counts, failure types, latency, the server and runtime versions, OS, and CPU architecture. It identifies the install only by a keyed hash of a random ID and never includes argument values, results, error messages, environment values, or hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports).
 
 ## Running the server
 
@@ -231,7 +257,7 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 | `src/index.ts` | `createApp()` entry point — registers tools and inits the Wikipedia service. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) — one file per tool. |
-| `src/services/wikipedia` | WikipediaService — REST API + Action API client with retry/backoff and language validation. |
+| `src/services/wikipedia` | WikipediaService — REST API, Action API, and Wikimedia Analytics Pageviews client with retry/backoff and language validation. |
 | `skills/` | The published `wikipedia-guide` agent skill, served over MCP and shipped in the package. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 

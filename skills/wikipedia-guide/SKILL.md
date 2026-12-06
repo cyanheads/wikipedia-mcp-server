@@ -4,14 +4,14 @@ description: Gates and identifier chains for the wikipedia_* tools. Covers switc
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
 
-Wikipedia prose in every language edition: full-text search, summaries, section and full-article reads, geotagged articles near a coordinate, an article's interlanguage links, and the footnotes it cites. Keyless and read-only.
+Wikipedia prose in every language edition: full-text search, summaries, current and historical section and full-article reads, geotagged articles near a coordinate, an article's interlanguage links, the footnotes it cites, edit history, and Wikimedia Analytics pageview counts. Keyless and read-only.
 
-Each call reads one edition. No tool searches several editions at once, and none covers Wikidata statements, page history, or other Wikimedia projects. For structured facts, or to turn a QID into titles, hand the `wikibase_item` QID to a Wikidata tool.
+Each call reads one edition. No tool searches several editions at once, and none covers Wikidata statements or other Wikimedia projects. For structured facts, or to turn a QID into titles, hand the `wikibase_item` QID to a Wikidata tool. `wikipedia_get_pageviews` is unavailable when `WIKIPEDIA_BASE_URL` points at a non-Wikimedia host.
 
 ## Identifiers
 
@@ -19,8 +19,9 @@ Each call reads one edition. No tool searches several editions at once, and none
 |:--|:--|:--|
 | Title | Search results, the resolved `title` of any read, `languages[].title` from wikipedia_get_languages | Belongs to one edition. The same spelling can name a different subject elsewhere: `Gift` is the present article on en (Q184303) and the poison article on de (Q40867) |
 | Edition (`language`) | `edition_code` from wikipedia_get_languages | Simple English is `simple` |
-| Script `variant` | The edition's own list: `zh-hans`, `zh-hant`, `zh-cn`, `zh-tw` on zh, `sr-ec` and `sr-el` on sr, `uz-latn` and `uz-cyrl` on uz, or the codes an `invalid_variant` error lists. On wikipedia_get_summary, wikipedia_get_article, wikipedia_get_sections, and wikipedia_get_references | Converts the returned text only. `title` stays the stored one (`臺灣` under `zh-cn`), so it keeps chaining into other calls. Pass the edition as `language` and the script here: `language: "zh-cn"` fails. A cursor doesn't carry it, so pass it on every page. An edition without a converter, such as en, accepts none. On sr, wikipedia_get_summary's extract can come back in either script whatever `variant` asks for; read section 0 with wikipedia_get_article for converted text |
+| Script `variant` | The edition's own list: `zh-hans`, `zh-hant`, `zh-cn`, `zh-tw` on zh, `sr-ec` and `sr-el` on sr, `uz-latn` and `uz-cyrl` on uz, or the codes an `invalid_variant` error lists. On wikipedia_get_summary, wikipedia_get_article, wikipedia_get_sections, and wikipedia_get_references | Converts the returned text only; on wikipedia_get_summary, `extract` converts on every converting edition while `description` converts only where Wikidata carries a variant-specific entry (such as `zh`). `title` stays the stored one (`臺灣` under `zh-cn`), so it keeps chaining into other calls. Pass the edition as `language` and the script here: `language: "zh-cn"` fails. A cursor doesn't carry it, so pass it on every page. An edition without a converter, such as en, accepts none |
 | `section_index` | `index` from wikipedia_get_sections, or the `(section_index: N)` labels on an outlined full read | Not the `number` column. On `Seine`, index 10 is section number "6" |
+| `revision_id` | wikipedia_get_revisions, or any read tool | Pass to wikipedia_get_article, wikipedia_get_sections, or wikipedia_get_references to read a historical revision. Must belong to the requested article (`revision_mismatch` otherwise); historical article reads omit `last_modified` |
 | QID (`wikibase_item`) | wikipedia_get_summary, search results, and nearby results, each when present | The same across editions (`Seine` is Q1471 on en, fr, and simple). Output only: as a title it fails `not_found`, and as a query it matches nothing |
 | Coordinates | `latitude`/`longitude` on wikipedia_get_summary | Geotags belong to each edition's article. `Seine` has them on en but not on fr |
 
@@ -46,6 +47,8 @@ Confirm your pick with wikipedia_get_summary.
 
 **Don't report `totalCount` as the number of articles on a topic.** It counts full-text matches: a search for `Mercury` reports tens of thousands.
 
+**Read pageview boundaries carefully.** wikipedia_get_pageviews covers `2015-07-01` onward and resolves redirects to the canonical title before querying Analytics (unavailable when `WIKIPEDIA_BASE_URL` targets a non-Wikimedia host). Upstream may omit zero-view days or emit `views: 0`, so missing dates or an empty result (`total: 0`) do not mean the article is absent. Monthly buckets require at least one complete calendar month, and mid-month bounds return partial-month totals stamped `YYYY-MM-01` — align to the first and last days of a month for complete counts.
+
 ## Workflows
 
 ### Reading another edition's article
@@ -68,3 +71,9 @@ Operators combine with AND in one query:
 - Quote an exact phrase, and put `-` before a term to exclude it: adding `-Paris` to `"flood of 1910"` drops the matches that mention Paris.
 
 `deepcat:` searches a category together with its subcategories, and it works on a small tree: `deepcat:"Bridges in Paris"` returns Paris bridges, led by Pont Neuf. On a large tree it fails silently and gives no notice: `deepcat:"Rivers of France"` returned tens of thousands of matches led by "Karl Marx". If the top results don't fit the operator, drop it. `incategory:` on the same category returns its rivers, led by the Rhine, Seine, and Rhône.
+
+### Tracing edit history and bisecting a passage
+
+1. Call wikipedia_get_revisions, optionally narrowed by a UTC window. Upstream reports no total edit count, so follow `next_cursor` until it is absent when counting edits in a window.
+2. Inspect candidate revisions by passing `revision_id` to wikipedia_get_sections — section indices can shift across edits — then wikipedia_get_article or wikipedia_get_references.
+3. Narrow the date window until adjacent `parent_id` → `revision_id` entries bracket when the passage or citation entered.
