@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 04:32:11
+Generated on: 2026-12-05 23:22:10
 
 ```text
 wikipedia-mcp-server/
@@ -155,23 +155,30 @@ wikipedia-mcp-server/
 │   │       │   ├── index.ts
 │   │       │   ├── wikipedia-get-article.tool.ts
 │   │       │   ├── wikipedia-get-languages.tool.ts
+│   │       │   ├── wikipedia-get-pageviews.tool.ts
 │   │       │   ├── wikipedia-get-references.tool.ts
+│   │       │   ├── wikipedia-get-revisions.tool.ts
 │   │       │   ├── wikipedia-get-sections.tool.ts
 │   │       │   ├── wikipedia-get-summary.tool.ts
 │   │       │   ├── wikipedia-search-articles.tool.ts
 │   │       │   └── wikipedia-search-nearby.tool.ts
 │   │       └── utils/
 │   │           ├── escape-markdown.ts
+│   │           ├── revision-id.ts
 │   │           └── script-variant.ts
 │   ├── services/
 │   │   └── wikipedia/
 │   │       ├── mathml.ts
+│   │       ├── pageviews.ts
+│   │       ├── revisions.ts
 │   │       ├── text-blocks.ts
 │   │       ├── text-characters.ts
 │   │       ├── types.ts
 │   │       └── wikipedia-service.ts
 │   └── index.ts
 ├── tests/
+│   ├── config/
+│   │   └── server-config.test.ts
 │   ├── fixtures/
 │   │   ├── formulas/
 │   │   │   ├── euler-identity-extract.json
@@ -207,7 +214,9 @@ wikipedia-mcp-server/
 │   │       ├── definitions/
 │   │       │   ├── wikipedia-get-article.tool.test.ts
 │   │       │   ├── wikipedia-get-languages.tool.test.ts
+│   │       │   ├── wikipedia-get-pageviews.tool.test.ts
 │   │       │   ├── wikipedia-get-references.tool.test.ts
+│   │       │   ├── wikipedia-get-revisions.tool.test.ts
 │   │       │   ├── wikipedia-get-sections.tool.test.ts
 │   │       │   ├── wikipedia-get-summary.tool.test.ts
 │   │       │   ├── wikipedia-read-search-contracts.tool.test.ts
@@ -222,8 +231,12 @@ wikipedia-mcp-server/
 │   │   └── agent-doc-entry.test.ts
 │   ├── services/
 │   │   └── wikipedia/
+│   │       ├── historical-revisions.test.ts
 │   │       ├── mathml.test.ts
+│   │       ├── pageviews.test.ts
+│   │       ├── revisions.test.ts
 │   │       ├── text-blocks.test.ts
+│   │       ├── text-characters.test.ts
 │   │       └── wikipedia-service.test.ts
 │   └── tools/
 ├── .dockerignore
