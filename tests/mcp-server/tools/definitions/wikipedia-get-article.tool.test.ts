@@ -12,7 +12,7 @@ import {
   createMockContext,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { decodeCursor } from '@cyanheads/mcp-ts-core/utils';
+import { decodeCursor, encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { wikipediaGetArticle } from '@/mcp-server/tools/definitions/wikipedia-get-article.tool.js';
 import { wikipediaGetSections } from '@/mcp-server/tools/definitions/wikipedia-get-sections.tool.js';
@@ -180,12 +180,13 @@ describe('wikipediaGetArticle', () => {
     const input = wikipediaGetArticle.input.parse({ title: 'United States', section_index: 0 });
     const result = await wikipediaGetArticle.handler(input, ctx);
 
-    // No table read and no variant.
+    // No table read, no variant, and no revision_id.
     expect(getArticleSectionFn).toHaveBeenCalledWith(
       'United States',
       0,
       'en',
       ctx,
+      undefined,
       undefined,
       undefined,
     );
@@ -266,8 +267,16 @@ describe('wikipediaGetArticle', () => {
       ctx,
     );
 
-    expect(getArticleFullFn).toHaveBeenCalledWith(fragment, 'en', ctx, undefined);
-    expect(getArticleSectionFn).toHaveBeenCalledWith(fragment, 1, 'en', ctx, undefined, undefined);
+    expect(getArticleFullFn).toHaveBeenCalledWith(fragment, 'en', ctx, undefined, undefined);
+    expect(getArticleSectionFn).toHaveBeenCalledWith(
+      fragment,
+      1,
+      'en',
+      ctx,
+      undefined,
+      undefined,
+      undefined,
+    );
   });
 
   it('accepts titles that only look illegal (issue #42)', async () => {
@@ -277,7 +286,7 @@ describe('wikipediaGetArticle', () => {
     for (const title of ['100% Cat', 'A_B', 'A+B', ':Cat', 'AC/DC']) {
       const ctx = createMockContext({ errors: wikipediaGetArticle.errors });
       await wikipediaGetArticle.handler(wikipediaGetArticle.input.parse({ title }), ctx);
-      expect(getArticleFullFn).toHaveBeenCalledWith(title, 'en', ctx, undefined);
+      expect(getArticleFullFn).toHaveBeenCalledWith(title, 'en', ctx, undefined, undefined);
     }
   });
 
@@ -405,7 +414,13 @@ describe('wikipediaGetArticle', () => {
     const input = wikipediaGetArticle.input.parse({ title: 'Python (langage)', language: 'fr' });
     const result = await wikipediaGetArticle.handler(input, ctx);
 
-    expect(getArticleFullFn).toHaveBeenCalledWith('Python (langage)', 'fr', ctx, undefined);
+    expect(getArticleFullFn).toHaveBeenCalledWith(
+      'Python (langage)',
+      'fr',
+      ctx,
+      undefined,
+      undefined,
+    );
     expect(result.language).toBe('fr');
   });
 
@@ -1315,6 +1330,45 @@ describe('wikipediaGetArticle — the optional TOC lookup on a full read', () =>
       expect(contentText(result)).toContain('was aborted');
       expect(contentText(result)).not.toContain(TOC_UNAVAILABLE);
       expect(actions(http.calls)).toEqual(['query', 'parse']);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('emits TOC-unavailable notice without calling current-page getArticleToc when an overflowing historical full read omits parse.tocdata', async () => {
+    const http = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: Response.json({
+          parse: {
+            title: 'Target',
+            pageid: 7,
+            revid: 12345,
+            text: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
+            properties: {},
+          },
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await runToolContract(wikipediaGetArticle, {
+        title: 'Target',
+        revision_id: 12345,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        title: 'Target',
+        truncated: true,
+        sections_suggested: true,
+        revision_id: '12345',
+        notice:
+          'Section indices could not be verified because the optional table of contents lookup was unavailable. Call wikipedia_get_sections with revision_id 12345 to retry.',
+      });
+      expect(contentText(result)).toContain(
+        'Section indices could not be verified because the optional table of contents lookup was unavailable. Call wikipedia_get_sections with revision_id 12345 to retry.',
+      );
+      expect(http.calls).toHaveLength(1);
     } finally {
       http.restore();
     }
@@ -2695,4 +2749,100 @@ describe('wikipediaGetArticle — titles that name no page through the real serv
       }
     },
   );
+});
+
+describe('wikipediaGetArticle — revision_id wiring (issue #100)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockWikipediaService();
+  });
+
+  it('forwards integer and string revision_id to getArticleFull and getArticleSection', async () => {
+    const getArticleFullFn = vi.fn().mockResolvedValue({
+      title: 'Great Seattle Fire',
+      pageid: 787457,
+      content: 'Historical 2004 text.',
+      revisionId: '4467345',
+      lastModified: undefined,
+      url: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire',
+      disambiguation: false,
+    });
+    const getArticleSectionFn = vi.fn().mockResolvedValue({
+      title: 'Great Seattle Fire',
+      pageid: 787457,
+      sectionTitle: 'Introduction',
+      content: 'Historical lead with glue pot.',
+      revisionId: '1361971405',
+      url: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire',
+      disambiguation: undefined,
+    });
+    mockWikipediaService({
+      getArticleFull: getArticleFullFn,
+      getArticleSection: getArticleSectionFn,
+    });
+
+    const fullCtx = createMockContext({ errors: wikipediaGetArticle.errors });
+    const full = await wikipediaGetArticle.handler(
+      wikipediaGetArticle.input.parse({ title: 'Great Seattle Fire', revision_id: '4467345' }),
+      fullCtx,
+    );
+    expect(getArticleFullFn).toHaveBeenCalledWith(
+      'Great Seattle Fire',
+      'en',
+      fullCtx,
+      undefined,
+      4467345,
+    );
+    expect(full.revision_id).toBe('4467345');
+    expect(full).not.toHaveProperty('last_modified');
+
+    const sectionCtx = createMockContext({ errors: wikipediaGetArticle.errors });
+    const section = await wikipediaGetArticle.handler(
+      wikipediaGetArticle.input.parse({
+        title: 'Great Seattle Fire',
+        section_index: 0,
+        revision_id: 1361971405,
+      }),
+      sectionCtx,
+    );
+    expect(getArticleSectionFn).toHaveBeenCalledWith(
+      'Great Seattle Fire',
+      0,
+      'en',
+      sectionCtx,
+      undefined,
+      undefined,
+      1361971405,
+    );
+    expect(section.revision_id).toBe('1361971405');
+  });
+
+  it('rejects conflicting cursor + revision_id as invalid_cursor pre-fetch', async () => {
+    const getArticleSectionFn = vi.fn();
+    mockWikipediaService({ getArticleSection: getArticleSectionFn });
+    const cursor = encodeCursor({
+      kind: 'wikipedia_table_v1',
+      title: 'Tables',
+      language: 'en',
+      sectionIndex: 1,
+      tableIndex: 1,
+      revisionId: 42,
+      offset: 25,
+      limit: 25,
+    });
+    const ctx = createMockContext({ errors: wikipediaGetArticle.errors });
+    await expect(
+      wikipediaGetArticle.handler(
+        wikipediaGetArticle.input.parse({
+          title: 'Tables',
+          section_index: 1,
+          table_index: 1,
+          cursor,
+          revision_id: 99,
+        }),
+        ctx,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    expect(getArticleSectionFn).not.toHaveBeenCalled();
+  });
 });

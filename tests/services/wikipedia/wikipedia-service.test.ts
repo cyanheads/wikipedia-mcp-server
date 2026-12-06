@@ -912,7 +912,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     switch (`${params.get('action')} ${params.get('prop')}`) {
       case 'parse tocdata':
         return Response.json({ parse: pick(TOC_STORED, TOC_ZH_CN) });
-      case 'parse tocdata|categories|properties':
+      case 'parse tocdata|categories|properties|revid':
         return Response.json({
           parse:
             page === NO_TOC_TITLE
@@ -944,6 +944,13 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
           },
         });
       }
+      case 'query extracts':
+        return Response.json(
+          extractsOf(
+            '臺灣',
+            `<p>${pick(REST_STORED.extract, REST_ZH_CN.extract)}</p><p>第二段。</p>`,
+          ),
+        );
       case 'query extracts|info|revisions|pageprops':
         return Response.json(
           page === NO_TOC_TITLE
@@ -965,7 +972,6 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     disableeditsection: 'true',
     disabletoc: 'true',
     disablelimitreport: 'true',
-    redirects: 'true',
   };
   const DISAMBIGUATION_LOOKUP = {
     ...ACTION,
@@ -989,7 +995,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     ...ACTION,
     action: 'parse',
     page,
-    prop: 'tocdata|categories|properties',
+    prop: 'tocdata|categories|properties|revid',
     redirects: 'true',
   });
   const tableCursor = () =>
@@ -1021,13 +1027,25 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
   const READ_PATHS: Array<{
     path: string;
     read: (svc: WikipediaService, ctx: Ctx, variant?: ScriptVariant) => Promise<unknown>;
-    requests: Array<{ request: Record<string, string>; converts: boolean }>;
+    requests: Array<{ request: Record<string, string>; converts: boolean; variantOnly?: boolean }>;
   }> = [
     {
       path: 'summary, with its redirect lookup',
       read: (svc, ctx, variant) => svc.getSummary('台灣', 'zh', ctx, variant),
       requests: [
         { request: { path: '/api/rest_v1/page/summary/%E5%8F%B0%E7%81%A3' }, converts: true },
+        {
+          request: {
+            ...ACTION,
+            action: 'query',
+            titles: '台灣',
+            prop: 'extracts',
+            exintro: 'true',
+            redirects: 'true',
+          },
+          converts: true,
+          variantOnly: true,
+        },
         {
           request: { ...ACTION, action: 'parse', page: '台灣', prop: 'tocdata', redirects: 'true' },
           converts: true,
@@ -1043,7 +1061,10 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       path: 'section read',
       read: (svc, ctx, variant) => svc.getArticleSection('台灣', 0, 'zh', ctx, undefined, variant),
       requests: [
-        { request: { ...PARSE_TEXT, page: '台灣', section: '0' }, converts: true },
+        {
+          request: { ...PARSE_TEXT, page: '台灣', redirects: 'true', section: '0' },
+          converts: true,
+        },
         { request: DISAMBIGUATION_LOOKUP, converts: false },
       ],
     },
@@ -1059,7 +1080,10 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
           variant,
         ),
       requests: [
-        { request: { ...PARSE_TEXT, page: '台灣', section: '1' }, converts: true },
+        {
+          request: { ...PARSE_TEXT, page: '台灣', redirects: 'true', section: '1' },
+          converts: true,
+        },
         { request: DISAMBIGUATION_LOOKUP, converts: false },
       ],
     },
@@ -1098,7 +1122,9 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     {
       path: 'references',
       read: (svc, ctx, variant) => svc.getReferences('珍珠奶茶', 'zh', ctx, undefined, variant),
-      requests: [{ request: { ...PARSE_TEXT, page: '珍珠奶茶' }, converts: true }],
+      requests: [
+        { request: { ...PARSE_TEXT, page: '珍珠奶茶', redirects: 'true' }, converts: true },
+      ],
     },
     {
       path: 'references continuation',
@@ -1128,9 +1154,12 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
         const http = upstream([{ match: () => true, respond: serveZh }]);
         await read(svc, createMockContext());
 
+        const expected = requests
+          .filter(({ variantOnly }) => !variantOnly)
+          .map(({ request }) => request);
         const sent = http.calls.map(({ request }) => requestOf(request));
-        expect(sent).toHaveLength(requests.length);
-        expect(sent).toEqual(expect.arrayContaining(requests.map(({ request }) => request)));
+        expect(sent).toHaveLength(expected.length);
+        expect(sent).toEqual(expect.arrayContaining(expected));
         for (const { request } of http.calls) {
           expect([...request.headers.keys()].sort()).toEqual(['accept', 'user-agent']);
         }
@@ -1213,6 +1242,501 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       });
       expect(stored.redirect).toEqual(info('別稱'));
       expect(converted.redirect).toEqual(info('别称'));
+    });
+
+    describe('summary extract conversion via Action API when REST ignores Accept-Language (#95)', () => {
+      const SR_EL = 'sr-el' as ScriptVariant;
+      const SR_EC = 'sr-ec' as ScriptVariant;
+      const BELGRADE_REST_CYRILLIC = {
+        type: 'standard',
+        title: 'Београд',
+        pageid: 119450,
+        wikibase_item: 'Q3711',
+        description: 'главни и највећи град Србије',
+        extract: 'Београд је главни и највећи град Србије.',
+        extract_html: '<p><b>Београд</b> је главни и највећи град Србије.</p>',
+        thumbnail: { source: 'https://upload.wikimedia.org/belgrade.jpg' },
+        coordinates: { lat: 44.8178, lon: 20.4568 },
+        content_urls: {
+          desktop: {
+            page: 'https://sr.wikipedia.org/wiki/%D0%91%D0%B5%D0%BE%D0%B3%D1%80%D0%B0%D0%B4',
+          },
+        },
+        revision: '30945112',
+        timestamp: '2026-11-28T10:00:00Z',
+      };
+      const belgradeAction = (extract: string) => ({
+        batchcomplete: true,
+        query: {
+          pages: [{ pageid: 119450, ns: 0, title: 'Београд', extract }],
+        },
+      });
+
+      it('converts sr extract to sr-el and sr-ec even when REST ignores Accept-Language, preserving REST metadata', async () => {
+        const svc = initVariantService();
+        const http = upstream([
+          {
+            match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+            respond: () => Response.json(BELGRADE_REST_CYRILLIC),
+          },
+          {
+            match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+            respond: (req) => {
+              const v = new URL(req.url).searchParams.get('variant');
+              if (v === 'sr-el') {
+                return Response.json(
+                  belgradeAction(
+                    '<p><b>Beograd</b> je glavni i najveći grad Srbije.</p><p>Drugi pasus.</p>',
+                  ),
+                );
+              }
+              if (v === 'sr-ec') {
+                return Response.json(
+                  belgradeAction(
+                    '<p><b>Београд</b> је главни и највећи град Србије.</p><p>Други пасус.</p>',
+                  ),
+                );
+              }
+              throw new Error(`Unexpected variant: ${v}`);
+            },
+          },
+        ]);
+        const ctx = createMockContext();
+
+        const latin = await svc.getSummary('Београд', 'sr', ctx, SR_EL);
+        expect(latin).toEqual({
+          title: 'Београд',
+          pageType: 'standard',
+          pageid: 119450,
+          wikidataQid: 'Q3711',
+          description: 'главни и највећи град Србије',
+          extract: 'Beograd je glavni i najveći grad Srbije.',
+          thumbnailUrl: 'https://upload.wikimedia.org/belgrade.jpg',
+          latitude: 44.8178,
+          longitude: 20.4568,
+          url: 'https://sr.wikipedia.org/wiki/%D0%91%D0%B5%D0%BE%D0%B3%D1%80%D0%B0%D0%B4',
+          revisionId: '30945112',
+          lastModified: '2026-11-28T10:00:00Z',
+          redirect: { kind: 'none' },
+        });
+
+        const cyrillic = await svc.getSummary('Београд', 'sr', ctx, SR_EC);
+        expect(cyrillic.extract).toBe('Београд је главни и највећи град Србије.');
+        expect(http.calls).toHaveLength(4);
+      });
+
+      it('works under WIKIPEDIA_BASE_URL without hardcoding sr', async () => {
+        const MIRROR = 'https://wiki.internal.example';
+        const svc = initVariantService(MIRROR);
+        const CUSTOM_VARIANT = 'kk-latn' as ScriptVariant;
+        const http = upstream([
+          {
+            match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+            respond: () =>
+              Response.json({
+                type: 'standard',
+                title: 'Астана',
+                extract: 'Астана — Қазақстанның астанасы.',
+                extract_html: '<p>Астана — Қазақстанның астанасы.</p>',
+                content_urls: { desktop: { page: `${MIRROR}/wiki/Astana` } },
+              }),
+          },
+          {
+            match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+            respond: (req) => {
+              expect(new URL(req.url).origin).toBe(MIRROR);
+              expect(new URL(req.url).searchParams.get('variant')).toBe('kk-latn');
+              return Response.json({
+                query: {
+                  pages: [
+                    {
+                      pageid: 1,
+                      title: 'Астана',
+                      extract: '<p>Astana — Qazaqstannıñ astanası.</p><p>Ekinşi abzac.</p>',
+                    },
+                  ],
+                },
+              });
+            },
+          },
+        ]);
+
+        const res = await svc.getSummary('Астана', 'kk', createMockContext(), CUSTOM_VARIANT);
+        expect(res.extract).toBe('Astana — Qazaqstannıñ astanası.');
+        expect(res.url).toBe(`${MIRROR}/wiki/Astana`);
+        expect(http.calls).toHaveLength(2);
+      });
+
+      it.each([
+        ['standard', 'standard'],
+        ['absent type', undefined],
+      ])(
+        'keeps only the first rendered paragraph with scripts intact on %s pages',
+        async (_label, restType) => {
+          const svc = initVariantService();
+          upstream([
+            {
+              match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+              respond: () =>
+                Response.json({
+                  ...(restType !== undefined && { type: restType }),
+                  title: 'Вода',
+                  extract: 'Вода H2O',
+                  extract_html: '<p>Вода H<sub>2</sub>O</p>',
+                }),
+            },
+            {
+              match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+              respond: () =>
+                Response.json({
+                  query: {
+                    pages: [
+                      {
+                        pageid: 5,
+                        title: 'Вода',
+                        extract:
+                          '<p class="mw-empty-elt"></p><p><b>Voda</b> (H<sub>2</sub>O) ima 10<sup>23</sup> molekula.</p><p>Drugi pasus ne treba da se vrati.</p>',
+                      },
+                    ],
+                  },
+                }),
+            },
+          ]);
+
+          const res = await svc.getSummary('Вода', 'sr', createMockContext(), SR_EL);
+          expect(res.extract).toBe('Voda (H₂O) ima 10²³ molekula.');
+        },
+      );
+
+      it('keeps the full rendered intro on disambiguation pages so candidate lists survive', async () => {
+        const svc = initVariantService();
+        upstream([
+          {
+            match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+            respond: () =>
+              Response.json({
+                type: 'disambiguation',
+                title: 'Београд (вишезначна одредница)',
+                extract: 'Београд је главни град Србије.',
+                extract_html: '<p><b>Београд</b> је главни град Србије.</p>',
+              }),
+          },
+          {
+            match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+            respond: () =>
+              Response.json({
+                query: {
+                  pages: [
+                    {
+                      pageid: 1405044,
+                      title: 'Београд (вишезначна одредница)',
+                      extract:
+                        '<p><b>Beograd</b> je glavni grad Srbije.</p><p><b>Beograd</b> se takođe može odnositi na:</p><ul><li><i>Beograd</i> (film)</li><li>Beograd (muzički sastav)</li></ul>',
+                    },
+                  ],
+                },
+              }),
+          },
+        ]);
+
+        const res = await svc.getSummary(
+          'Београд (вишезначна одредница)',
+          'sr',
+          createMockContext(),
+          SR_EL,
+        );
+        expect(res.pageType).toBe('disambiguation');
+        expect(res.extract).toContain('Beograd je glavni grad Srbije.');
+        expect(res.extract).toContain('Beograd se takođe može odnositi na:');
+        expect(res.extract).toContain('- Beograd (film)');
+        expect(res.extract).toContain('- Beograd (muzički sastav)');
+      });
+
+      it.each([
+        [
+          'type === "no-extract"',
+          { type: 'no-extract', title: 'Категорија:Београд' },
+          '<p>Unexpected text from Action API</p>',
+        ],
+        [
+          'empty extract/extract_html',
+          { type: 'mainpage', title: 'Главна страна', extract: '', extract_html: '' },
+          '',
+        ],
+      ])('preserves empty extract when REST reports %s', async (_label, restBody, actionHtml) => {
+        const svc = initVariantService();
+        upstream([
+          {
+            match: (req) =>
+              new URL(req.url).searchParams.get('action') === 'query' &&
+              !new URL(req.url).searchParams.get('prop'),
+            respond: () =>
+              Response.json({
+                query: { pages: [{ pageid: 11823, ns: 14, title: restBody.title }] },
+              }),
+          },
+          {
+            match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+            respond: () => Response.json(restBody),
+          },
+          {
+            match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+            respond: () =>
+              Response.json({
+                query: { pages: [{ pageid: 11823, title: restBody.title, extract: actionHtml }] },
+              }),
+          },
+        ]);
+
+        const res = await svc.getSummary(restBody.title, 'sr', createMockContext(), SR_EL);
+        expect(res.extract).toBe('');
+      });
+
+      it.each([
+        [
+          'Action API error envelope',
+          () => Response.json({ error: { code: 'internal_api_error', info: 'Boom' } }),
+        ],
+        ['HTTP 400 rejection', () => new Response('Bad Request', { status: 400 })],
+      ])(
+        'succeeds with empty extract on no-extract pages even when unused Action extract fails (%s)',
+        async (_label, actionResponse) => {
+          const svc = initVariantService();
+          upstream([
+            {
+              match: (req) =>
+                new URL(req.url).searchParams.get('action') === 'query' &&
+                !new URL(req.url).searchParams.get('prop'),
+              respond: () =>
+                Response.json({
+                  query: { pages: [{ pageid: 11823, ns: 14, title: 'Категорија:Београд' }] },
+                }),
+            },
+            {
+              match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+              respond: () =>
+                Response.json({ type: 'no-extract', title: 'Категорија:Београд', pageid: 11823 }),
+            },
+            {
+              match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+              respond: actionResponse,
+            },
+          ]);
+
+          const res = await svc.getSummary('Категорија:Београд', 'sr', createMockContext(), SR_EL);
+          expect(res.pageType).toBe('no-extract');
+          expect(res.extract).toBe('');
+        },
+      );
+
+      it('still rejects caller abort on no-extract pages when ctx.signal aborts before Action settles', async () => {
+        const svc = initVariantService();
+        await svc.isUnknownEdition('sr', createMockContext());
+        const caller = new AbortController();
+        const restDone = Promise.withResolvers<void>();
+        const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+          const url = new URL(typeof input === 'string' ? input : (input as Request).url);
+          if (url.searchParams.get('action') === 'query' && !url.searchParams.get('prop')) {
+            return Promise.resolve(
+              Response.json({
+                query: { pages: [{ pageid: 11823, ns: 14, title: 'Категорија:Београд' }] },
+              }),
+            );
+          }
+          if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
+            return Promise.resolve(
+              Response.json({ type: 'no-extract', title: 'Категорија:Београд', pageid: 11823 }),
+            ).finally(() => restDone.resolve());
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            const sig = init?.signal;
+            const onAbort = () => reject(sig?.reason ?? new DOMException('Aborted', 'AbortError'));
+            if (sig?.aborted) {
+              onAbort();
+              return;
+            }
+            sig?.addEventListener('abort', onAbort, { once: true });
+            void restDone.promise.then(() => {
+              caller.abort(new DOMException('caller cancelled', 'AbortError'));
+            });
+          });
+        });
+        onTestFinished(() => {
+          spy.mockRestore();
+        });
+
+        await expect(
+          svc.getSummary(
+            'Категорија:Београд',
+            'sr',
+            { ...createMockContext(), signal: caller.signal },
+            SR_EL,
+          ),
+        ).rejects.toThrow(/caller cancelled|Aborted/i);
+      });
+
+      it('accepts formatversion=2 explicit missing: false on Action extract page entry', async () => {
+        const svc = initVariantService();
+        upstream([
+          {
+            match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+            respond: () => Response.json(BELGRADE_REST_CYRILLIC),
+          },
+          {
+            match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+            respond: () =>
+              Response.json({
+                query: {
+                  pages: [
+                    {
+                      pageid: 119450,
+                      title: 'Београд',
+                      missing: false,
+                      extract: '<p>Beograd je glavni grad Srbije.</p>',
+                    },
+                  ],
+                },
+              }),
+          },
+        ]);
+
+        const res = await svc.getSummary('Београд', 'sr', createMockContext(), SR_EL);
+        expect(res.extract).toBe('Beograd je glavni grad Srbije.');
+      });
+
+      it('aborts the in-flight Action extract request and throws NotFound when REST returns 404', async () => {
+        const svc = initVariantService();
+        await svc.isUnknownEdition('sr', createMockContext());
+        let actionSignal: AbortSignal | undefined;
+        const actionStarted = Promise.withResolvers<void>();
+        const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+          const url = new URL(typeof input === 'string' ? input : (input as Request).url);
+          if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
+            await actionStarted.promise;
+            return new Response(JSON.stringify({ status: 404, title: 'Not found.' }), {
+              status: 404,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          actionSignal = init?.signal ?? undefined;
+          actionStarted.resolve();
+          return await new Promise<Response>((_resolve, reject) => {
+            actionSignal?.addEventListener('abort', () => reject(actionSignal?.reason), {
+              once: true,
+            });
+          });
+        });
+        onTestFinished(() => {
+          spy.mockRestore();
+        });
+
+        await expect(
+          svc.getSummary('Непостојећи чланак', 'sr', createMockContext(), SR_EL),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('No Wikipedia article found for "Непостојећи чланак"'),
+        });
+        expect(actionSignal?.aborted).toBe(true);
+      });
+
+      it('still throws REST NotFound when Action fails first before REST 404 arrives', async () => {
+        const svc = initVariantService();
+        await svc.isUnknownEdition('sr', createMockContext());
+        const actionFailed = Promise.withResolvers<void>();
+        const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+          const url = new URL(typeof input === 'string' ? input : (input as Request).url);
+          if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
+            await actionFailed.promise;
+            return new Response(JSON.stringify({ status: 404, title: 'Not found.' }), {
+              status: 404,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          actionFailed.resolve();
+          return new Response('Bad Request', { status: 400 });
+        });
+        onTestFinished(() => {
+          spy.mockRestore();
+        });
+
+        await expect(
+          svc.getSummary('Непостојећи чланак', 'sr', createMockContext(), SR_EL),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('No Wikipedia article found for "Непостојећи чланак"'),
+        });
+      });
+
+      it.each([
+        [
+          'HTTP 400',
+          () => new Response('Bad Request', { status: 400 }),
+          JsonRpcErrorCode.InvalidParams,
+        ],
+        [
+          'Action API error envelope',
+          () =>
+            Response.json({
+              error: { code: 'internal_api_error', info: 'TextExtracts failed' },
+            }),
+          JsonRpcErrorCode.ServiceUnavailable,
+        ],
+        [
+          'response omitting extract field',
+          () => Response.json({ query: { pages: [{ pageid: 119450, title: 'Београд' }] } }),
+          JsonRpcErrorCode.ServiceUnavailable,
+        ],
+      ])(
+        'propagates Action extract failure (%s) when REST succeeds instead of returning unconverted text',
+        async (_label, actionResponse, expectedCode) => {
+          const svc = initVariantService();
+          upstream([
+            {
+              match: (req) => new URL(req.url).pathname.startsWith('/api/rest_v1/page/summary/'),
+              respond: () => Response.json(BELGRADE_REST_CYRILLIC),
+            },
+            {
+              match: (req) => new URL(req.url).searchParams.get('prop') === 'extracts',
+              respond: actionResponse,
+            },
+          ]);
+
+          await expect(
+            svc.getSummary('Београд', 'sr', createMockContext(), SR_EL),
+          ).rejects.toMatchObject({ code: expectedCode });
+        },
+      );
+
+      it('aborts both REST and Action requests when caller cancels ctx.signal', async () => {
+        const svc = initVariantService();
+        await svc.isUnknownEdition('sr', createMockContext());
+        const signals: Array<AbortSignal | undefined> = [];
+        const bothStarted = Promise.withResolvers<void>();
+        const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+          const sig = init?.signal ?? undefined;
+          signals.push(sig);
+          if (signals.length === 2) bothStarted.resolve();
+          return new Promise<Response>((_resolve, reject) => {
+            sig?.addEventListener('abort', () => reject(sig.reason), { once: true });
+          });
+        });
+        onTestFinished(() => {
+          spy.mockRestore();
+        });
+        const caller = new AbortController();
+        const promise = svc.getSummary(
+          'Београд',
+          'sr',
+          { ...createMockContext(), signal: caller.signal },
+          SR_EL,
+        );
+        await bothStarted.promise;
+        caller.abort(new DOMException('caller cancelled', 'AbortError'));
+
+        await expect(promise).rejects.toThrow();
+        expect(signals).toHaveLength(2);
+        expect(signals.every((s) => s?.aborted)).toBe(true);
+      });
     });
 
     it('full read: the text and its headings convert; title, revision, url, and redirect do not', async () => {
@@ -1719,6 +2243,26 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       expect(svc.fetchEditionIndex).not.toHaveBeenCalled();
     });
 
+    it('names the configured Wikipedia host when the variant list cannot be read in override mode (#96)', async () => {
+      const MIRROR = 'https://sr.wikipedia.org';
+      const svc = initVariantService(MIRROR);
+      const http = upstream([
+        { match: isSiteinfo, respond: () => Response.json({ error: { code: 'internal' } }) },
+      ]);
+      const ctx = createMockContext();
+
+      const error = await svc.resolveVariant('zh', 'sr-el', ctx).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message:
+          'Could not read the script variants the configured Wikipedia host accepts, so variant cannot be checked. Retry the call, or omit variant to read the text as stored.',
+      });
+      expect(http.calls.map(({ request }) => new URL(request.url).origin)).toEqual([MIRROR]);
+    });
+
     it.each([
       ['another shape', { variants: 'zh-cn' }],
       ['no fetch time', { variants: ZH_VARIANTS }],
@@ -1887,7 +2431,7 @@ describe('WikipediaService — redirect resolution (issue #19)', () => {
     // Migrated off deprecated prop=sections and resolving the alias in one call.
     expect(spy).toHaveBeenCalledWith(
       'en',
-      expect.objectContaining({ prop: 'tocdata|categories|properties', redirects: 'true' }),
+      expect.objectContaining({ prop: 'tocdata|categories|properties|revid', redirects: 'true' }),
       ctx,
     );
     expect(result.title).toBe('New York City');
@@ -2794,7 +3338,7 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
       ]);
       expect(result.disambiguation).toBe(true);
       expect(http.calls).toHaveLength(1);
-      expect(paramsOf(http.calls[0]!).get('prop')).toBe('tocdata|categories|properties');
+      expect(paramsOf(http.calls[0]!).get('prop')).toBe('tocdata|categories|properties|revid');
       expect(paramsOf(http.calls[0]!).get('redirects')).toBe('true');
     } finally {
       http.restore();

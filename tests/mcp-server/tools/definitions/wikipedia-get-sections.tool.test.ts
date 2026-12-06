@@ -107,7 +107,7 @@ describe('wikipediaGetSections', () => {
     for (const title of ['Python (programming language)#History', '100% Cat', 'A_B', ':Cat']) {
       const ctx = createMockContext({ errors: wikipediaGetSections.errors });
       await wikipediaGetSections.handler(wikipediaGetSections.input.parse({ title }), ctx);
-      expect(getSectionsFn).toHaveBeenCalledWith(title, 'en', ctx, undefined);
+      expect(getSectionsFn).toHaveBeenCalledWith(title, 'en', ctx, undefined, undefined);
     }
   });
 
@@ -264,7 +264,7 @@ describe('wikipediaGetSections', () => {
     const input = wikipediaGetSections.input.parse({ title: 'Python (langage)', language: 'fr' });
     const result = await wikipediaGetSections.handler(input, ctx);
 
-    expect(getSectionsFn).toHaveBeenCalledWith('Python (langage)', 'fr', ctx, undefined);
+    expect(getSectionsFn).toHaveBeenCalledWith('Python (langage)', 'fr', ctx, undefined, undefined);
     expect(result.language).toBe('fr');
   });
 
@@ -418,7 +418,7 @@ describe('wikipediaGetSections — categories and the disambiguation flag (issue
       );
       expect(http.calls).toHaveLength(1);
       expect(new URL(http.calls[0]!.request.url).searchParams.get('prop')).toBe(
-        'tocdata|categories|properties',
+        'tocdata|categories|properties|revid',
       );
     } finally {
       http.restore();
@@ -834,9 +834,9 @@ describe('wikipediaGetSections — script variants through the real service (#88
     };
     expect(structure(converted)).toEqual(structure(stored));
     expect(requestsOf(http)).toEqual([
-      'tocdata|categories|properties -',
+      'tocdata|categories|properties|revid -',
       'siteinfo -',
-      'tocdata|categories|properties zh-cn',
+      'tocdata|categories|properties|revid zh-cn',
     ]);
   });
 
@@ -854,7 +854,7 @@ describe('wikipediaGetSections — script variants through the real service (#88
       language: 'zh',
     });
     expect(text(result)).toBe(taiwanText(STORED_LINES, []));
-    expect(requestsOf(http)).toEqual(['tocdata|categories|properties -']);
+    expect(requestsOf(http)).toEqual(['tocdata|categories|properties|revid -']);
   });
 
   it("refuses a code zh does not list as invalid_variant, naming zh's codes, before any read", async () => {
@@ -964,5 +964,63 @@ describe('wikipediaGetSections — titles that name no page through the real ser
     } finally {
       http.restore();
     }
+  });
+});
+
+describe('wikipediaGetSections — revision_id input and output (issue #100)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockWikipediaService();
+  });
+
+  it('forwards revision_id to getSections and renders revision_id in structured output and format()', async () => {
+    const getSectionsFn = vi.fn().mockResolvedValue({
+      title: 'Great Seattle Fire',
+      pageid: 787457,
+      revisionId: '1361971405',
+      sections: [{ index: 1, number: '1', title: 'Early Seattle', level: 2 }],
+      unindexedHeadings: 0,
+      categories: ['History of Seattle'],
+      disambiguation: false,
+    });
+    mockWikipediaService({ getSections: getSectionsFn });
+
+    const ctx = createMockContext({ errors: wikipediaGetSections.errors });
+    const input = wikipediaGetSections.input.parse({
+      title: 'Great Seattle Fire',
+      revision_id: '1361971405',
+    });
+    const raw = await wikipediaGetSections.handler(input, ctx);
+    expect(getSectionsFn).toHaveBeenCalledWith(
+      'Great Seattle Fire',
+      'en',
+      ctx,
+      undefined,
+      1361971405,
+    );
+
+    const structured = wikipediaGetSections.output.parse(raw);
+    expect(structured.revision_id).toBe('1361971405');
+    const rendered = wikipediaGetSections.format!(structured)
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('');
+    expect(rendered).toContain('**Revision ID:** 1361971405');
+    expect(parseInlineText(rendered)).toEqual(
+      expect.arrayContaining([expect.stringContaining('Revision ID: 1361971405')]),
+    );
+  });
+
+  it('omits the Revision ID line in format() when revision_id is absent', () => {
+    const rendered = wikipediaGetSections.format!({
+      title: 'Python',
+      pageid: 23862,
+      sections: [{ index: 0, number: '0', title: 'Introduction', level: 1 }],
+      total_sections: 1,
+      categories: [],
+      language: 'en',
+    })
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('');
+    expect(rendered).not.toContain('Revision ID');
   });
 });

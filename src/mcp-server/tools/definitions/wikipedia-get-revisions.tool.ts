@@ -1,0 +1,396 @@
+/**
+ * @fileoverview wikipedia_get_revisions tool — list an article's revision history metadata with
+ * date-window filtering and cursor pagination.
+ * @module mcp-server/tools/definitions/wikipedia-get-revisions.tool
+ */
+
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdown, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
+import {
+  decodeRevisionsCursor,
+  parseRevisionDateRange,
+  REVISION_DIRECTIONS,
+} from '@/services/wikipedia/revisions.js';
+import {
+  getWikipediaService,
+  isBlankTitle,
+  isInvalidTitle,
+  isMalformedLanguage,
+  PAGE_DEFAULT_LIMIT,
+  PAGE_MAX_LIMIT,
+} from '@/services/wikipedia/wikipedia-service.js';
+
+const EMPTY_WINDOW_NOTICE =
+  'No revisions were recorded for this article in the requested date window. Broaden or omit start and end to inspect more of the edit history.';
+
+const EMPTY_HISTORY_NOTICE = 'No revisions were returned for this article.';
+
+const RevisionEntrySchema = z
+  .object({
+    revision_id: z
+      .string()
+      .describe('Revision ID as a string, matching revision_id on other Wikipedia read tools.'),
+    parent_id: z
+      .string()
+      .optional()
+      .describe(
+        'Parent revision ID as a string. Omitted on the initial revision of an article (upstream parentid 0).',
+      ),
+    timestamp: z.string().describe('UTC timestamp when the revision was saved (ISO 8601).'),
+    user: z
+      .string()
+      .optional()
+      .describe(
+        'Editor username or IP address. Omitted when hidden by revision deletion (user_hidden is true) or absent upstream.',
+      ),
+    user_hidden: z
+      .boolean()
+      .optional()
+      .describe('True when the editor identity is hidden by revision deletion.'),
+    comment: z
+      .string()
+      .optional()
+      .describe(
+        'Edit summary text ("" when the editor left an empty summary). Omitted when hidden by revision deletion (comment_hidden is true) or absent upstream.',
+      ),
+    comment_hidden: z
+      .boolean()
+      .optional()
+      .describe('True when the edit summary is hidden by revision deletion.'),
+    size: z
+      .number()
+      .optional()
+      .describe('Revision wikitext size in bytes. Omitted when absent upstream.'),
+    minor: z.boolean().describe('Whether the edit was marked as minor.'),
+  })
+  .describe('One revision metadata entry.');
+
+const OutputSchema = z.object({
+  title: z.string().describe('Resolved canonical article title.'),
+  pageid: z.number().optional().describe('Wikipedia page ID. Absent if the API response omits it.'),
+  url: z
+    .string()
+    .optional()
+    .describe(
+      'Canonical desktop URL of the article from prop=info fullurl (works under WIKIPEDIA_BASE_URL).',
+    ),
+  redirected_from: z
+    .string()
+    .optional()
+    .describe(
+      'Original redirect alias followed to the canonical title. Absent when not a redirect.',
+    ),
+  redirect_section: z
+    .string()
+    .optional()
+    .describe(
+      "Section fragment the redirect points into. The revision history is still the whole article's.",
+    ),
+  direction: z
+    .enum(REVISION_DIRECTIONS)
+    .describe('Traversal direction applied: "older" (newest-first) or "newer" (oldest-first).'),
+  start: z
+    .string()
+    .optional()
+    .describe('Normalized inclusive UTC lower bound (YYYY-MM-DDTHH:MM:SSZ) echoed when supplied.'),
+  end: z
+    .string()
+    .optional()
+    .describe('Normalized inclusive UTC upper bound (YYYY-MM-DDTHH:MM:SSZ) echoed when supplied.'),
+  revisions: z
+    .array(RevisionEntrySchema)
+    .describe('Revision metadata entries on this page, in requested direction order.'),
+  next_cursor: z
+    .string()
+    .optional()
+    .describe(
+      'Opaque continuation token for the next page. Pass unchanged as cursor with the same title, language, start, end, and direction; limit may change between pages. Omitted on the final page.',
+    ),
+  language: z.string().describe('Wikipedia language edition code queried.'),
+});
+
+type RevisionsOutput = z.infer<typeof OutputSchema>;
+
+export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
+  title: 'Get Wikipedia Article Revisions',
+  description:
+    'List an article\'s revision history metadata (revision_id, parent_id, timestamp, user, comment, size, minor) from the MediaWiki Action API prop=revisions. Filter by an optional inclusive UTC window using start and end — bare YYYY-MM-DD dates expand to full UTC days (T00:00:00Z for start, T23:59:59Z for end, so start === end covers the whole day), and full ISO 8601 timestamps with Z or an explicit ±HH:MM offset normalize to UTC. Use direction "older" (default, newest-first) or "newer" (oldest-first). Returns up to limit revisions per page (default 25; values above 500 are clamped with a notice) and an opaque next_cursor when more revisions remain; pass next_cursor as cursor with the same title, language, start, end, and direction (limit may change between pages). No total count is available upstream, so page until next_cursor is absent to count edits in a window. Revision-deleted editor names or edit summaries omit the text field and set user_hidden or comment_hidden to true; empty edit summaries return comment: ""; the initial revision omits parent_id. Redirects are followed automatically and reported via redirected_from and redirect_section.',
+  annotations: { readOnlyHint: true, openWorldHint: true },
+  input: z.object({
+    title: z
+      .string()
+      .describe(
+        'Article title (URL-decoded), e.g. "Great Seattle Fire" or "2026 FIFA World Cup final". Redirects are followed automatically and a trailing #fragment is accepted; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
+      ),
+    start: z
+      .string()
+      .optional()
+      .describe(
+        'Inclusive lower UTC bound: bare YYYY-MM-DD (expanded to T00:00:00Z) or ISO 8601 timestamp with "Z" or ±HH:MM offset. Omit or pass "" for no lower bound.',
+      ),
+    end: z
+      .string()
+      .optional()
+      .describe(
+        'Inclusive upper UTC bound: bare YYYY-MM-DD (expanded to T23:59:59Z) or ISO 8601 timestamp with "Z" or ±HH:MM offset. Must be on or after start when both are supplied. Omit or pass "" for no upper bound.',
+      ),
+    direction: z
+      .enum(REVISION_DIRECTIONS)
+      .default('older')
+      .describe('Traversal order: "older" (default, newest-first) or "newer" (oldest-first).'),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .default(PAGE_DEFAULT_LIMIT)
+      .describe(
+        `Revisions per page (default ${PAGE_DEFAULT_LIMIT}). Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice; limit may change between cursor pages.`,
+      ),
+    cursor: z
+      .string()
+      .optional()
+      .describe(
+        'Opaque next_cursor from the previous page. Bound to title, language, start, end, and direction (not limit). Omit or pass "" for the first page.',
+      ),
+    language: z
+      .string()
+      .default('en')
+      .describe(
+        'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple".',
+      ),
+  }),
+  output: OutputSchema,
+
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Guidance when no revisions exist in the requested window, or when limit was clamped to the 500-revision page cap.',
+      ),
+  },
+
+  errors: [
+    {
+      reason: 'invalid_language',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      recovery: 'Use a valid Wikipedia language code such as "en", "fr", "de", or "ja".',
+    },
+    {
+      reason: 'invalid_title',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      recovery:
+        'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
+    },
+    {
+      reason: 'not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'No Wikipedia article exists for the given title, or the title is blank.',
+      recovery:
+        'Use wikipedia_search_articles to discover the correct article title and try again.',
+    },
+    {
+      reason: 'invalid_date_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'start or end is not a valid YYYY-MM-DD date or ISO 8601 timestamp with timezone, start is after end, or MediaWiki rejected the timestamp.',
+      recovery:
+        'Pass valid YYYY-MM-DD dates or ISO 8601 timestamps with Z or ±HH:MM offset, ensuring start is on or before end.',
+    },
+    {
+      reason: 'invalid_cursor',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The cursor is malformed, does not match this title, language, date range, or direction, or was rejected upstream (badcontinue).',
+      recovery:
+        'Pass the previous next_cursor unchanged with the same title, language, start, end, and direction, or omit cursor to start over.',
+      thrownBy: 'service',
+    },
+  ],
+
+  async handler(input, ctx) {
+    const { language, direction, limit } = input;
+    const svc = getWikipediaService();
+
+    if (isMalformedLanguage(language)) {
+      throw ctx.fail(
+        'invalid_language',
+        `Invalid language code "${language}". Use a BCP 47 language code such as "fr", "de", or "ja".`,
+        { language },
+      );
+    }
+
+    if (isBlankTitle(input.title)) {
+      throw ctx.fail(
+        'not_found',
+        'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
+        {
+          recovery: {
+            hint: 'Provide a non-empty article title, or use wikipedia_search_articles to discover one.',
+          },
+        },
+      );
+    }
+
+    if (isInvalidTitle(input.title)) {
+      throw ctx.fail(
+        'invalid_title',
+        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title: input.title },
+      );
+    }
+
+    const range = parseRevisionDateRange(input.start, input.end);
+    if (!range.ok) {
+      throw ctx.fail('invalid_date_range', range.message, {
+        ...(input.start !== undefined && { start: input.start }),
+        ...(input.end !== undefined && { end: input.end }),
+      });
+    }
+
+    // Validate cursor eagerly before any edition or article network lookup.
+    const cursor = input.cursor || undefined;
+    if (cursor) {
+      decodeRevisionsCursor(
+        cursor,
+        {
+          title: input.title,
+          language,
+          direction,
+          start: range.start,
+          end: range.end,
+        },
+        ctx,
+      );
+    }
+
+    if (await svc.isUnknownEdition(language, ctx)) {
+      throw ctx.fail(
+        'invalid_language',
+        `Language edition "${language}" does not exist on Wikipedia. Use a valid Wikipedia language code such as "fr", "de", or "ja".`,
+        { language },
+      );
+    }
+
+    ctx.log.info('Fetching revisions', {
+      title: input.title,
+      language,
+      direction,
+      start: range.start,
+      end: range.end,
+      limit,
+      hasCursor: Boolean(cursor),
+    });
+
+    let result: Awaited<ReturnType<typeof svc.getRevisions>>;
+    try {
+      result = await svc.getRevisions(
+        {
+          title: input.title,
+          language,
+          start: input.start,
+          end: input.end,
+          direction,
+          limit,
+          cursor,
+        },
+        ctx,
+      );
+    } catch (err) {
+      if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+        throw ctx.fail('not_found', err.message, {
+          title: input.title,
+          language,
+          recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
+        });
+      }
+      throw err;
+    }
+
+    // `notice` is last-wins, so combine all applicable notices into one call.
+    const notices: string[] = [];
+    if (result.requestedLimit > result.appliedLimit) {
+      notices.push(
+        `Requested limit ${result.requestedLimit} was clamped to ${result.appliedLimit} revisions per page.`,
+      );
+    }
+    if (result.revisions.length === 0) {
+      notices.push(result.start || result.end ? EMPTY_WINDOW_NOTICE : EMPTY_HISTORY_NOTICE);
+    }
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+
+    ctx.log.info('Revisions fetched', {
+      title: result.title,
+      language: result.language,
+      count: result.revisions.length,
+      hasNextCursor: Boolean(result.nextCursor),
+    });
+
+    return {
+      title: result.title,
+      ...(result.pageid !== undefined && { pageid: result.pageid }),
+      ...(result.url && { url: result.url }),
+      ...(result.redirectedFrom && { redirected_from: result.redirectedFrom }),
+      ...(result.redirectSection && { redirect_section: result.redirectSection }),
+      direction: result.direction,
+      ...(result.start && { start: result.start }),
+      ...(result.end && { end: result.end }),
+      revisions: result.revisions,
+      ...(result.nextCursor && { next_cursor: result.nextCursor }),
+      language: result.language,
+    };
+  },
+
+  // Render every output field with raw integers/IDs for format-parity and CommonMark-escaped text.
+  format: (result) => [{ type: 'text', text: formatRevisions(result) }],
+});
+
+/** Render a revisions page as CommonMark-safe Markdown mirroring every structuredContent field. */
+function formatRevisions(result: RevisionsOutput): string {
+  const lines = [`# Revisions for "${escapeMarkdown(result.title)}"`];
+  const headerMeta = [`**Language:** ${result.language}`, `**Direction:** ${result.direction}`];
+  if (result.pageid !== undefined) headerMeta.unshift(`**Page ID:** ${result.pageid}`);
+  lines.push(headerMeta.join(' | '));
+  if (result.url) lines.push(`**URL:** ${urlLink(result.url)}`);
+  if (result.redirected_from) {
+    lines.push(`**Redirected from:** ${escapeMarkdown(result.redirected_from)}`);
+  }
+  if (result.redirect_section) {
+    lines.push(`**Redirect section:** ${escapeMarkdown(result.redirect_section)}`);
+  }
+  if (result.start) lines.push(`**Start:** ${result.start}`);
+  if (result.end) lines.push(`**End:** ${result.end}`);
+  lines.push(`**Revisions returned:** ${result.revisions.length}`);
+  if (result.next_cursor) lines.push(`**Next cursor:** ${result.next_cursor}`);
+
+  if (result.revisions.length > 0) {
+    lines.push('');
+    for (const rev of result.revisions) {
+      const meta = [`**${rev.revision_id}** (${rev.timestamp})`];
+      if (rev.parent_id !== undefined) meta.push(`Parent: ${rev.parent_id}`);
+      if (rev.user !== undefined) meta.push(`User: ${escapeMarkdown(rev.user)}`);
+      if (rev.user_hidden) meta.push('user_hidden: true');
+      if (rev.size !== undefined) meta.push(`Size: ${rev.size} bytes`);
+      if (rev.minor) meta.push('minor');
+      lines.push(`- ${meta.join(' | ')}`);
+
+      if (rev.comment !== undefined) {
+        if (rev.comment === '') {
+          lines.push('  Comment: (empty)');
+        } else {
+          const escaped = escapeMarkdown(rev.comment)
+            .split('\n')
+            .map((line, index) => (index === 0 ? `  Comment: ${line}` : line ? `  ${line}` : line))
+            .join('\n');
+          lines.push(escaped);
+        }
+      }
+      if (rev.comment_hidden) {
+        lines.push('  comment_hidden: true');
+      }
+    }
+  }
+
+  return lines.join('\n');
+}

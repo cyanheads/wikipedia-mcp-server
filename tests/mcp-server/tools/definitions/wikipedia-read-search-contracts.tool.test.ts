@@ -298,12 +298,13 @@ it.each([
   },
 );
 
-it('declares the table revision_unavailable with a recovery true for a gone and a transient revision', () => {
+it('declares revision_unavailable covering both cursor and revision_id', () => {
   expect(
     wikipediaGetArticle.errors?.find((entry) => entry.reason === 'revision_unavailable'),
   ).toMatchObject({
-    when: 'The table revision the cursor is pinned to no longer exists, is hidden, or cannot be read or verified.',
-    recovery: TABLE_RETRY_OR_RESTART,
+    when: 'The requested revision_id or cursor-pinned table revision no longer exists, is hidden, or cannot be read or verified.',
+    recovery:
+      'Retry if the failure was transient; if the revision no longer exists or is hidden, omit cursor and revision_id to read the current revision, or omit cursor and pick another revision_id from wikipedia_get_revisions.',
   });
 });
 
@@ -528,7 +529,7 @@ describe('script variants checked before any read request (#88)', () => {
     en: { query: { general: { lang: 'en' } } },
   };
   const LIST_UNREADABLE =
-    'Could not read the script variants the "zh" edition accepts, so variant cannot be checked. Retry the call, or omit variant to read the text as stored.';
+    'Could not read the script variants the configured Wikipedia host accepts, so variant cannot be checked. Retry the call, or omit variant to read the text as stored.';
 
   type Result = Awaited<ReturnType<typeof runToolContract>>;
   /** Every read a `variant` gates, each on both sides of the branch its handler takes. */

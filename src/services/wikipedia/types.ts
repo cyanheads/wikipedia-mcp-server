@@ -120,7 +120,7 @@ export type ActionExtractsRaw = {
         pageid?: number;
         title?: string;
         extract?: string;
-        missing?: string;
+        missing?: boolean | string;
         /** `prop=info&inprop=url`: the canonical article URL. */
         fullurl?: string;
         /**
@@ -141,6 +141,20 @@ export type ActionExtractsRaw = {
   error?: ActionApiErrorRaw;
 };
 
+/** Table-of-contents payload returned by `action=parse&prop=tocdata`. */
+export type ActionTocDataRaw = {
+  sections?: Array<{
+    tocLevel?: number;
+    hLevel?: number;
+    line?: string;
+    number?: string;
+    index?: string;
+    fromTitle?: string;
+    codepointOffset?: number | null;
+    anchor?: string;
+  }>;
+};
+
 /**
  * Action API parse response for the table of contents (`prop=tocdata`), with the page's
  * categories and page properties when the request adds `categories|properties`.
@@ -155,6 +169,8 @@ export type ActionSectionsRaw = {
     redirects?: ActionRedirectRaw[];
     title?: string;
     pageid?: number;
+    /** `prop=revid`: the revision the table of contents was parsed from. */
+    revid?: number;
     /**
      * `prop=categories`, hidden maintenance categories included. `category` is the database key —
      * no namespace prefix, underscores for spaces (`1648_treaties`); `hidden: true` appears only on
@@ -166,18 +182,7 @@ export type ActionSectionsRaw = {
      * a page MediaWiki marks as a disambiguation page.
      */
     properties?: { disambiguation?: string };
-    tocdata?: {
-      sections?: Array<{
-        tocLevel?: number;
-        hLevel?: number;
-        line?: string;
-        number?: string;
-        index?: string;
-        fromTitle?: string;
-        codepointOffset?: number | null;
-        anchor?: string;
-      }>;
-    };
+    tocdata?: ActionTocDataRaw;
   };
   error?: ActionApiErrorRaw;
 };
@@ -187,6 +192,7 @@ export type ActionSectionsRaw = {
  *
  * With `section=N` the payload is that section plus every subsection nested under it, and an
  * out-of-range index arrives as `error.code === 'nosuchsection'` rather than an empty body.
+ * Historical full-article reads also request `tocdata|properties` alongside `text|revid`.
  */
 export type ActionParseTextRaw = {
   parse?: {
@@ -197,6 +203,10 @@ export type ActionParseTextRaw = {
     revid?: number;
     /** formatversion=2: plain string. formatversion=1 used `{ '*': string }` — no longer used. */
     text?: string;
+    /** `prop=properties` (formatversion=2: an object). `disambiguation` is present on disambiguation pages. */
+    properties?: { disambiguation?: string };
+    /** `prop=tocdata`: section outline used when a historical full-article read overflows. */
+    tocdata?: ActionTocDataRaw;
   };
   error?: ActionApiErrorRaw;
 };
@@ -304,4 +314,166 @@ export type ActionGeoSearchRaw = {
     pages?: ActionPageMetaRaw[];
   };
   error?: ActionApiErrorRaw;
+};
+
+/** Action API title-resolution response (`action=query&titles=…&redirects=true`, formatversion=2). */
+export type ActionTitleResolveRaw = {
+  query?: {
+    normalized?: Array<{ from?: string; to?: string }>;
+    redirects?: ActionRedirectRaw[];
+    interwiki?: ActionInterwikiRaw[];
+    pages?: Array<
+      UnnameablePageRaw & {
+        pageid?: number;
+        title?: string;
+        missing?: boolean;
+      }
+    >;
+  };
+  error?: ActionApiErrorRaw;
+};
+
+/** Granularity accepted by Wikimedia Analytics per-article pageviews. */
+export type PageviewGranularity = 'daily' | 'monthly';
+
+/** Access filter accepted by Wikimedia Analytics per-article pageviews. */
+export type PageviewAccess = 'all-access' | 'desktop' | 'mobile-app' | 'mobile-web';
+
+/** Agent filter accepted by Wikimedia Analytics per-article pageviews. */
+export type PageviewAgent = 'user' | 'all-agents' | 'automated' | 'spider';
+
+/** One raw item in a Wikimedia Analytics per-article pageviews response. */
+export type AnalyticsPageviewItemRaw = {
+  project?: string;
+  article?: string;
+  granularity?: string;
+  timestamp?: string;
+  access?: string;
+  agent?: string;
+  views?: number;
+};
+
+/** Wikimedia Analytics per-article pageviews response body. */
+export type AnalyticsPageviewsRaw = {
+  items?: AnalyticsPageviewItemRaw[];
+};
+
+/** One normalized date/views bucket returned by {@link WikipediaService.getPageviews}. */
+export type PageviewItem = {
+  date: string;
+  views: number;
+};
+
+/** Parameters accepted by {@link WikipediaService.getPageviews}. */
+export type PageviewsQuery = {
+  title: string;
+  language: string;
+  start: string;
+  end: string;
+  granularity: PageviewGranularity;
+  access: PageviewAccess;
+  agent: PageviewAgent;
+};
+
+/** Normalized pageviews result returned by {@link WikipediaService.getPageviews}. */
+export type PageviewsResult = {
+  title: string;
+  redirectedFrom?: string;
+  language: string;
+  project: string;
+  access: PageviewAccess;
+  agent: PageviewAgent;
+  granularity: PageviewGranularity;
+  start: string;
+  end: string;
+  total: number;
+  peak?: PageviewItem;
+  items: PageviewItem[];
+  noViews: boolean;
+  partialMonthlyEdges: boolean;
+};
+
+/** Direction accepted by MediaWiki `prop=revisions` (`rvdir`). */
+export type RevisionDirection = 'older' | 'newer';
+
+/** One raw revision item in a MediaWiki `prop=revisions` response (`formatversion=2`). */
+export type ActionRevisionItemRaw = {
+  revid?: number;
+  parentid?: number;
+  timestamp?: string;
+  user?: string;
+  userhidden?: boolean;
+  comment?: string;
+  commenthidden?: boolean;
+  size?: number;
+  minor?: boolean;
+};
+
+/**
+ * Action API revisions response (`action=query&prop=revisions|info&inprop=url&redirects=true`,
+ * `formatversion=2`).
+ */
+export type ActionRevisionsRaw = {
+  batchcomplete?: boolean;
+  continue?: {
+    rvcontinue?: string;
+    continue?: string;
+  };
+  query?: {
+    normalized?: Array<{ from?: string; to?: string }>;
+    redirects?: ActionRedirectRaw[];
+    interwiki?: ActionInterwikiRaw[];
+    pages?: Array<
+      UnnameablePageRaw & {
+        pageid?: number;
+        ns?: number;
+        title?: string;
+        missing?: boolean;
+        fullurl?: string;
+        revisions?: ActionRevisionItemRaw[];
+      }
+    >;
+  };
+  error?: ActionApiErrorRaw;
+};
+
+/** One normalized revision metadata entry returned by {@link WikipediaService.getRevisions}. */
+export type RevisionEntry = {
+  revision_id: string;
+  parent_id?: string;
+  timestamp: string;
+  user?: string;
+  user_hidden?: boolean;
+  comment?: string;
+  comment_hidden?: boolean;
+  size?: number;
+  minor: boolean;
+};
+
+/** Parameters accepted by {@link WikipediaService.getRevisions}. */
+export type RevisionsQuery = {
+  title: string;
+  language: string;
+  start?: string | undefined;
+  end?: string | undefined;
+  direction: RevisionDirection;
+  limit: number;
+  cursor?: string | undefined;
+};
+
+/** Normalized revision-history page returned by {@link WikipediaService.getRevisions}. */
+export type RevisionsResult = {
+  title: string;
+  pageid?: number;
+  url?: string;
+  redirectedFrom?: string;
+  redirectSection?: string;
+  direction: RevisionDirection;
+  start?: string;
+  end?: string;
+  revisions: RevisionEntry[];
+  nextCursor?: string;
+  language: string;
+  requestedLimit: number;
+  appliedLimit: number;
 };

@@ -42,6 +42,28 @@ export function mockWikipediaService(methods: Record<string, unknown> = {}): voi
         ? { ok: true }
         : { ok: true, variant: variant as svcModule.ScriptVariant },
     getArticleToc: async () => undefined,
+    getPageviews: async () => ({
+      title: 'Test',
+      language: 'en',
+      project: 'en.wikipedia',
+      access: 'all-access',
+      agent: 'user',
+      granularity: 'daily',
+      start: '2026-07-01',
+      end: '2026-07-01',
+      total: 0,
+      items: [],
+      noViews: true,
+      partialMonthlyEdges: false,
+    }),
+    getRevisions: async () => ({
+      title: 'Test',
+      language: 'en',
+      direction: 'older',
+      revisions: [],
+      requestedLimit: 25,
+      appliedLimit: 25,
+    }),
     ...methods,
   } as unknown as svcModule.WikipediaService);
 }

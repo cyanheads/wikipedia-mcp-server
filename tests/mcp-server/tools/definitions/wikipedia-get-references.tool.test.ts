@@ -146,17 +146,18 @@ function expectParseRequests(
   http.calls.forEach(({ request }, index) => {
     const params = new URL(request.url).searchParams;
     expect(params.get('prop')).toBe('text|revid');
-    expect(params.get('redirects')).toBe('true');
     expect(params.get('disableeditsection')).toBe('true');
     expect(params.get('disabletoc')).toBe('true');
     expect(params.get('disablelimitreport')).toBe('true');
     expect(params.has('section')).toBe(false);
     if (index === 0) {
       expect(params.get('page')).toBe(title);
+      expect(params.get('redirects')).toBe('true');
       expect(params.has('oldid')).toBe(false);
     } else {
       expect(params.get('oldid')).toBe(String(revid));
       expect(params.has('page')).toBe(false);
+      expect(params.has('redirects')).toBe(false);
     }
   });
 }
@@ -901,12 +902,20 @@ describe('wikipedia_get_references — errors', () => {
     },
   );
 
-  it('declares revision_unavailable with a recovery true for both a gone and a transient revision', () => {
+  it('declares revision_unavailable and invalid_cursor covering both cursor and revision_id', () => {
     expect(
       wikipediaGetReferences.errors?.find((entry) => entry.reason === 'revision_unavailable'),
     ).toMatchObject({
-      when: 'The revision the cursor is pinned to no longer exists, is hidden, or cannot be read or verified.',
-      recovery: RETRY_OR_RESTART,
+      when: 'The requested revision_id or cursor-pinned revision no longer exists, is hidden, or cannot be read or verified.',
+      recovery:
+        'Retry if the failure was transient; if the revision no longer exists or is hidden, omit cursor and revision_id to read the current revision, or omit cursor and pick another revision_id from wikipedia_get_revisions.',
+    });
+    expect(
+      wikipediaGetReferences.errors?.find((entry) => entry.reason === 'invalid_cursor'),
+    ).toMatchObject({
+      when: 'The cursor is malformed, was issued for another title, language, or revision_id, or points past the last footnote.',
+      recovery:
+        'Pass the previous next_cursor unchanged with the same title, language, and matching revision_id (if passed), or omit cursor to start again.',
     });
   });
 
@@ -1152,5 +1161,45 @@ describe('wikipedia_get_article — section reads still drop footnotes (#72 regr
     expect(content).not.toMatch(/\[\d+\]/);
     expect(content).not.toContain('Fiche cours d');
     expect(content).not.toContain('eaufrance');
+  });
+});
+
+describe('wikipedia_get_references — revision_id wiring and cursor interaction (issue #100)', () => {
+  it('reads a historical revision via oldid, accepts matching cursor+revision_id, and rejects conflict pre-fetch', async () => {
+    const http = stubParse('en.wikipedia.org', () => SEINE);
+    const first = await runToolContract(wikipediaGetReferences, {
+      title: 'Seine',
+      revision_id: '1381786474',
+      limit: 10,
+    });
+    const out1 = page(first);
+    expect(out1.revision_id).toBe('1381786474');
+    expect(out1.references).toHaveLength(10);
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('oldid')).toBe('1381786474');
+    expect(new URL(http.calls[0]!.request.url).searchParams.has('page')).toBe(false);
+
+    const second = await runToolContract(wikipediaGetReferences, {
+      title: 'Seine',
+      cursor: out1.next_cursor,
+      revision_id: 1381786474,
+      limit: 10,
+    });
+    expect(page(second).revision_id).toBe('1381786474');
+    expect(page(second).references).toHaveLength(10);
+
+    const callsBefore = http.calls.length;
+    const conflict = await runToolContract(wikipediaGetReferences, {
+      title: 'Seine',
+      cursor: out1.next_cursor,
+      revision_id: 999,
+    });
+    expect(conflict.isError).toBe(true);
+    expect(conflict.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_cursor' },
+      },
+    });
+    expect(http.calls.length).toBe(callsBefore);
   });
 });
