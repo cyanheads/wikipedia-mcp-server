@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-15
+
+Link to the Wikipedia revision behind a read and keep redirect context across table and footnote pages.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-05
 
 Add wikipedia_get_revisions, wikipedia_get_pageviews, historical revision_id reads, opt-in usage reports, and Serbian summary variant conversion alongside renderer and configuration fixes.

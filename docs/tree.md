@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-12-06 00:02:10
+Generated on: 2026-12-15 12:32:35
 
 ```text
 wikipedia-mcp-server/
@@ -165,6 +165,7 @@ wikipedia-mcp-server/
 │   │       │   └── wikipedia-search-nearby.tool.ts
 │   │       └── utils/
 │   │           ├── escape-markdown.ts
+│   │           ├── language-input.ts
 │   │           ├── revision-id.ts
 │   │           └── script-variant.ts
 │   ├── services/
@@ -238,6 +239,7 @@ wikipedia-mcp-server/
 │   │       ├── revisions.test.ts
 │   │       ├── text-blocks.test.ts
 │   │       ├── text-characters.test.ts
+│   │       ├── title-conversion.test.ts
 │   │       └── wikipedia-service.test.ts
 │   └── tools/
 ├── .dockerignore
@@ -263,6 +265,7 @@ wikipedia-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
