@@ -42,17 +42,18 @@ describe('wikipediaGetArticle', () => {
       wikipediaGetArticle.input.parse({ title: 'Sample', section_index: 1, table_index: 1 }),
       createMockContext({ errors: wikipediaGetArticle.errors }),
     );
-    expect(result.content).toBe('| H |\n| --- |\n| same |\n|  |\n| same |');
+    expect(result.content).toBe('| H |\n| --- |\n| same |\n| same |');
     expect(result).toMatchObject({
       table_index: 1,
       table_count: 1,
-      table_rows: 4,
+      table_rows: 3,
       row_offset: 0,
-      rows_returned: 4,
+      rows_returned: 3,
       revision_id: '42',
       truncated: false,
     });
     expect(renderText(result)).toContain('**Table index:** 1');
+    expect(renderText(result)).toContain('| H |\n| --- |\n| same |\n| same |');
   });
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -585,7 +586,12 @@ describe('wikipediaGetArticle', () => {
     const url = 'https://en.wikipedia.org/wiki/M*A*S*H_(TV_series)';
     expect(result.url).toBe(url);
     const text = renderText(result);
-    expect(parseTargets(text)).toEqual([{ kind: 'link', href: url, text: 'en.wikipedia.org' }]);
+    const permalink = 'https://en.wikipedia.org/w/index.php?oldid=42';
+    expect(result.revision_url).toBe(permalink);
+    expect(parseTargets(text)).toEqual([
+      { kind: 'link', href: url, text: 'en.wikipedia.org' },
+      { kind: 'link', href: permalink, text: 'en.wikipedia.org' },
+    ]);
     expect(text).toContain(`\n**URL:** [en.wikipedia.org](<${url}>)\n`);
   });
 
@@ -609,11 +615,14 @@ describe('wikipediaGetArticle', () => {
     const article = wikipediaGetArticle.output.shape;
     const summary = wikipediaGetSummary.output.shape;
     expect(article.url.description).toBe(summary.url.description);
-    for (const field of ['url', 'revision_id', 'last_modified'] as const) {
+    for (const field of ['url', 'revision_id', 'revision_url', 'last_modified'] as const) {
       expect(article[field].safeParse(undefined).success).toBe(true);
       expect(article[field].description).toBeTruthy();
     }
-    expect(article.revision_id.description).toContain('oldid=<revision_id>');
+    expect(article.revision_url.description).toBe(summary.revision_url.description);
+    expect(article.revision_url.description).toContain('revision_id');
+    expect(article.revision_id.description).toContain('revision_url');
+    expect(summary.revision_id.description).toContain('revision_url');
     expect(article.last_modified.description).toContain('ISO 8601 timestamp of that revision');
   });
 
@@ -1749,7 +1758,11 @@ describe('wikipediaGetArticle — disambiguation flag (issue #77)', () => {
     lookup: Response | ((request: Request) => Response | Promise<Response>),
   ) {
     return createFetchMock([
-      { match: actionIs('parse'), respond: Response.json(SECTION_PARSE) },
+      {
+        match: (req) => new URL(req.url).searchParams.has('section'),
+        respond: Response.json(SECTION_PARSE),
+      },
+      { match: actionIs('parse'), respond: lookup },
       { match: actionIs('query'), respond: lookup },
     ]);
   }
@@ -1997,34 +2010,94 @@ describe('wikipediaGetArticle — disambiguation flag (issue #77)', () => {
     },
   );
 
-  it('gives up on a stalled lookup at its own 5 s budget and returns the read unflagged', async () => {
-    vi.useFakeTimers();
-    const startedAt = Date.now();
-    let lookupSignal: AbortSignal | undefined;
-    const http = sectionUpstream(
-      (request) =>
-        new Promise<Response>((_, reject) => {
-          lookupSignal = request.signal;
-          request.signal.addEventListener('abort', () => reject(request.signal.reason), {
-            once: true,
-          });
-        }),
-    );
+  it.each([
+    { parse: { revid: 1376000001 } },
+    { parse: { revid: 1376000001, properties: [] } },
+    { parse: { revid: 1376000001, properties: { disambiguation: null } } },
+    { parse: { revid: 42, properties: { disambiguation: '' } } },
+    { parse: { properties: {} } },
+    { error: { code: 'ratelimited' } },
+  ])('keeps the section when its revision lookup is unavailable (%j)', async (body) => {
+    const http = sectionUpstream(Response.json(body));
     http.install();
-    try {
-      const pending = runToolContract(wikipediaGetArticle, { title: 'Mercury', section_index: 0 });
-      await vi.runAllTimersAsync();
-      const result = await pending;
-      expect(result.structuredContent).toEqual({ ...SECTION_READ, notice: LOOKUP_UNAVAILABLE });
-      // The parse answered at once; the read waited exactly the lookup's budget, well inside the
-      // 15 s per-request timeout and the 30 s request deadline the parse runs under.
-      expect(Date.now() - startedAt).toBe(5_000);
-      expect(lookupSignal?.aborted).toBe(true);
-      expect(actions(http.calls)).toEqual(['parse', 'query']);
-    } finally {
-      http.restore();
-    }
+    onTestFinished(() => http.restore());
+    const result = await runToolContract(wikipediaGetArticle, {
+      title: 'Mercury',
+      section_index: 0,
+      revision_id: 1376000001,
+    });
+    expect(result.structuredContent).toEqual({
+      ...SECTION_READ,
+      notice: expect.stringContaining('wikipedia_get_sections with revision_id 1376000001'),
+    });
+    expect(contentText(result)).toContain('wikipedia_get_sections with revision_id 1376000001');
+    expect(contentText(result)).not.toContain('Page type');
+    expect(actions(http.calls)).toEqual(['parse', 'parse']);
   });
+
+  it('propagates cancellation during a revision lookup', async () => {
+    const controller = new AbortController();
+    const http = sectionUpstream(() => {
+      controller.abort();
+      throw controller.signal.reason;
+    });
+    http.install();
+    onTestFinished(() => http.restore());
+    const result = await runToolContract(
+      wikipediaGetArticle,
+      {
+        title: 'Mercury',
+        section_index: 0,
+        revision_id: 1376000001,
+      },
+      { context: { signal: controller.signal } },
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(contentText(result)).toContain('was aborted');
+    expect(actions(http.calls)).toEqual(['parse', 'parse']);
+  });
+
+  it.each([undefined, 1376000001])(
+    'gives up on a stalled lookup at its own 5 s budget (revision %s)',
+    async (revision_id) => {
+      vi.useFakeTimers();
+      const startedAt = Date.now();
+      let lookupSignal: AbortSignal | undefined;
+      const http = sectionUpstream(
+        (request) =>
+          new Promise<Response>((_, reject) => {
+            lookupSignal = request.signal;
+            request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+              once: true,
+            });
+          }),
+      );
+      http.install();
+      try {
+        const pending = runToolContract(wikipediaGetArticle, {
+          title: 'Mercury',
+          section_index: 0,
+          revision_id,
+        });
+        await vi.runAllTimersAsync();
+        const result = await pending;
+        const notice = revision_id
+          ? 'Whether this page is a disambiguation page could not be checked because the optional page-property lookup was unavailable. Call wikipedia_get_sections with revision_id 1376000001 to check its page_type.'
+          : LOOKUP_UNAVAILABLE;
+        expect(result.structuredContent).toEqual({ ...SECTION_READ, notice });
+        expect(contentText(result)).toContain(quotedNotice(notice));
+        // The parse answered at once; the read waited exactly the lookup's budget, well inside the
+        // 15 s per-request timeout and the 30 s request deadline the parse runs under.
+        expect(Date.now() - startedAt).toBe(5_000);
+        expect(lookupSignal?.aborted).toBe(true);
+        expect(actions(http.calls)).toEqual(['parse', revision_id ? 'parse' : 'query']);
+      } finally {
+        http.restore();
+      }
+    },
+  );
 
   it('propagates a caller cancellation that lands while the lookup is in flight', async () => {
     const caller = new AbortController();
@@ -2144,7 +2217,9 @@ describe('wikipediaGetArticle — table pages by a caller limit (#85)', () => {
     const http = createFetchMock([
       {
         match: actionIs('parse'),
-        respond: Response.json({ parse: { title: 'Tables', pageid: 7, revid: 42, text: TABLE } }),
+        respond: Response.json({
+          parse: { title: 'Tables', pageid: 7, revid: 42, text: TABLE, properties: {} },
+        }),
       },
       { match: actionIs('query'), respond: Response.json(lookup) },
     ]);
@@ -2467,7 +2542,7 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
       });
       expect(first).not.toHaveProperty('variant');
       expect(last).not.toHaveProperty('variant');
-      expect(sent(http.calls)).toEqual(['pageprops', 'pageprops', 'parse', 'parse']);
+      expect(sent(http.calls)).toEqual(['pageprops', 'parse', 'parse', 'properties|revid']);
     });
 
     it('outlines a full read as before, its TOC lookup sending no variant', async () => {

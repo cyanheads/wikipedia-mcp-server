@@ -5,8 +5,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { parseRevisionId, revisionIdInputField } from '@/mcp-server/tools/utils/revision-id.js';
+import { escapeMarkdown, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import {
+  parseRevisionId,
+  revisionIdInputField,
+  revisionUrlOutput,
+} from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -50,7 +55,7 @@ function unindexedNotice(count: number): string {
 export const wikipediaGetSections = tool('wikipedia_get_sections', {
   title: 'Get Wikipedia Article Sections',
   description:
-    'Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. "2.1"), section_index values, and the revision_id they were read from. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia\'s own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section, or pass optional revision_id (from wikipedia_get_revisions or a prior read) to inspect a historical revision\'s section structure. Headings transcluded from another page have no section_index of their own and are left out, with a notice giving their count; wikipedia_get_article returns each inside the listed section above it. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically.',
+    'Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. "2.1"), section_index values, and the reported revision_id with its revision_url when available. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia\'s own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section, or pass optional revision_id (from wikipedia_get_revisions or a prior read) to inspect a historical revision\'s section structure. Headings transcluded from another page have no section_index of their own and are left out, with a notice giving their count; wikipedia_get_article returns each inside the listed section above it. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -59,10 +64,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
         'Article title (e.g. "Python (programming language)"). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
     revision_id: revisionIdInputField,
-    language: z
-      .string()
-      .default('en')
-      .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    language: languageInput,
     variant: variantInput,
   }),
   output: z.object({
@@ -86,6 +88,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       .describe(
         'ID of the revision the table of contents was read from. Pass to wikipedia_get_article or wikipedia_get_references as revision_id to read that exact revision.',
       ),
+    revision_url: revisionUrlOutput,
     sections: z
       .array(
         z
@@ -311,6 +314,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       title: result.title,
       pageid: result.pageid,
       ...(result.revisionId && { revision_id: result.revisionId }),
+      ...(result.revisionUrl && { revision_url: result.revisionUrl }),
       ...result.redirect,
       sections,
       total_sections: sections.length,
@@ -330,6 +334,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       '',
     ];
     if (result.revision_id) lines.push(`**Revision ID:** ${result.revision_id}`);
+    if (result.revision_url) lines.push(`**Revision URL:** ${urlLink(result.revision_url)}`);
     if (result.page_type) lines.push(`**Page type:** ${result.page_type}`);
     if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
     if (result.redirected_from)

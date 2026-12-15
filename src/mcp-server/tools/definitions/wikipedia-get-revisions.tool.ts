@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   decodeRevisionsCursor,
   parseRevisionDateRange,
@@ -127,13 +128,13 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       .string()
       .optional()
       .describe(
-        'Inclusive lower UTC bound: bare YYYY-MM-DD (expanded to T00:00:00Z) or ISO 8601 timestamp with "Z" or ±HH:MM offset. Omit or pass "" for no lower bound.',
+        'Inclusive lower UTC bound. Use YYYY-MM-DD (T00:00:00Z) or an ISO 8601 timestamp with Z, ±HH:MM or ±HHMM. A nonzero fraction rounds up to the next whole second, which must still have a four-digit UTC year. Omit or pass "" for no lower bound.',
       ),
     end: z
       .string()
       .optional()
       .describe(
-        'Inclusive upper UTC bound: bare YYYY-MM-DD (expanded to T23:59:59Z) or ISO 8601 timestamp with "Z" or ±HH:MM offset. Must be on or after start when both are supplied. Omit or pass "" for no upper bound.',
+        'Inclusive upper UTC bound. Use YYYY-MM-DD (the entire day, through T23:59:59Z at edit precision) or an ISO 8601 timestamp with Z, ±HH:MM or ±HHMM. Must be on or after start before rounding. Fractional seconds round down. Omit or pass "" for no upper bound.',
       ),
     direction: z
       .enum(REVISION_DIRECTIONS)
@@ -153,12 +154,9 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       .describe(
         'Opaque next_cursor from the previous page. Bound to title, language, start, end, and direction (not limit). Omit or pass "" for the first page.',
       ),
-    language: z
-      .string()
-      .default('en')
-      .describe(
-        'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple".',
-      ),
+    language: languageInput.describe(
+      'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple".',
+    ),
   }),
   output: OutputSchema,
 
@@ -195,9 +193,9 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     {
       reason: 'invalid_date_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'start or end is not a valid YYYY-MM-DD date or ISO 8601 timestamp with timezone, start is after end, or MediaWiki rejected the timestamp.',
+      when: 'A date or timestamp is invalid, start is after end, a UTC bound falls outside years 0000–9999 after rounding, or MediaWiki rejected the timestamp.',
       recovery:
-        'Pass valid YYYY-MM-DD dates or ISO 8601 timestamps with Z or ±HH:MM offset, ensuring start is on or before end.',
+        'Pass YYYY-MM-DD dates or ISO 8601 timestamps with Z, ±HH:MM or ±HHMM. Keep start on or before end. Both bounds must have a four-digit UTC year after rounding start up and end down to whole seconds.',
     },
     {
       reason: 'invalid_cursor',
@@ -315,7 +313,11 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
         `Requested limit ${result.requestedLimit} was clamped to ${result.appliedLimit} revisions per page.`,
       );
     }
-    if (result.revisions.length === 0) {
+    if (range.empty) {
+      notices.push(
+        'Revision timestamps have one-second precision. The requested window contains no whole second, so the rounded start falls after the rounded end.',
+      );
+    } else if (result.revisions.length === 0) {
       notices.push(result.start || result.end ? EMPTY_WINDOW_NOTICE : EMPTY_HISTORY_NOTICE);
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));

@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown, quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   getWikipediaService,
   isMalformedLanguage,
@@ -50,10 +51,7 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
       .describe(
         `Result offset for pagination (default 0). Pass the nextOffset from a previous response to fetch the next page; limit still governs the per-page size. An offset past the total match count returns an empty result array, not an error. Wikipedia serves no result past ${WINDOW}, so an offset at or beyond that fails — narrow the query instead.`,
       ),
-    language: z
-      .string()
-      .default('en')
-      .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    language: languageInput,
   }),
   output: z.object({
     results: z
@@ -87,8 +85,6 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
     language: z.string().describe('Language edition queried.'),
   }),
 
-  // Agent-facing context — query echo, total match count, and optional empty-result
-  // notice. Reaches structuredContent AND content[] automatically; disjoint from output.
   enrichment: {
     sort: z.enum(SEARCH_SORTS).describe('Effective search order sent to Wikipedia.'),
     requestedLimit: z
@@ -138,7 +134,7 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
       .string()
       .optional()
       .describe(
-        'Guidance when no results matched (naming the spelling suggestion when there is one), when the end of results was reached while paging, when the page was cut at the search window, when limit was clamped, or when descriptions and Wikidata QIDs could not be loaded for some or all results on the page (naming how many). Absent on ordinary result pages.',
+        'CirrusSearch warnings, including ignored filters and partial category searches. Also carries guidance for no matches (with any spelling suggestion), the end of results, a page cut at the search window, a clamped limit, or a failed description and Wikidata QID lookup (naming how many results were affected). Absent on ordinary result pages.',
       ),
   },
   enrichmentTrailer: {
@@ -228,7 +224,7 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
       language,
     });
 
-    const { results, totalResults, nextOffset, suggestion, metaUnavailableCount } =
+    const { results, totalResults, nextOffset, suggestion, metaUnavailableCount, searchWarning } =
       await svc.search(input.query, limit, language, ctx, input.offset, input.sort);
 
     ctx.enrich.echo(input.query);
@@ -263,6 +259,8 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
           : `Descriptions and Wikidata QIDs could not be loaded for ${metaUnavailableCount} of ${results.length} results on this page, so those results carry neither. wikipedia_get_summary returns both for any one title, or re-run the search to retry.`,
       );
     }
+
+    if (searchWarning) notices.push(searchWarning);
 
     // A page that ends on the search window looks exactly like the last page of results — full
     // page, no continuation — while matches remain that no offset reaches. Say so, because the

@@ -10,7 +10,12 @@ import {
   escapeMarkdownOutsideBlocks,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { parseRevisionId, revisionIdInputField } from '@/mcp-server/tools/utils/revision-id.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import {
+  parseRevisionId,
+  revisionIdInputField,
+  revisionUrlOutput,
+} from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -94,6 +99,7 @@ const OutputSchema = z.object({
     .describe(
       'ID of the revision the footnotes were read from. Every page of one read carries the same revision.',
     ),
+  revision_url: revisionUrlOutput,
   redirected_from: z
     .string()
     .optional()
@@ -129,7 +135,7 @@ type ReferencesOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetReferences = tool('wikipedia_get_references', {
   title: 'Get Wikipedia References',
   description:
-    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision\'s footnotes. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed; the revision_id and url cite the article read.',
+    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision\'s footnotes. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed. Cite the reported revision_id with revision_url when available.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -141,7 +147,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       .string()
       .optional()
       .describe(
-        "Opaque next_cursor from the previous page. Keep title and language unchanged; if revision_id is also supplied, it must match the cursor's pinned revision. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.",
+        "Opaque next_cursor from the previous page. It preserves the revision and original redirect. Keep title and language unchanged. If supplied, revision_id must match the cursor's revision. Pass variant on every page it should convert. Empty means the first page.",
       ),
     limit: z
       .number()
@@ -152,10 +158,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
         `Footnotes per page (default ${PAGE_DEFAULT_LIMIT}). Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
     revision_id: revisionIdInputField,
-    language: z
-      .string()
-      .default('en')
-      .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    language: languageInput,
     variant: variantInput,
   }),
   output: OutputSchema,
@@ -332,6 +335,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       pageid: result.pageid,
       url: result.url,
       revision_id: String(result.revisionId),
+      ...(result.revisionUrl && { revision_url: result.revisionUrl }),
       ...(result.redirect?.redirected_from && {
         redirected_from: result.redirect.redirected_from,
       }),
@@ -342,7 +346,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       references,
       works: [...workIds].flatMap((id) => result.works.get(id) ?? []),
       ...(next < total && {
-        next_cursor: referencesCursor(input.title, language, result.revisionId, next, limit),
+        next_cursor: referencesCursor(input.title, language, result, next, limit, continuation),
       }),
       ...(variant && { variant }),
     };
@@ -386,6 +390,7 @@ function formatReferences(result: ReferencesOutput): string {
       (result.pageid != null ? ` | **Page ID:** ${result.pageid}` : ''),
   );
   if (result.url) lines.push(`**URL:** ${urlLink(result.url)}`);
+  if (result.revision_url) lines.push(`**Revision URL:** ${urlLink(result.revision_url)}`);
   if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
   if (result.redirected_from)
     lines.push(`**Redirected from:** ${escapeMarkdown(result.redirected_from)}`);

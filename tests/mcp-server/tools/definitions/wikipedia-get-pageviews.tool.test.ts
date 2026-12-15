@@ -3,7 +3,7 @@
  * @module tests/mcp-server/tools/definitions/wikipedia-get-pageviews.tool.test
  */
 
-import { validateDefinitions } from '@cyanheads/mcp-ts-core';
+import { validateDefinitions, z } from '@cyanheads/mcp-ts-core';
 import {
   invalidRequest,
   JsonRpcErrorCode,
@@ -16,6 +16,8 @@ import { wikipediaGetPageviews } from '@/mcp-server/tools/definitions/wikipedia-
 import type { PageviewsResult } from '@/services/wikipedia/types.js';
 import { parseInlineText } from '../../../helpers/commonmark.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
+
+const withNotice = z.object({ notice: z.string() });
 
 const baseResult: PageviewsResult = {
   title: '2026 FIFA World Cup final',
@@ -44,7 +46,110 @@ describe('wikipediaGetPageviews', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-15T03:30:00Z'));
     mockWikipediaService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(['2026-12-13', '2026-12-14'])(
+    'keeps sparse daily rows through %s without a cutoff warning',
+    async (end) => {
+      const items = [{ date: end, views: 0 }];
+      const input = { title: 'Seattle', start: '2026-12-01', end };
+      mockWikipediaService({
+        getPageviews: vi
+          .fn()
+          .mockResolvedValue({ ...baseResult, ...input, items, total: 0, peak: items[0] }),
+      });
+      const res = await runToolContract(wikipediaGetPageviews, input);
+      expect(res.structuredContent).toMatchObject({ items, total: 0, end });
+      expect(res.structuredContent).not.toHaveProperty('notice');
+      expect(joinedText(res.content)).toContain(`${end}: 0`);
+    },
+  );
+
+  it.each([
+    ['daily', '2026-12-01', '2026-12-14', '2026-12-13', false],
+    ['daily', '2026-12-01', '2026-12-31', '2026-12-13', false],
+    ['monthly', '2026-12-01', '2026-12-31', '2026-12-01', false],
+    ['monthly', '2026-11-01', '2026-12-15', '2026-12-01', true],
+  ] as const)(
+    'warns about publication for %s %s through %s on both surfaces',
+    async (granularity, start, end, date, partialMonthlyEdges) => {
+      const input = { title: 'Seattle', granularity, start, end };
+      const items = [{ date, views: 44641 }];
+      const getPageviews = vi.fn().mockResolvedValue({
+        ...baseResult,
+        ...input,
+        partialMonthlyEdges,
+        total: 44641,
+        items,
+        peak: items[0],
+      });
+      mockWikipediaService({ getPageviews });
+      const res = await runToolContract(wikipediaGetPageviews, input);
+      expect(getPageviews).toHaveBeenCalledTimes(1);
+      expect(res.structuredContent).toMatchObject({ items, total: 44641, start, end });
+      const { notice } = withNotice.parse(res.structuredContent);
+      expect(notice).toMatch(/2026-12-14.*may/);
+      if (end >= '2026-12-15') expect(notice).toContain('2026-12-15 UTC is unfinished');
+      else expect(notice).not.toContain('2026-12-15');
+      if (granularity === 'monthly') expect(notice).toContain('2026-12-01 bucket is partial');
+      if (partialMonthlyEdges) expect(notice).toMatch(/mid-month.*ended/);
+      expect(joinedText(res.content)).toContain(notice);
+    },
+  );
+
+  it.each([
+    ['daily', '2026-12-15', '2026-12-15', 'unfinished'],
+    ['monthly', '2027-01-01', '2027-01-31', 'future'],
+  ] as const)(
+    'reports unpublished %s counts from %s without suggesting zero views',
+    async (granularity, start, end, reason) => {
+      const input = { title: 'Seattle', granularity, start, end };
+      mockWikipediaService({
+        getPageviews: vi.fn().mockResolvedValue({
+          ...baseResult,
+          ...input,
+          noViews: true,
+          total: 0,
+          items: [],
+          peak: undefined,
+        }),
+      });
+      const res = await runToolContract(wikipediaGetPageviews, input);
+      const { notice } = withNotice.parse(res.structuredContent);
+      expect(notice).toContain(reason);
+      expect(notice).toContain(start);
+      expect(notice).not.toMatch(/zero views|may not have existed/);
+      expect(joinedText(res.content)).toContain(notice);
+    },
+  );
+
+  it('switches the possibly delayed bucket at UTC midnight across years', async () => {
+    const input = {
+      title: 'Seattle',
+      granularity: 'monthly',
+      start: '2026-12-01',
+      end: '2027-01-31',
+    } as const;
+    const peak = { date: '2026-12-01', views: 123 };
+    mockWikipediaService({
+      getPageviews: vi
+        .fn()
+        .mockResolvedValue({ ...baseResult, ...input, items: [peak], peak, total: 123 }),
+    });
+    vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+    const res = await runToolContract(wikipediaGetPageviews, input);
+    const { notice } = withNotice.parse(res.structuredContent);
+    expect(notice).toContain('2026-12-31');
+    expect(notice).toContain('2026-12-01 bucket may be partial');
+    expect(notice).toContain('2027-01-01 bucket is partial');
+    expect(joinedText(res.content)).toContain(notice);
   });
 
   it('passes MCP definition linter with zero errors and zero warnings', () => {

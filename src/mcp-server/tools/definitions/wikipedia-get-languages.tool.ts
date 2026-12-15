@@ -7,6 +7,7 @@ import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   getWikipediaService,
   isBlankTitle,
@@ -128,12 +129,9 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
       .describe(
         'Article title in the source language edition. A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
-    language: z
-      .string()
-      .default('en')
-      .describe(
-        'Wikipedia language edition to query from (default "en"). Examples: "fr", "de", "ja".',
-      ),
+    language: languageInput.describe(
+      'Wikipedia language edition to query from (default "en"). Examples: "fr", "de", "ja".',
+    ),
     editions: z
       .array(z.string())
       .min(1)

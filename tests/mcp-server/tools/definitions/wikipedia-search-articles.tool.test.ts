@@ -522,6 +522,11 @@ function contentText(result: { content: Array<{ type: string; text?: string }> }
     .join('\n');
 }
 
+/** The notice as a CommonMark reader takes it from content[]: the trailer's last paragraph. */
+function renderedNotice(result: { content: Array<{ type: string; text?: string }> }) {
+  return parseInlineText(result.content.at(-1)?.text ?? '').at(-1);
+}
+
 describe('wikipediaSearchArticles — contract path', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -650,10 +655,6 @@ describe('wikipediaSearchArticles — caller and upstream text inside the notice
   /** Every Markdown-significant character, and a line-leading `#` after a break. */
   const QUERY = '*a* _b_ [c](d) `e` <f>\n# g';
   const SUGGESTION = '*s* _t_ [u] `v` <w>';
-
-  /** The notice as a CommonMark reader takes it from content[]: the trailer's last paragraph. */
-  const renderedNotice = (result: { content: Array<{ type: string; text?: string }> }) =>
-    parseInlineText(result.content.at(-1)?.text ?? '').at(-1);
 
   it.each([
     {
@@ -911,38 +912,43 @@ describe('wikipediaSearchArticles — the 500-result page (issue #84)', () => {
     );
   });
 
-  it('composes the window cut, the limit clamp, and the partial failure into one notice', async () => {
-    mockWikipediaService({
-      search: vi.fn().mockResolvedValue({
-        results: rows(400, 9601),
-        totalResults: 737_926,
-        nextOffset: undefined,
-        metaUnavailableCount: 50,
-      }),
-    });
+  it.each([undefined, 'Filter ignored.'])(
+    'composes the window cut, clamp and partial failure with warning %s',
+    async (searchWarning) => {
+      mockWikipediaService({
+        search: vi.fn().mockResolvedValue({
+          results: rows(400, 9601),
+          totalResults: 737_926,
+          nextOffset: undefined,
+          metaUnavailableCount: 50,
+          searchWarning,
+        }),
+      });
 
-    const result = await runToolContract(wikipediaSearchArticles, {
-      query: 'river',
-      limit: 501,
-      offset: 9600,
-    });
+      const result = await runToolContract(wikipediaSearchArticles, {
+        query: 'river',
+        limit: 501,
+        offset: 9600,
+      });
 
-    expect(result.structuredContent).toMatchObject({
-      requestedLimit: 501,
-      appliedLimit: 500,
-      truncated: true,
-      cap: 10_000,
-      shown: 400,
-      notice: `Wikipedia serves at most 10,000 results per query, and this page ends there. 727926 further matches exist but no offset reaches them — narrow the query with more specific terms to bring them into the first 10,000. Requested limit 501 was clamped to 500 results per page. Continue with nextOffset, keeping the same query and sort. Descriptions and Wikidata QIDs could not be loaded for 50 of 400 results on this page, so those results carry neither. ${RETRY_ADVICE}`,
-    });
-    const text = contentText(result);
-    for (const segment of ['727926 further matches', 'clamped to 500', '50 of 400 results']) {
-      expect(text).toContain(segment);
-    }
-  });
+      expect(result.structuredContent).toMatchObject({
+        requestedLimit: 501,
+        appliedLimit: 500,
+        truncated: true,
+        cap: 10_000,
+        shown: 400,
+        notice: `Wikipedia serves at most 10,000 results per query, and this page ends there. 727926 further matches exist but no offset reaches them — narrow the query with more specific terms to bring them into the first 10,000. Requested limit 501 was clamped to 500 results per page. Continue with nextOffset, keeping the same query and sort. Descriptions and Wikidata QIDs could not be loaded for 50 of 400 results on this page, so those results carry neither. ${RETRY_ADVICE}${searchWarning ? ' Filter ignored.' : ''}`,
+      });
+      const text = contentText(result);
+      if (searchWarning) expect(text).toContain('Filter ignored.');
+      for (const segment of ['727926 further matches', 'clamped to 500', '50 of 400 results']) {
+        expect(text).toContain(segment);
+      }
+    },
+  );
 });
 
-describe('wikipediaSearchArticles — transient upstream envelopes (issue #55)', () => {
+describe('wikipediaSearchArticles — upstream envelopes', () => {
   const TOO_BUSY = 'Search is currently too busy. Please try again later.';
   const tooBusy = () =>
     Response.json({ error: { code: 'cirrussearch-too-busy-error', info: TOO_BUSY } });
@@ -993,6 +999,64 @@ describe('wikipediaSearchArticles — transient upstream envelopes (issue #55)',
       hosts: { en: 'https://en.wikipedia.org' },
       fetchedAt: '2026-09-22T00:00:00.000Z',
     });
+  });
+
+  it('keeps a paged result free of warnings from other modules', async () => {
+    stubSearch(() =>
+      Response.json({
+        warnings: { extracts: { warnings: 'Unrelated module warning' } },
+        query: {
+          searchinfo: { totalhits: 2 },
+          search: [{ title: 'Bridge', pageid: 24, snippet: 'Crossing', wordcount: 12 }],
+        },
+        continue: { sroffset: 1 },
+      }),
+    );
+    const result = await run({ query: 'bridge', limit: 1 });
+    expect(result.structuredContent).toMatchObject({ shown: 1, totalCount: 2, nextOffset: 1 });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).toContain('### Bridge');
+    expect(contentText(result)).not.toContain('Unrelated module warning');
+  });
+
+  it('preserves the entire search warning on a successful page, including line breaks', async () => {
+    const warning =
+      'Only a subset of categories has been applied.\n# Invalid [value](url) for *filter*.';
+    stubSearch(() =>
+      Response.json({
+        warnings: { search: { warnings: warning }, main: { warnings: 'Other warning' } },
+        query: {
+          searchinfo: { totalhits: 9 },
+          search: [{ title: 'Biology', pageid: 17, snippet: 'Life', wordcount: 50 }],
+        },
+        continue: { sroffset: 1 },
+      }),
+    );
+    const result = await run({ query: 'deepcat:"Biology" nearcoord:bogus', limit: 1 });
+    expect(result.structuredContent).toMatchObject({
+      results: [{ title: 'Biology', pageid: 17, snippet: 'Life', wordcount: 50 }],
+      notice: warning,
+      shown: 1,
+      totalCount: 9,
+      nextOffset: 1,
+    });
+    expect(renderedNotice(result)).toBe(warning);
+    expect(contentText(result)).not.toContain('Other warning');
+  });
+
+  it.each([0, 50])('adds a search warning to an empty page at offset %i', async (offset) => {
+    stubSearch(() =>
+      Response.json({
+        warnings: { search: { warnings: 'Invalid coordinate.' } },
+        query: { searchinfo: { totalhits: 0 }, search: [] },
+      }),
+    );
+    const result = await run({ query: 'nearcoord:bogus', limit: 501, offset });
+    const notice = z.object({ notice: z.string() }).parse(result.structuredContent).notice;
+    expect(notice).toContain('clamped to 500');
+    expect(notice).toContain(offset ? 'No results at offset 50' : 'No Wikipedia articles found');
+    expect(notice).toMatch(/Invalid coordinate\.$/);
+    expect(renderedNotice(result)).toBe(notice);
   });
 
   it('retries a too-busy search and renders the results on both surfaces', async () => {

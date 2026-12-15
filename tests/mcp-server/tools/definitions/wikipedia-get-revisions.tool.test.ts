@@ -173,6 +173,57 @@ describe('wikipediaGetRevisions', () => {
     expect(markdown).toContain('comment_hidden');
   });
 
+  it('explains when rounding a valid start would exceed the last supported UTC second', async () => {
+    const result = await runToolContract(wikipediaGetRevisions, {
+      title: baseResult.title,
+      start: '9999-12-31T22:59:59.1-0100',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('9999-12-31T23:59:59Z'),
+        data: {
+          reason: 'invalid_date_range',
+          recovery: { hint: expect.stringContaining('four-digit UTC year') },
+        },
+      },
+    });
+    expect(joinedText(result.content)).toContain('9999-12-31T23:59:59Z');
+    expect(joinedText(result.content)).toContain('four-digit UTC year');
+  });
+
+  it('combines the precision and clamp notices on both surfaces', async () => {
+    const start = '2019-06-16T03:07:14Z';
+    const end = '2019-06-16T03:07:13Z';
+    const instant = '2019-06-16T03:07:13.500Z';
+    mockWikipediaService({
+      getRevisions: vi.fn().mockResolvedValue({
+        ...baseResult,
+        start,
+        end,
+        requestedLimit: 501,
+        appliedLimit: 500,
+        revisions: [],
+      }),
+    });
+    const res = await runToolContract(wikipediaGetRevisions, {
+      title: baseResult.title,
+      start: instant,
+      end: instant,
+      limit: 501,
+    });
+    expect(res.structuredContent).toMatchObject({
+      start,
+      end,
+      revisions: [],
+      notice: expect.stringMatching(/501.*500.*one-second precision/),
+    });
+    expect(res.structuredContent).not.toHaveProperty('next_cursor');
+    const text = joinedText(res.content);
+    expect(text).toMatch(/501.*500.*one-second precision/);
+    expect(text).toContain(start);
+    expect(text).toContain(end);
+  });
+
   it('emits clamp and empty-window notices on both surfaces', async () => {
     mockWikipediaService({
       getRevisions: vi.fn().mockResolvedValue({
@@ -200,7 +251,7 @@ describe('wikipediaGetRevisions', () => {
   });
 
   it('fails invalid_language for malformed or unknown editions on both surfaces', async () => {
-    for (const language of ['INVALID!!', 'zz']) {
+    for (const language of [' ', 'INVALID!!', 'zz']) {
       const res = await runToolContract(wikipediaGetRevisions, {
         title: 'Python',
         language,
@@ -278,6 +329,7 @@ describe('wikipediaGetRevisions', () => {
     ['impossible date', { start: '2026-02-30' }],
     ['missing timezone', { end: '2026-07-01T12:00:00' }],
     ['inverted range', { start: '2026-08-01', end: '2026-07-01' }],
+    ['inverted fraction', { start: '2019-06-16T03:07:13.5Z', end: '2019-06-16T03:07:13Z' }],
   ])('fails invalid_date_range for %s without calling service', async (_label, range) => {
     const getRevisionsFn = vi.fn().mockResolvedValue(baseResult);
     mockWikipediaService({ getRevisions: getRevisionsFn });

@@ -22,7 +22,7 @@ import {
   getWikipediaService,
   initWikipediaService,
 } from '@/services/wikipedia/wikipedia-service.js';
-import { parseInlineText } from '../../helpers/commonmark.js';
+import { parseInlineText, parseTargets } from '../../helpers/commonmark.js';
 import { expectLinearGrowth } from '../../helpers/cpu-growth.js';
 import { ZH_VARIANTS } from '../../helpers/zh-variants.js';
 
@@ -33,6 +33,16 @@ const EDITIONS = {
 
 const contentText = (result: { content: Array<{ type: string; text?: string }> }) =>
   result.content.map((block) => block.text ?? '').join('\n');
+
+function expectPermalink(result: Awaited<ReturnType<typeof runToolContract>>, revision: number) {
+  const href = `https://en.wikipedia.org/w/index.php?oldid=${revision}`;
+  expect(result.structuredContent).toHaveProperty('revision_url', href);
+  expect(parseTargets(contentText(result))).toContainEqual({
+    kind: 'link',
+    text: 'en.wikipedia.org',
+    href,
+  });
+}
 
 const actionIs = (action: string) => (request: Request) =>
   new URL(request.url).searchParams.get('action') === action;
@@ -121,6 +131,7 @@ describe('characterization — current reads without revision_id remain intact',
       last_modified: '2026-11-01T00:00:00Z',
       content: 'Current article body.',
     });
+    expectPermalink(result, 1390000000);
     expect(http.calls).toHaveLength(1);
     expect(new URL(http.calls[0]!.request.url).searchParams.get('action')).toBe('query');
   });
@@ -169,6 +180,7 @@ describe('wikipedia_get_article — historical full-article reads with revision_
 
     const rendered = contentText(result);
     expect(rendered).toContain(`**Revision ID:** ${GSF_OLD_REV}`);
+    expectPermalink(result, GSF_OLD_REV);
     expect(rendered).not.toContain('**Last modified:**');
     expect(rendered).toContain('glue pot');
 
@@ -282,6 +294,7 @@ describe('wikipedia_get_article — historical full-article reads with revision_
       notice?: string;
     };
     expect(out.truncated).toBe(true);
+    expectPermalink(result, GSF_REV);
     expect(out.sections_suggested).toBe(true);
     expect(out.revision_id).toBe(String(GSF_REV));
     // Valid indices from parse.tocdata appear; transcluded T-1 stays unindexed.
@@ -344,12 +357,51 @@ describe('wikipedia_get_article — historical full-article reads with revision_
     expect(new URL(parseCall!.request.url).searchParams.get('oldid')).toBe('95743377');
   });
 
+  it.each([{}, { section_index: 2 }])(
+    'marks chart-only subsections on both historical surfaces %j',
+    async (selection) => {
+      const http = createFetchMock([
+        {
+          match: actionIs('parse'),
+          respond: Response.json({
+            parse: {
+              title: 'New Glenn',
+              pageid: 1,
+              revid: 1389444271,
+              text: '<h3>Launches</h3><h4>Configurations</h4><div class="chart noresize"><div>2026</div>Success</div><h4>Landings</h4><div class="chart">1</div>',
+              properties: {},
+            },
+          }),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+      const result = await runToolContract(wikipediaGetArticle, {
+        title: 'New Glenn',
+        revision_id: '1389444271',
+        ...selection,
+      });
+      const expected = [
+        '=== Launches ===',
+        '==== Configurations ====',
+        '[chart omitted]',
+        '==== Landings ====',
+        '[chart omitted]',
+      ];
+      expect(result.structuredContent).toMatchObject({
+        content: expected.join('\n\n'),
+        revision_id: '1389444271',
+      });
+      expect(parseInlineText(contentText(result)).slice(-5)).toEqual(expected);
+    },
+  );
+
   it('omits bogus article-wide (table T) ordinal on oversized tables in historical full reads while keeping section-local ordinals in section reads', async () => {
     const bigRows = Array.from(
       { length: 500 },
       (_, i) => `<tr><td>Row ${i}</td><td>${'x'.repeat(90)}</td></tr>`,
     ).join('');
-    const bigTable = `<table class="wikitable"><tr><th>Name</th><th>Value</th></tr>${bigRows}</table>`;
+    const bigTable = `<table class="wikitable"><tr><th>Name</th><th>Value</th></tr><tr><td><img src="a"></td></tr>${bigRows}</table>`;
     const fullHtml =
       `<div class="mw-parser-output">` +
       `<table class="infobox"><tr><th>City</th><td>Seattle</td></tr></table>` +
@@ -399,6 +451,9 @@ describe('wikipedia_get_article — historical full-article reads with revision_
     expect(fullResult.isError).toBeFalsy();
     const fullContent = (fullResult.structuredContent as { content: string }).content;
     expect(fullContent).toContain('[table omitted: 501 rows — call with section_index to read]');
+    expect(parseInlineText(contentText(fullResult))).toContain(
+      '[table omitted: 501 rows — call with section_index to read]',
+    );
     expect(fullContent).not.toContain('(table 2)');
     expect(fullContent).not.toContain('(table 1)');
 
@@ -410,12 +465,52 @@ describe('wikipedia_get_article — historical full-article reads with revision_
     expect(sectionResult.isError).toBeFalsy();
     const sectionContent = (sectionResult.structuredContent as { content: string }).content;
     expect(sectionContent).toContain('[table omitted: 501 rows (table 1)]');
+    expect(parseInlineText(contentText(sectionResult))).toContain(
+      '[table omitted: 501 rows (table 1)]',
+    );
   });
 });
 
 describe('wikipedia_get_article — historical section and table reads with revision_id', () => {
-  it('passes oldid instead of page, skips current-page lookupDisambiguation, and emits no false lookup-unavailable notice', async () => {
+  it('flags a pinned section from whole-page properties even when the section has none', async () => {
     const http = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: (request) =>
+          Response.json({
+            parse: {
+              title: 'Mercury',
+              revid: 1387325808,
+              ...(new URL(request.url).searchParams.has('section')
+                ? { text: '<h2>Companies</h2>' }
+                : { properties: { disambiguation: '' } }),
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    const result = await runToolContract(wikipediaGetArticle, {
+      title: 'Mercury',
+      section_index: 1,
+      revision_id: '1387325808',
+    });
+    expect(result.structuredContent).toMatchObject({
+      section_title: 'Companies',
+      page_type: 'disambiguation',
+      notice: expect.stringContaining('disambiguation page'),
+    });
+    expect(contentText(result)).toContain('**Page type:** disambiguation');
+    expectPermalink(result, 1387325808);
+    expect(contentText(result)).toContain('disambiguation page');
+  });
+
+  it('uses oldid for both requests and emits no false lookup-unavailable notice', async () => {
+    const http = createFetchMock([
+      {
+        match: (request) => new URL(request.url).searchParams.get('prop') === 'properties|revid',
+        respond: Response.json({ parse: { revid: GSF_REV, properties: {} } }),
+      },
       {
         match: actionIs('parse'),
         respond: Response.json({
@@ -447,8 +542,15 @@ describe('wikipedia_get_article — historical section and table reads with revi
     });
     expect(result.structuredContent).not.toHaveProperty('notice');
     expect(result.structuredContent).not.toHaveProperty('page_type');
-    // Exactly 1 request: no current-page pageprops query!
-    expect(http.calls).toHaveLength(1);
+    expect(http.calls).toHaveLength(2);
+    const lookup = new URL(http.calls[1]!.request.url).searchParams;
+    expect(Object.fromEntries(lookup)).toEqual({
+      format: 'json',
+      formatversion: '2',
+      action: 'parse',
+      oldid: String(GSF_REV),
+      prop: 'properties|revid',
+    });
     const params = new URL(http.calls[0]!.request.url).searchParams;
     expect(params.get('oldid')).toBe(String(GSF_REV));
     expect(params.has('page')).toBe(false);
@@ -524,6 +626,8 @@ describe('wikipedia_get_article — historical section and table reads with revi
       revision_id: '42',
     });
     expect(second.isError).toBeFalsy();
+    expectPermalink(first, 42);
+    expectPermalink(second, 42);
     expect(second.structuredContent).toMatchObject({
       revision_id: '42',
       row_offset: 2,
@@ -587,6 +691,8 @@ describe('wikipedia_get_sections — revision_id output and historical reads', (
       revision_id: GSF_REV,
     });
     expect(historical.isError).toBeFalsy();
+    expectPermalink(current, GSF_REV);
+    expectPermalink(historical, GSF_REV);
     expect(historical.structuredContent).toMatchObject({
       title: 'Great Seattle Fire',
       revision_id: String(GSF_REV),
@@ -690,6 +796,8 @@ describe('wikipedia_get_references — historical reads and cursor interaction',
       limit: 1,
     });
     expect(page2.isError).toBeFalsy();
+    expectPermalink(page1, GSF_REV);
+    expectPermalink(page2, GSF_REV);
     expect(page2.structuredContent).toMatchObject({
       revision_id: String(GSF_REV),
       references: [expect.objectContaining({ text: 'Source two.' })],
@@ -714,6 +822,132 @@ describe('wikipedia_get_references — historical reads and cursor interaction',
 });
 
 describe('historical ownership verification and revision_id error mapping', () => {
+  it('redeems legacy alias cursors without inferring a redirect from different titles', async () => {
+    const http = createFetchMock([
+      {
+        match: () => true,
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Seine',
+              revid: 42,
+              properties: {},
+              text: '<table class="wikitable"><tr><td>A</td></tr><tr><td>B</td></tr></table><ol class="references"><li id="cite_note-1">One</li><li id="cite_note-2">Two</li></ol>',
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    const legacy = {
+      title: 'River Seine',
+      revisionId: 42,
+      language: 'en',
+      limit: 40000,
+      offset: 1,
+    };
+    for (const [tool, selectors, fields] of [
+      [wikipediaGetReferences, {}, { kind: 'wikipedia_references_v1' }],
+      [
+        wikipediaGetArticle,
+        { section_index: 0, table_index: 1 },
+        { kind: 'wikipedia_table_v1', sectionIndex: 0, tableIndex: 1 },
+      ],
+    ] as const) {
+      const result = await runToolContract(tool, {
+        title: legacy.title,
+        ...selectors,
+        cursor: encodeCursor({ ...legacy, ...fields }),
+      });
+      expect(result.structuredContent).toMatchObject({ title: 'Seine', revision_id: '42' });
+      expect(result.structuredContent).not.toHaveProperty('redirected_from');
+      expect(result.structuredContent).not.toHaveProperty('redirect_section');
+      expect(contentText(result)).not.toContain('Redirect');
+    }
+  });
+
+  it.each([
+    { title: '2018 Paris flood', fragment: '2018 *Paris* flood', historical: false },
+    { title: '2018 Paris flood', fragment: '2018 *Paris* flood', historical: true },
+    { title: 'River Seine', fragment: undefined, historical: false },
+    { title: 'Seine', fragment: undefined, historical: false },
+  ])(
+    'keeps the original redirect for $title on every table and footnote page (historical=$historical)',
+    async ({ title, fragment, historical }) => {
+      const rows = ['One', 'Two', 'Three'];
+      const table = `<table class="wikitable">${rows.map((row) => `<tr><td>${row}</td></tr>`).join('')}</table>`;
+      const refs = `<ol class="references">${rows.map((row, i) => `<li id="cite_note-${i + 1}"><span class="reference-text">${row}</span></li>`).join('')}</ol>`;
+      let moved = false;
+      const origin = [{ from: title, to: 'Seine', tofragment: fragment }];
+      const http = createFetchMock([
+        {
+          match: actionIs('parse'),
+          respond: (request) => {
+            const p = new URL(request.url).searchParams;
+            const redirects = p.has('page') && title !== 'Seine' ? origin : [];
+            return Response.json({
+              parse: {
+                title: 'Seine',
+                pageid: 54006,
+                revid: 42,
+                redirects,
+                text: p.has('section') ? table : refs,
+                properties: {},
+              },
+            });
+          },
+        },
+        {
+          match: actionIs('query'),
+          respond: () =>
+            Response.json({
+              query: { pages: [{ pageid: moved ? 99 : 54006 }], redirects: origin },
+            }),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+      for (const [tool, selectors] of [
+        [wikipediaGetReferences, {}],
+        [wikipediaGetArticle, { section_index: 0, table_index: 1 }],
+      ] as const) {
+        let cursor: string | undefined;
+        for (const [i, row] of rows.entries()) {
+          moved = i > 0;
+          const result = await runToolContract(tool, {
+            ...selectors,
+            title,
+            limit: 1,
+            cursor,
+            ...((i === 2 || (historical && !i)) && { revision_id: '42' }),
+          });
+          expect(result.structuredContent).toMatchObject({ title: 'Seine', revision_id: '42' });
+          const markdown = contentText(result);
+          expect(markdown).toContain(row);
+          if (title === 'Seine') {
+            expect(result.structuredContent).not.toHaveProperty('redirected_from');
+            expect(markdown).not.toContain('Redirected from');
+          } else {
+            expect(result.structuredContent).toHaveProperty('redirected_from', title);
+            expect(markdown).toContain(`**Redirected from:** ${title}`);
+          }
+          if (fragment) {
+            expect(result.structuredContent).toHaveProperty('redirect_section', fragment);
+            expect(markdown).toContain('**Redirect section:** 2018 \\*Paris\\* flood');
+          } else {
+            expect(result.structuredContent).not.toHaveProperty('redirect_section');
+            expect(markdown).not.toContain('Redirect section');
+          }
+          cursor = tool.output.parse(result.structuredContent).next_cursor;
+          expect(Boolean(cursor)).toBe(i < 2);
+        }
+      }
+      expect(http.calls.filter(({ request }) => actionIs('query')(request))).toHaveLength(
+        historical ? 2 : 1,
+      );
+    },
+  );
+
   it('resolves redirect alias via action=query pageid match and returns redirect metadata on all three tools', async () => {
     const http = createFetchMock([
       {
@@ -1022,7 +1256,7 @@ describe('historical ownership verification and revision_id error mapping', () =
       revision_id: GSF_REV,
     });
 
-    expect(http.calls).toHaveLength(4);
+    expect(http.calls).toHaveLength(5);
     for (const call of http.calls) {
       const params = new URL(call.request.url).searchParams;
       expect(params.get('oldid')).toBe(String(GSF_REV));

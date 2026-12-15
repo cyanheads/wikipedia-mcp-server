@@ -82,6 +82,8 @@ export type ActionSearchResult = {
 
 /** Action API search query response. */
 export type ActionSearchRaw = {
+  /** In formatversion 2 the search module joins all its warnings with line breaks. */
+  warnings?: { search?: { warnings?: string } };
   query?: {
     searchinfo?: {
       totalhits?: number;
@@ -316,10 +318,11 @@ export type ActionGeoSearchRaw = {
   error?: ActionApiErrorRaw;
 };
 
-/** Action API title-resolution response (`action=query&titles=…&redirects=true`, formatversion=2). */
+/** Action API title resolution, with script conversion preceding any redirects. */
 export type ActionTitleResolveRaw = {
   query?: {
     normalized?: Array<{ from?: string; to?: string }>;
+    converted?: Array<{ from?: string; to?: string }>;
     redirects?: ActionRedirectRaw[];
     interwiki?: ActionInterwikiRaw[];
     pages?: Array<

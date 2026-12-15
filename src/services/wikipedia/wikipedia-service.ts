@@ -11,6 +11,7 @@ import {
   McpError,
   notFound,
   serviceUnavailable,
+  timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
@@ -196,6 +197,13 @@ const HIDDEN_BY_STYLE = /(?<=\s)style\s*=\s*"[^"]*display\s*:\s*none/i;
  */
 const isEditLinks = hasClass('navbar', 'wikidata-link');
 
+/** Module:Chart positions bars and pie slices visually. The legend and axes alone lose their meaning. */
+const isChart = hasClass('chart');
+
+/** Match a declaration, not a property such as backface-visibility. */
+const HIDDEN_VISIBILITY =
+  /(?<=\s)style\s*=\s*"(?:[^"]*;)?\s*visibility\s*:\s*hidden\s*(?:!important\s*)?[;"]/i;
+
 /**
  * Elements dropped whole from parser HTML, keyed by tag name. Each value tests the element's own
  * open tag, so a rule reaches only the elements carrying the artifact it is written for.
@@ -213,9 +221,6 @@ const isEditLinks = hasClass('navbar', 'wikidata-link');
  * so {@link isFurniture} does not reach it. `div.infobox-caption` is an infobox image's or map's
  * caption, which a rendered infobox would otherwise print as a stray line between the title and the
  * first field — dropped for the same reason `figure` is: it describes a picture the text cannot carry.
- * `div.chart` is `Module:Chart`'s bar or pie chart (`{{Bar chart}}`, `{{Pie chart}}`), drawn from
- * absolutely positioned boxes whose values live only in `title` attributes, so as text it leaves
- * stray axis numbers and a colour legend for bars that are gone — a picture, for the same reason.
  * `span.cs1-maint` and `span.cs1-hidden-error` are Citation Style 1's editor-facing messages
  * ("{{cite book}}: CS1 maint: ignored ISBN errors"), which the page hides through TemplateStyles CSS
  * rather than an inline style, so {@link HIDDEN_BY_STYLE} never sees them. `span.cs1-visible-error`
@@ -242,7 +247,7 @@ const DROP_RULES: ReadonlyMap<string, (openTag: string) => boolean> = new Map<
     (openTag) =>
       !isClade(openTag) && !isLayoutTable(openTag) && dataTableKind(openTag) === undefined,
   ],
-  ['div', hasClass('spoken-wikipedia', 'infobox-caption', 'preview-warning', 'chart')],
+  ['div', hasClass('spoken-wikipedia', 'infobox-caption', 'preview-warning')],
   ['sup', hasClass('reference')],
   ['ol', hasClass('references')],
   ['span', hasClass('mw-ext-cite-error', 'cs1-maint', 'cs1-hidden-error')],
@@ -376,7 +381,7 @@ function isDropped(openTag: string, tagName: string, insideDataTable: boolean): 
  * walked with `insideDataTable` set: hidden elements, furniture, and footnote markers still go from
  * its cells, but a table nested in a cell stays, to be flattened into that cell's text.
  */
-function dropElements(html: string, insideDataTable = false): string {
+function dropElements(html: string, insideDataTable = false, hiddenUntil = 0): string {
   const openTag = new RegExp(OPEN_TAG.source, 'gi');
   const tagged = html.slice(0, html.lastIndexOf('>') + 1);
   let kept = '';
@@ -386,12 +391,22 @@ function dropElements(html: string, insideDataTable = false): string {
     if (VOID_TAGS.has(tagName)) continue;
     const bodyStart = open.index + open[0].length;
 
+    // Suppress chart markers without dropping structural tags that existing table cursors count.
+    if (open.index >= hiddenUntil && HIDDEN_VISIBILITY.test(open[0])) {
+      hiddenUntil = elementEnd(html, tagName, bodyStart);
+    }
     if (isDropped(open[0], tagName, insideDataTable)) {
       kept += html.slice(cursor, open.index);
       cursor = elementEnd(html, tagName, bodyStart);
+    } else if (tagName === 'div' && isChart(open[0])) {
+      kept += html.slice(cursor, open.index);
+      if (open.index >= hiddenUntil) kept += '<div>[chart omitted]</div>';
+      cursor = elementEnd(html, tagName, bodyStart);
     } else if (tagName === 'table' && !insideDataTable && dataTableKind(open[0])) {
       const end = elementEnd(html, tagName, bodyStart);
-      kept += html.slice(cursor, bodyStart) + dropElements(html.slice(bodyStart, end), true);
+      kept +=
+        html.slice(cursor, bodyStart) +
+        dropElements(html.slice(bodyStart, end), true, hiddenUntil - bodyStart);
       cursor = end;
     } else {
       continue;
@@ -556,18 +571,47 @@ export const PAGE_MAX_LIMIT = 500;
  * every page and is never compared with it, so a walk may change its page size, and any positive
  * integer redeems — a cursor recording the former 40,000-byte page budget included.
  */
-const CursorLimitSchema = z.number().int().positive();
+const cursorPosition = {
+  limit: z.number().int().positive(),
+  offset: z.number().int().positive(),
+  title: z.string(),
+  language: z.string(),
+  revisionId: z.number().int().positive(),
+  // Null records a direct read. A legacy cursor carries no redirect history.
+  redirect: z
+    .strictObject({
+      redirected_from: z.string().refine((value) => !isBlankTitle(value)),
+      redirect_section: z
+        .string()
+        .refine((value) => !isBlankTitle(value))
+        .exactOptional(),
+    })
+    .nullable()
+    .exactOptional(),
+};
+
+/** Preserve the upstream spelling, which may differ from the caller's after title conversion. */
+function cursorRedirect(
+  redirect: RedirectInfo | undefined,
+  continuation?: ReferencesCursor | TableCursor,
+) {
+  if (continuation)
+    return continuation.redirect === undefined ? {} : { redirect: continuation.redirect };
+  if (!redirect?.redirected_from) return { redirect: null };
+  return {
+    redirect: {
+      redirected_from: redirect.redirected_from,
+      ...(redirect.redirect_section && { redirect_section: redirect.redirect_section }),
+    },
+  };
+}
 
 /** Revision and row position bound to the exact selected-table request. */
 const TableCursorSchema = z.strictObject({
   kind: z.literal('wikipedia_table_v1'),
-  offset: z.number().int().positive(),
-  limit: CursorLimitSchema,
-  title: z.string(),
-  language: z.string(),
+  ...cursorPosition,
   sectionIndex: z.number().int().nonnegative(),
   tableIndex: z.number().int().positive(),
-  revisionId: z.number().int().positive(),
 });
 
 type TableCursor = z.infer<typeof TableCursorSchema>;
@@ -652,11 +696,7 @@ export function articleTableRead(
 /** Revision and entry position bound to the exact references request. */
 const ReferencesCursorSchema = z.strictObject({
   kind: z.literal('wikipedia_references_v1'),
-  offset: z.number().int().positive(),
-  limit: CursorLimitSchema,
-  title: z.string(),
-  language: z.string(),
-  revisionId: z.number().int().positive(),
+  ...cursorPosition,
 });
 
 /** A validated references continuation: the pinned revision and the first entry of the next page. */
@@ -697,17 +737,19 @@ export function referencesContinuation(
 export function referencesCursor(
   title: string,
   language: string,
-  revisionId: number,
+  result: { revisionId: number; redirect?: RedirectInfo },
   offset: number,
   limit: number,
+  continuation?: ReferencesCursor,
 ): string {
   return encodeCursor({
     kind: 'wikipedia_references_v1',
     title,
     language,
-    revisionId,
+    revisionId: result.revisionId,
     offset,
     limit,
+    ...cursorRedirect(result.redirect, continuation),
   } satisfies ReferencesCursor);
 }
 
@@ -864,103 +906,85 @@ function tableGrid(rows: readonly TableCell[][]): string[][] {
   return grid.map((line) => Array.from({ length: width }, (_, i) => line[i] ?? ''));
 }
 
-/** A `wikitable` as pipe rows: the first non-empty row, a delimiter row, then the rest. */
-function gridLines(rows: readonly TableCell[][]): string {
-  const [head, ...body] = tableGrid(rows).filter((line) => line.some(Boolean));
-  if (!head) return '';
-  return [
-    tableRow(head),
-    tableDelimiterRow(head.length),
-    ...body.map((line) => tableRow(line)),
-  ].join('\n');
-}
-
-/**
- * An infobox as one line per row: `label: value` where a header cell labels the data beside it, the
- * text alone for a title, section header, or full-width value. A label that ends in its own colon, as
- * Spanish taxoboxes write `Reino:`, loses it, so the line reads `Reino: Animalia`, not `Reino::`.
- */
-function infoboxLines(rows: readonly TableCell[][]): string {
-  return rows
-    .map((row) => {
-      const [label, ...values] = row;
-      if (label?.header && values.length > 0 && values.every((cell) => !cell.header)) {
-        const labelText = cellLine(label).replace(/\s*:$/, '');
-        const valueText = values.map(cellLine).filter(Boolean).join('; ');
-        return labelText && valueText ? `${labelText}: ${valueText}` : labelText || valueText;
-      }
-      return row.map(cellLine).filter(Boolean).join('; ');
-    })
-    .filter(Boolean)
-    .join('\n');
+/** A header beside data labels the row. Spanish taxoboxes already include the colon in labels. */
+function infoboxLine(row: readonly TableCell[]): string {
+  const [label, ...values] = row;
+  if (label?.header && values.length > 0 && values.every((cell) => !cell.header)) {
+    const labelText = cellLine(label).replace(/\s*:$/, '');
+    const valueText = values.map(cellLine).filter(Boolean).join('; ');
+    return labelText && valueText ? `${labelText}: ${valueText}` : labelText || valueText;
+  }
+  return row.map(cellLine).filter(Boolean).join('; ');
 }
 
 type TableRenderer = (kind: 'grid' | 'infobox', body: string, index: number) => string;
 
 /**
- * Render one data table from its body, caption first. A table whose rendering exceeds
- * {@link DATA_TABLE_MAX_BYTES} is replaced by a one-line omission marker naming its section-local
- * selector, or pointing the caller to `section_index` when rendering a whole article where an
- * article-wide ordinal would not match any section's `table_index`.
+ * Cursors address source rows so existing cursors still work. Count only rows with text after
+ * expanding spans, before adding pipes. Inline reads take every visible row through the same path.
  */
+function pageTable(kind: 'grid' | 'infobox', body: string, offset = 0, limit = Infinity) {
+  const { caption, rows } = parseTable(body);
+  if (offset > 0 && offset >= rows.length) {
+    throw validationError('The table cursor row offset is past the end of the pinned table.', {
+      reason: 'invalid_cursor',
+    });
+  }
+
+  const grid = kind === 'grid' ? tableGrid(rows) : undefined;
+  const lines: string[] = [];
+  let header = '';
+  let rowOffset = 0;
+  let rowsReturned = 0;
+  let total = 0;
+  let nextOffset: number | undefined;
+  for (const [index, row] of rows.entries()) {
+    const line = grid?.[index] ?? infoboxLine(row);
+    if (typeof line === 'string') {
+      if (!line) continue;
+    } else {
+      if (!line.some(Boolean)) continue;
+      if (total === 0) header = `${tableRow(line)}\n${tableDelimiterRow(line.length)}`;
+    }
+    total++;
+    if (index < offset) rowOffset++;
+    else if (rowsReturned < limit) {
+      if (!rowsReturned && header) lines.push(header);
+      if (typeof line === 'string') lines.push(line);
+      else if (total > 1) lines.push(tableRow(line));
+      rowsReturned++;
+    } else nextOffset ??= index;
+  }
+  return {
+    caption: offset === 0 ? cellText(caption, ' ') : '',
+    table: lines.join('\n'),
+    rowOffset,
+    rowsReturned,
+    total,
+    nextOffset,
+  };
+}
+
+/** Keep a caption even when the table is empty or too large to show inline. */
+function tableContent(kind: 'grid' | 'infobox', caption: string, table: string): string {
+  return [caption, table].filter(Boolean).join(kind === 'infobox' ? '\n' : '\n\n');
+}
+
+/** An article-wide ordinal would not match the section-local selector a table read needs. */
 function renderTable(
   kind: 'grid' | 'infobox',
   body: string,
   index: number,
   omitOrdinal = false,
 ): string {
-  const { caption, rows } = parseTable(body);
-  const rendered = kind === 'infobox' ? infoboxLines(rows) : gridLines(rows);
-  const table =
-    new TextEncoder().encode(rendered).length > DATA_TABLE_MAX_BYTES
+  const { caption, table, total } = pageTable(kind, body);
+  const rendered =
+    new TextEncoder().encode(table).length > DATA_TABLE_MAX_BYTES
       ? omitOrdinal
-        ? `[table omitted: ${rows.length} rows — call with section_index to read]`
-        : `[table omitted: ${rows.length} rows (table ${index})]`
-      : rendered;
-  return [cellText(caption, ' '), table].filter(Boolean).join(kind === 'infobox' ? '\n' : '\n\n');
-}
-
-/**
- * One page of a selected table: `limit` whole rows from `offset`, the header row counted as row 0, so
- * the first page holds the header and `limit - 1` data rows. The caption heads the first page only.
- * Every later grid page repeats the header row and its delimiter above its rows, uncounted, so each
- * page reads as a table on its own; an infobox has no header row, and a later infobox page is its
- * `label: value` lines alone.
- */
-function pageTable(
-  kind: 'grid' | 'infobox',
-  body: string,
-  offset: number,
-  limit: number,
-): { content: string; nextOffset: number; total: number } {
-  const parsed = parseTable(body);
-  const caption = cellText(parsed.caption, ' ');
-  const grid = kind === 'grid' ? tableGrid(parsed.rows) : undefined;
-  const rows = grid
-    ? grid.some((row) => row.some(Boolean))
-      ? grid.map((row) => tableRow(row))
-      : []
-    : parsed.rows.map((row) => infoboxLines([row]));
-  if (offset > 0 && offset >= rows.length) {
-    throw validationError('The table cursor row offset is past the end of the pinned table.', {
-      reason: 'invalid_cursor',
-    });
-  }
-  if (!rows.length) return { content: caption, nextOffset: 0, total: 0 };
-  const nextOffset = Math.min(offset + limit, rows.length);
-  const lines = grid
-    ? [
-        rows[0] as string,
-        tableDelimiterRow(grid[0]?.length ?? 0),
-        ...rows.slice(Math.max(offset, 1), nextOffset),
-      ]
-    : rows.slice(offset, nextOffset);
-  const table = lines.join('\n');
-  return {
-    content: offset === 0 && caption ? `${caption}${grid ? '\n\n' : '\n'}${table}` : table,
-    nextOffset,
-    total: rows.length,
-  };
+        ? `[table omitted: ${total} rows — call with section_index to read]`
+        : `[table omitted: ${total} rows (table ${index})]`
+      : table;
+  return tableContent(kind, caption, rendered);
 }
 
 /**
@@ -2177,8 +2201,8 @@ const EDITION_INDEX_RETRY_AFTER_FAILURE_MS = 60_000;
 /** Storage key for the cached index. The framework key validator rejects `:` separators. */
 const EDITION_INDEX_STORAGE_KEY = 'wikipedia/edition-index';
 
-/** Host the sitematrix is always read from — the endpoint is replicated across every edition. */
-const SITEMATRIX_HOST = 'https://en.wikipedia.org';
+/** English Wikipedia serves the shared sitematrix and has no script converter. */
+const ENGLISH_WIKIPEDIA = 'https://en.wikipedia.org';
 
 /**
  * Upstream ceiling for `list=geosearch`'s `gslimit`, per `action=paraminfo`. The module's
@@ -2260,9 +2284,7 @@ export function redirectInfo(
  * followed, or nothing, because the lookup failed or answered for another page.
  */
 type SummaryRedirect =
-  | { kind: 'none' }
-  | { kind: 'followed'; info: RedirectInfo }
-  | { kind: 'unchecked' };
+  { kind: 'none' } | { kind: 'followed'; info: RedirectInfo } | { kind: 'unchecked' };
 
 /**
  * MediaWiki's title whitespace, which a page title folds in runs to one space. Narrower than `\s`
@@ -2814,6 +2836,15 @@ const PagePropsLookupSchema = z.object({
     .optional(),
 });
 
+/** A missing properties object does not establish that a page is unflagged. */
+const RevisionPropsLookupSchema = z.object({
+  error: z.never().optional(),
+  parse: z.object({
+    revid: z.number().int().positive(),
+    properties: z.object({ disambiguation: z.string().optional() }),
+  }),
+});
+
 /**
  * The summary pre-check's `action=query&titles=…` response: the flags {@link nameablePageEntry}
  * reads, parsed rather than cast, so a body of any other shape leaves the title to REST.
@@ -2854,8 +2885,7 @@ export type ScriptVariant = string & { readonly __brand: 'ScriptVariant' };
  * named none), or every code the edition accepts — none at all on an edition without a converter.
  */
 export type VariantResolution =
-  | { ok: true; variant?: ScriptVariant }
-  | { ok: false; variants: readonly string[] };
+  { ok: true; variant?: ScriptVariant } | { ok: false; variants: readonly string[] };
 
 /**
  * How long an edition's variant list is trusted, in seconds, counted from its fetch. The list comes
@@ -3034,8 +3064,10 @@ export class WikipediaService {
   }
 
   /**
-   * GET from the Action API (`/w/api.php`). `options` narrows the per-attempt timeout and retry
-   * count for a best-effort call; omitted, the request gets the defaults every other call uses.
+   * MediaWiki converts query titles before following redirects. Parse has no equivalent flag:
+   * only on missingtitle, ask for the stored spelling without following redirects, then parse
+   * that spelling once so a converted alias still appears in the redirect chain. All three
+   * requests share the original deadline, including a best-effort TOC's shorter budget.
    */
   async actionGet<T>(
     language: string,
@@ -3044,13 +3076,62 @@ export class WikipediaService {
     options: { timeoutMs?: number; maxRetries?: number } = {},
   ): Promise<T> {
     const base = await this.resolveBaseUrl(language, ctx);
-    const qs = new URLSearchParams({ format: 'json', formatversion: '2', ...params }).toString();
-    return await this.apiGet<T>(
-      `${base}/w/api.php?${qs}`,
-      'WikipediaService.actionGet',
-      'Action API',
-      ctx,
-      options,
+    const startedAt = Date.now();
+    const get = <R>(
+      fields: Record<string, string>,
+      settings: typeof options & { deadlineMs?: number } = options,
+    ) => {
+      const qs = new URLSearchParams({ format: 'json', formatversion: '2', ...fields });
+      if (fields.action === 'query' && fields.titles !== undefined) qs.set('converttitles', 'true');
+      return this.apiGet<R>(
+        `${base}/w/api.php?${qs}`,
+        'WikipediaService.actionGet',
+        'Action API',
+        ctx,
+        settings,
+      );
+    };
+    const body = await get<T & { error?: ActionApiErrorRaw }>(params);
+    // A custom host may convert titles even when the caller passes language=en.
+    if (
+      params.action !== 'parse' ||
+      !params.page ||
+      params.oldid !== undefined ||
+      body.error?.code !== 'missingtitle' ||
+      base === ENGLISH_WIKIPEDIA
+    ) {
+      return body;
+    }
+
+    const budgetMs =
+      options.maxRetries === 0 && options.timeoutMs ? options.timeoutMs : REQUEST_DEADLINE_MS;
+    const remainingMs = () => {
+      ctx.signal?.throwIfAborted();
+      const left = startedAt + budgetMs - Date.now();
+      if (left <= 0) throw timeout('Wikipedia title conversion exceeded the parse deadline.');
+      return left;
+    };
+    const unavailable = 'Wikipedia could not resolve the title spelling. Retry the request.';
+    // A transport 404 names the endpoint. Only MediaWiki can establish a missing page.
+    const conversionFailure = (cause: unknown): never => {
+      if (cause instanceof McpError && cause.code === JsonRpcErrorCode.NotFound) {
+        throw serviceUnavailable(unavailable, undefined, { cause });
+      }
+      throw cause;
+    };
+    const lookup = await get<ActionTitleResolveRaw>(
+      { action: 'query', titles: params.page },
+      { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0, deadlineMs: remainingMs() },
+    ).catch(conversionFailure);
+    if (lookup.error) throw actionApiError(lookup.error, language, params.page);
+    const spelling = lookup.query?.converted?.[0]?.to;
+    if (typeof spelling !== 'string' || !spelling) {
+      if (nameablePageEntry(params.page, lookup.query)?.missing === true) return body;
+      throw serviceUnavailable(unavailable);
+    }
+    if (spelling === params.page) return body;
+    return get<T>({ ...params, page: spelling }, { ...options, deadlineMs: remainingMs() }).catch(
+      conversionFailure,
     );
   }
 
@@ -3077,7 +3158,7 @@ export class WikipediaService {
       smlangprop: 'code|site',
     }).toString();
     const raw = await this.apiGet<SiteMatrixRaw>(
-      `${SITEMATRIX_HOST}/w/api.php?${qs}`,
+      `${ENGLISH_WIKIPEDIA}/w/api.php?${qs}`,
       'WikipediaService.fetchEditionIndex',
       'sitematrix API',
       ctx,
@@ -3390,11 +3471,13 @@ export class WikipediaService {
     longitude: number | undefined;
     url: string | undefined;
     revisionId: string | undefined;
+    revisionUrl?: string;
     lastModified: string | undefined;
     redirect: SummaryRedirect;
   }> {
     if (title.includes(':')) await this.refuseUnnameableTitle(title, language, ctx);
 
+    const origin = await this.resolveBaseUrl(language, ctx);
     const encodedTitle = encodeURIComponent(title.replace(/ /g, '_'));
     // Match 404 by error code (reliable) rather than message text (fragile).
     const remapRestError = (err: unknown): unknown =>
@@ -3494,10 +3577,7 @@ export class WikipediaService {
     const { lat, lon } = raw.coordinates ?? {};
     const geotagged = typeof lat === 'number' && typeof lon === 'number';
     const pageUrl = raw.content_urls?.desktop?.page;
-    const url =
-      pageUrl && raw.title && !this.baseUrl
-        ? articleUrl(await this.resolveBaseUrl(language, ctx), raw.title)
-        : pageUrl;
+    const url = pageUrl && (this.composeArticleUrl(origin, raw.title) ?? pageUrl);
     const redirect: SummaryRedirect =
       raw.title === undefined || resolvesWithoutRedirect(title, raw.title)
         ? { kind: 'none' }
@@ -3515,6 +3595,7 @@ export class WikipediaService {
       longitude: geotagged ? lon : undefined,
       url,
       revisionId: raw.revision,
+      ...this.revisionLink(origin, raw.revision),
       lastModified: raw.timestamp,
       redirect,
     };
@@ -3561,11 +3642,11 @@ export class WikipediaService {
   }
 
   /**
-   * How the REST summary for `title` reached `resolvedTitle`, read from one {@link getArticleToc}
+   * How the REST summary for `title` reached `resolvedTitle`, read from a {@link getArticleToc}
    * request, which carries the redirect chain and the anchors that index a section target together.
    *
-   * The summary has already answered, so the lookup runs under that helper's own bound — one
-   * {@link PAGE_META_TIMEOUT_MS} attempt, no retries — and no upstream failure fails the summary:
+   * The lookup shares one {@link PAGE_META_TIMEOUT_MS} budget across title conversion and
+   * parsing, without retries. No upstream failure fails the summary:
    * {@link getArticleToc} returns `undefined` for every one, and that, a body without the summary's
    * fields, or an answer for a page other than `resolvedTitle` is `unchecked`. The caller's
    * cancellation and this server's own failures propagate.
@@ -3616,6 +3697,7 @@ export class WikipediaService {
     totalResults: number;
     nextOffset: number | undefined;
     suggestion?: string;
+    searchWarning?: string;
     metaUnavailableCount: number;
   }> {
     const raw = await this.actionGet<ActionSearchRaw>(
@@ -3654,6 +3736,7 @@ export class WikipediaService {
           )
         : { meta: new Map<number, PageMeta>(), unavailable: 0 };
     const suggestion = raw.query?.searchinfo?.suggestion;
+    const searchWarning = raw.warnings?.search?.warnings;
 
     return {
       // Merged by pageid: the lookup answers in pageid order, and the search ranking must survive.
@@ -3661,6 +3744,7 @@ export class WikipediaService {
       totalResults: raw.query?.searchinfo?.totalhits ?? results.length,
       nextOffset: raw.continue?.sroffset,
       ...(suggestion && { suggestion }),
+      ...(typeof searchWarning === 'string' && searchWarning && { searchWarning }),
       metaUnavailableCount: unavailable,
     };
   }
@@ -3751,17 +3835,15 @@ export class WikipediaService {
     return { meta, unavailable };
   }
 
-  /**
-   * Compose the canonical article URL from a resolved title, omitting it under a base-URL override
-   * whose article path cannot be assumed.
-   */
-  private async composeArticleUrl(
-    language: string,
-    resolvedTitle: string | undefined,
-    ctx: ServiceContext,
-  ): Promise<string | undefined> {
-    if (!resolvedTitle || this.baseUrl) return undefined;
-    return articleUrl(await this.resolveBaseUrl(language, ctx), resolvedTitle);
+  /** Only a resolved title on a host with a known article path establishes a canonical URL. */
+  private composeArticleUrl(origin: string, title: string | undefined): string | undefined {
+    return title && !this.baseUrl ? articleUrl(origin, title) : undefined;
+  }
+
+  /** A fixed host may serve MediaWiki at a different path, even when the ID is known. */
+  private revisionLink(origin: string, id: string | number | undefined): { revisionUrl?: string } {
+    if (this.baseUrl || !id) return {};
+    return { revisionUrl: `${origin}/w/index.php?oldid=${encodeURIComponent(id)}` };
   }
 
   /**
@@ -3780,14 +3862,10 @@ export class WikipediaService {
     language: string,
     ctx: ServiceContext,
     toc?: ActionSectionsRaw['parse'],
-    hasCursor = false,
   ): Promise<{ redirect?: RedirectInfo; redirects?: ActionRedirectRaw[] }> {
     if (parse.title !== undefined && resolvesWithoutRedirect(requestedTitle, parse.title)) {
       return {};
     }
-    const retryHint = hasCursor
-      ? EXPLICIT_REVISION_WITH_CURSOR_RETRY_HINT
-      : EXPLICIT_REVISION_RETRY_HINT;
     if (typeof parse.pageid !== 'number') {
       throw serviceUnavailable(
         `Revision ${revisionId} ownership could not be verified because the parse response omitted pageid.`,
@@ -3795,7 +3873,7 @@ export class WikipediaService {
           reason: 'revision_unavailable',
           retryable: true,
           revisionId,
-          recovery: { hint: retryHint },
+          recovery: { hint: EXPLICIT_REVISION_RETRY_HINT },
         },
       );
     }
@@ -3816,7 +3894,7 @@ export class WikipediaService {
           reason: 'revision_unavailable',
           retryable: true,
           revisionId,
-          recovery: { hint: retryHint },
+          recovery: { hint: EXPLICIT_REVISION_RETRY_HINT },
         },
       );
     }
@@ -3862,6 +3940,7 @@ export class WikipediaService {
     pageid: number | undefined;
     content: string;
     revisionId: string | undefined;
+    revisionUrl?: string;
     lastModified: string | undefined;
     url: string | undefined;
     disambiguation: boolean;
@@ -3869,6 +3948,7 @@ export class WikipediaService {
     redirects?: ActionRedirectRaw[];
     toc?: ActionSectionsRaw['parse'];
   }> {
+    const origin = await this.resolveBaseUrl(language, ctx);
     if (revisionId !== undefined) {
       const raw = await this.actionGet<ActionParseTextRaw>(
         language,
@@ -3906,8 +3986,9 @@ export class WikipediaService {
         pageid: raw.parse.pageid,
         content,
         revisionId: String(raw.parse.revid),
+        ...this.revisionLink(origin, raw.parse.revid),
         lastModified: undefined,
-        url: await this.composeArticleUrl(language, resolvedTitle, ctx),
+        url: this.composeArticleUrl(origin, resolvedTitle),
         disambiguation: raw.parse.properties?.disambiguation !== undefined,
         ...(ownership.redirect && { redirect: ownership.redirect }),
         ...(ownership.redirects && { redirects: ownership.redirects }),
@@ -3953,6 +4034,7 @@ export class WikipediaService {
       pageid: page.pageid,
       content,
       revisionId: revision?.revid?.toString(),
+      ...this.revisionLink(origin, revision?.revid),
       lastModified: revision?.timestamp,
       url: page.fullurl,
       disambiguation: page.pageprops?.disambiguation !== undefined,
@@ -3981,9 +4063,8 @@ export class WikipediaService {
    * which would cost a second request. Under a single-instance override the host's article path is
    * unknown, so `url` is omitted rather than guessed.
    *
-   * A section parse carries no page properties, so current reads send {@link lookupDisambiguation}
-   * beside the parse rather than after it. Historical reads (`revisionId` set) skip that lookup so
-   * current page properties are never attributed to an earlier revision.
+   * A section parse can miss page properties. Run {@link lookupDisambiguation} beside it,
+   * pinning both requests to the same revision on historical reads and table continuations.
    *
    * A {@link ScriptVariant} rides the parse — an `oldid` parse too — and not the text-free
    * page-property lookup.
@@ -4002,16 +4083,18 @@ export class WikipediaService {
     sectionTitle: string;
     content: string;
     revisionId: string | undefined;
+    revisionUrl?: string;
     url: string | undefined;
     redirect?: RedirectInfo;
     tablePage?: TablePage;
-    /** Whether the page is a disambiguation page; `undefined` when unavailable or skipped for historical reads. */
+    /** Whether the page is a disambiguation page, or `undefined` when unavailable. */
     disambiguation: boolean | undefined;
   }> {
     const isExplicitRevision = revisionId !== undefined;
     const hasCursor = tableRead?.continuation !== undefined;
     const isCursorOnly = !isExplicitRevision && hasCursor;
     const oldid = revisionId ?? tableRead?.continuation?.revisionId;
+    const origin = await this.resolveBaseUrl(language, ctx);
 
     const stopLookup = new AbortController();
     let raw: ActionParseTextRaw;
@@ -4062,33 +4145,18 @@ export class WikipediaService {
         throw actionApiError(body.error, language, title);
       });
 
-      if (isExplicitRevision) {
-        raw = await parsePromise;
-        disambiguation = undefined;
-      } else {
-        [raw, disambiguation] = await Promise.all([
-          parsePromise,
-          this.lookupDisambiguation(title, language, ctx, stopLookup.signal),
-        ]);
-      }
+      [raw, disambiguation] = await Promise.all([
+        parsePromise,
+        this.lookupDisambiguation(title, language, ctx, stopLookup.signal, oldid),
+      ]);
     } finally {
       stopLookup.abort();
     }
 
-    let ownership: { redirect?: RedirectInfo } | undefined;
     if (isExplicitRevision) {
       if (raw.parse?.revid !== revisionId || typeof raw.parse.text !== 'string') {
         throw explicitRevisionUnverifiedError(revisionId, hasCursor);
       }
-      ownership = await this.verifyRevisionOwnership(
-        raw.parse,
-        title,
-        revisionId,
-        language,
-        ctx,
-        undefined,
-        hasCursor,
-      );
     } else if (
       tableRead &&
       (!raw.parse?.revid ||
@@ -4104,6 +4172,14 @@ export class WikipediaService {
         },
       );
     }
+    const redirect = await this.readRedirect(
+      raw.parse,
+      tableRead?.continuation,
+      title,
+      language,
+      ctx,
+      revisionId,
+    );
     let selected: { kind: 'grid' | 'infobox'; body: string } | undefined;
     let tableCount = 0;
     const sectionContent = tableRead
@@ -4123,15 +4199,15 @@ export class WikipediaService {
         );
       const offset = tableRead.continuation?.offset ?? 0;
       const page = pageTable(selected.kind, selected.body, offset, tableRead.limit);
-      content = page.content;
+      content = tableContent(selected.kind, page.caption, page.table);
       tablePage = {
         table_index: tableRead.index,
         table_count: tableCount,
         table_rows: page.total,
-        row_offset: offset,
-        rows_returned: page.nextOffset - offset,
+        row_offset: page.rowOffset,
+        rows_returned: page.rowsReturned,
         table_continued: offset > 0,
-        ...(page.nextOffset < page.total && {
+        ...(page.nextOffset !== undefined && {
           next_cursor: encodeCursor({
             kind: 'wikipedia_table_v1',
             title,
@@ -4141,6 +4217,7 @@ export class WikipediaService {
             revisionId: raw.parse?.revid,
             offset: page.nextOffset,
             limit: tableRead.limit,
+            ...cursorRedirect(redirect, tableRead.continuation),
           }),
         }),
       };
@@ -4157,9 +4234,6 @@ export class WikipediaService {
         : ([...sectionContent.matchAll(HEADING_LINE)][0]?.[2] ?? `Section ${sectionIndex}`);
 
     const resolvedTitle = raw.parse?.title;
-    const redirect =
-      ownership?.redirect ??
-      (raw.parse?.redirects?.length ? redirectInfo(raw.parse.redirects) : undefined);
     return {
       title: resolvedTitle ?? title,
       pageid: raw.parse?.pageid,
@@ -4167,9 +4241,10 @@ export class WikipediaService {
       content,
       ...(tablePage && { tablePage }),
       revisionId: raw.parse?.revid?.toString(),
+      ...this.revisionLink(origin, raw.parse?.revid),
       ...(redirect && { redirect }),
       // Only the title MediaWiki resolved names the article's URL — the caller's input may be an alias.
-      url: await this.composeArticleUrl(language, resolvedTitle, ctx),
+      url: this.composeArticleUrl(origin, resolvedTitle),
       disambiguation,
     };
   }
@@ -4179,8 +4254,8 @@ export class WikipediaService {
    * `undefined` when the lookup was unavailable.
    *
    * A `section=N` parse cannot answer it — the property comes from a template at the foot of the
-   * page, which only a whole-page parse or the stored page props see — so this asks the stored page
-   * props for the same title, redirects followed as the parse follows them. One attempt under
+   * page, which only a whole-page parse or the stored page props see. Pinned reads parse those
+   * properties at the same oldid. Current reads follow redirects by title. One attempt under
    * {@link PAGE_META_TIMEOUT_MS} and no retries; an upstream failure of any shape (a status, a
    * timeout, an HTML or malformed body, an error envelope, a page reported missing) returns
    * `undefined`, so the read never fails on the lookup or waits past that budget for it. A caller
@@ -4191,6 +4266,7 @@ export class WikipediaService {
     language: string,
     ctx: ServiceContext,
     stop: AbortSignal,
+    oldid?: number,
   ): Promise<boolean | undefined> {
     const degrade = (detail: string): undefined => {
       logger.warning(
@@ -4204,13 +4280,15 @@ export class WikipediaService {
     try {
       body = await this.actionGet<unknown>(
         language,
-        {
-          action: 'query',
-          titles: title,
-          prop: 'pageprops',
-          ppprop: 'disambiguation',
-          redirects: 'true',
-        },
+        oldid !== undefined
+          ? { action: 'parse', oldid: String(oldid), prop: 'properties|revid' }
+          : {
+              action: 'query',
+              titles: title,
+              prop: 'pageprops',
+              ppprop: 'disambiguation',
+              redirects: 'true',
+            },
         { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, stop]) : stop },
         { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
       );
@@ -4220,6 +4298,13 @@ export class WikipediaService {
       // apiGet reports every upstream failure, a body that is not JSON included, as an McpError.
       if (err instanceof McpError) return degrade(err.message);
       throw err;
+    }
+
+    if (oldid !== undefined) {
+      const pinned = RevisionPropsLookupSchema.safeParse(body);
+      if (!pinned.success || pinned.data.parse.revid !== oldid)
+        return degrade('The lookup did not return properties for the requested revision.');
+      return Object.hasOwn(pinned.data.parse.properties, 'disambiguation');
     }
 
     const parsed = PagePropsLookupSchema.safeParse(body);
@@ -4255,6 +4340,7 @@ export class WikipediaService {
     title: string;
     pageid: number | undefined;
     revisionId: number;
+    revisionUrl?: string;
     url: string | undefined;
     redirect?: RedirectInfo;
     references: ReferenceEntry[];
@@ -4264,6 +4350,7 @@ export class WikipediaService {
     const hasCursor = continuation !== undefined;
     const isCursorOnly = !isExplicitRevision && hasCursor;
     const oldid = revisionId ?? continuation?.revisionId;
+    const origin = await this.resolveBaseUrl(language, ctx);
 
     const raw = await this.actionGet<ActionParseTextRaw>(
       language,
@@ -4290,20 +4377,10 @@ export class WikipediaService {
 
     const resolvedRevId = raw.parse?.revid;
     const html = raw.parse?.text;
-    let ownership: { redirect?: RedirectInfo } | undefined;
     if (isExplicitRevision) {
       if (resolvedRevId !== revisionId || typeof html !== 'string' || !raw.parse) {
         throw explicitRevisionUnverifiedError(revisionId, hasCursor);
       }
-      ownership = await this.verifyRevisionOwnership(
-        raw.parse,
-        title,
-        revisionId,
-        language,
-        ctx,
-        undefined,
-        hasCursor,
-      );
     } else if (
       !resolvedRevId ||
       typeof html !== 'string' ||
@@ -4318,6 +4395,14 @@ export class WikipediaService {
       );
     }
 
+    const redirect = await this.readRedirect(
+      raw.parse,
+      continuation,
+      title,
+      language,
+      ctx,
+      revisionId,
+    );
     const { references, works } = extractReferences(html);
     if (continuation && continuation.offset >= references.length) {
       throw validationError(
@@ -4327,14 +4412,12 @@ export class WikipediaService {
     }
 
     const resolvedTitle = raw.parse?.title;
-    const redirect =
-      ownership?.redirect ??
-      (raw.parse?.redirects?.length ? redirectInfo(raw.parse.redirects) : undefined);
     return {
       title: resolvedTitle ?? title,
       pageid: raw.parse?.pageid,
       revisionId: resolvedRevId,
-      url: await this.composeArticleUrl(language, resolvedTitle, ctx),
+      ...this.revisionLink(origin, resolvedRevId),
+      url: this.composeArticleUrl(origin, resolvedTitle),
       ...(redirect && { redirect }),
       references,
       works,
@@ -4342,11 +4425,32 @@ export class WikipediaService {
   }
 
   /**
+   * On a continuation the cursor supplies display metadata only. The parse must still return the
+   * pinned revision. Repeating that ID is a consistency check, not a fresh resolution of the alias.
+   * A new historical read always verifies title ownership against MediaWiki.
+   */
+  private async readRedirect(
+    parse: ActionParseTextRaw['parse'],
+    continuation: ReferencesCursor | TableCursor | undefined,
+    title: string,
+    language: string,
+    ctx: ServiceContext,
+    revisionId?: number,
+  ): Promise<RedirectInfo | undefined> {
+    if (continuation) return continuation.redirect ?? undefined;
+    if (revisionId !== undefined && parse) {
+      const ownership = await this.verifyRevisionOwnership(parse, title, revisionId, language, ctx);
+      if (ownership.redirect) return ownership.redirect;
+    }
+    return parse?.redirects?.length ? redirectInfo(parse.redirects) : undefined;
+  }
+
+  /**
    * An article's table of contents and redirect chain from one `prop=tocdata` parse, for the reads
    * it only enriches: a full read's outline indices and redirect section, a summary's redirect.
    *
-   * Optional by contract, without the section-list fallback: one attempt under
-   * {@link PAGE_META_TIMEOUT_MS} and no retries, and every upstream failure — any status, a timeout,
+   * Optional by contract, without the section-list fallback: one {@link PAGE_META_TIMEOUT_MS}
+   * budget including title conversion, no retries. Every upstream failure — any status, a timeout,
    * a body that is not JSON, an error envelope, a body of another shape — returns `undefined`, so
    * the read it serves answers as it does without it. A caller cancellation propagates, and so does
    * a failure of this server's own.
@@ -4426,12 +4530,14 @@ export class WikipediaService {
     title: string;
     pageid: number | undefined;
     revisionId: string | undefined;
+    revisionUrl?: string;
     sections: Array<{ index: number; number: string; title: string; level: number }>;
     unindexedHeadings: number;
     categories: string[];
     disambiguation: boolean;
     redirect?: RedirectInfo;
   }> {
+    const origin = await this.resolveBaseUrl(language, ctx);
     const raw = await this.actionGet<ActionSectionsRaw>(
       language,
       // prop=tocdata replaces the deprecated prop=sections (same data, renamed/renested fields).
@@ -4488,6 +4594,7 @@ export class WikipediaService {
           title: resolvedTitle,
           pageid: raw.parse?.pageid,
           revisionId: resolvedRevisionId,
+          ...this.revisionLink(origin, resolvedRevisionId),
           sections: [],
           unindexedHeadings: 0,
           ...pageFacts,
@@ -4503,10 +4610,12 @@ export class WikipediaService {
         const i = ++idx;
         return [{ index: i, number: String(i), title: headingTitle, level }];
       });
+      const reportedId = resolvedRevisionId ?? fullArticle.revisionId;
       return {
         title: fullArticle.title,
         pageid: fullArticle.pageid,
-        revisionId: resolvedRevisionId ?? fullArticle.revisionId,
+        revisionId: reportedId,
+        ...this.revisionLink(origin, reportedId),
         sections: fallbackSections,
         unindexedHeadings: 0,
         ...pageFacts,
@@ -4533,6 +4642,7 @@ export class WikipediaService {
       title: resolvedTitle,
       pageid: raw.parse?.pageid,
       revisionId: resolvedRevisionId,
+      ...this.revisionLink(origin, resolvedRevisionId),
       sections,
       unindexedHeadings: rawSections.length - sections.length,
       ...pageFacts,
@@ -4759,17 +4869,9 @@ export class WikipediaService {
       );
     }
 
-    const resolveQs = new URLSearchParams({
-      format: 'json',
-      formatversion: '2',
-      action: 'query',
-      titles: title,
-      redirects: 'true',
-    }).toString();
-    const resolved = await this.apiGet<ActionTitleResolveRaw>(
-      `${base}/w/api.php?${resolveQs}`,
-      'WikipediaService.getPageviews.resolveTitle',
-      'Action API',
+    const resolved = await this.actionGet<ActionTitleResolveRaw>(
+      language,
+      { action: 'query', titles: title, redirects: 'true' },
       ctx,
     );
     if (resolved.error) throw actionApiError(resolved.error, language, title);
@@ -4870,19 +4972,19 @@ export class WikipediaService {
         )
       : undefined;
 
-    const { rvstart, rvend } = mapRevisionBounds(direction, range.start, range.end);
     const params: Record<string, string> = {
       action: 'query',
       titles: title,
-      prop: 'revisions|info',
+      prop: range.empty ? 'info' : 'revisions|info',
       inprop: 'url',
-      rvprop: 'ids|timestamp|user|comment|size|flags',
-      rvdir: direction,
-      rvlimit: String(appliedLimit),
       redirects: 'true',
-      ...(rvstart && { rvstart }),
-      ...(rvend && { rvend }),
-      ...(rvcontinue && { rvcontinue }),
+      ...(!range.empty && {
+        rvprop: 'ids|timestamp|user|comment|size|flags',
+        rvdir: direction,
+        rvlimit: String(appliedLimit),
+        ...mapRevisionBounds(direction, range.start, range.end),
+        ...(rvcontinue && { rvcontinue }),
+      }),
     };
 
     const raw = await this.actionGet<ActionRevisionsRaw>(language, params, ctx);

@@ -1,5 +1,5 @@
 /**
- * @fileoverview Shared `revision_id` input field and safe-integer parser for historical read tools.
+ * @fileoverview Shared historical read input and permalink output for article citations.
  * @module mcp-server/tools/utils/revision-id
  */
 
@@ -8,6 +8,14 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
 /** Matches a positive base-10 integer with no leading zeros. */
 const POSITIVE_INT_STRING = /^[1-9]\d*$/;
+
+/** Only the standard Wikipedia routing has a known permalink path. */
+export const revisionUrlOutput = z
+  .string()
+  .optional()
+  .describe(
+    'Permanent link to the reported revision_id. Absent when the revision is unknown or the server uses a fixed base URL.',
+  );
 
 /**
  * Optional `revision_id` input shared by `wikipedia_get_article`, `wikipedia_get_sections`, and

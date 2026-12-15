@@ -13,7 +13,12 @@ import {
   quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { parseRevisionId, revisionIdInputField } from '@/mcp-server/tools/utils/revision-id.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import {
+  parseRevisionId,
+  revisionIdInputField,
+  revisionUrlOutput,
+} from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -42,7 +47,7 @@ const DISAMBIGUATION_NOTICE =
 export const wikipediaGetArticle = tool('wikipedia_get_article', {
   title: 'Get Wikipedia Article',
   description:
-    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read instead of the full text. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders data tables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; a table too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. The full-article path carries no data tables or infoboxes on current reads, so read the section for those. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the current full-article path drops them, so read the section for those lists. Page furniture is omitted as well — maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Every read returns the canonical article URL and the ID of the revision it was read from, for citation; a current full read also returns that revision\'s timestamp. Redirect pages are followed automatically, and the citation fields name the target article.',
+    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read instead of the full text. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders data tables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; a table too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. Section and historical article text mark Module:Chart graphics as "[chart omitted]". Current full articles omit charts, data tables and infoboxes upstream, so read the section for those. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the current full-article path drops them, so read the section for those lists. Page furniture is omitted as well — maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Cite the reported revision_id with revision_url when available. The canonical url opens the current page. A current full read also returns the revision timestamp. Redirect pages are followed automatically, and the citation fields name the target article.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -70,7 +75,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        "Opaque next_cursor from the previous table page. Keep title, language, section_index and table_index unchanged; if revision_id is also supplied, it must match the cursor's pinned revision. The cursor carries no variant, so pass variant on every page it should convert. Empty means the first page.",
+        "Opaque next_cursor from the previous table page. It preserves the revision and original redirect. Keep title, language, section_index and table_index unchanged. If supplied, revision_id must match the cursor's revision. Pass variant on every page it should convert. Empty means the first page.",
       ),
     limit: z
       .number()
@@ -81,10 +86,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         `Rows per page of a table read (default ${PAGE_DEFAULT_LIMIT}), counted from row_offset; the header row is row 0 of the first page. Requires table_index. Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
     revision_id: revisionIdInputField,
-    language: z
-      .string()
-      .default('en')
-      .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    language: languageInput,
     variant: variantInput,
   }),
   output: z.object({
@@ -96,11 +98,13 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     table_rows: z
       .number()
       .optional()
-      .describe('Total rendered rows, including the first header row.'),
+      .describe(
+        'Total nonempty rendered rows, including the first visible wikitable row as its header.',
+      ),
     row_offset: z
       .number()
       .optional()
-      .describe('Zero-based position of the first row this page counts.'),
+      .describe('Number of nonempty rendered rows before this page.'),
     rows_returned: z
       .number()
       .optional()
@@ -178,9 +182,8 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     revision_id: z
       .string()
       .optional()
-      .describe(
-        'ID of the revision the content was read from. "https://<edition>.wikipedia.org/w/index.php?oldid=<revision_id>" is a permanent link to exactly that version.',
-      ),
+      .describe('ID of the revision the content was read from. Cite it with revision_url.'),
+    revision_url: revisionUrlOutput,
     last_modified: z
       .string()
       .optional()
@@ -381,10 +384,14 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       // `notice` is last-wins, so every condition that has something to say contributes a segment.
       const notices: string[] = [];
       if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
-      else if (result.disambiguation === undefined && revisionId === undefined)
+      else if (result.disambiguation === undefined) {
+        const pinned = revisionId ?? tableRead?.continuation?.revisionId;
         notices.push(
-          'Whether this page is a disambiguation page could not be checked because the optional page-property lookup was unavailable. Call wikipedia_get_summary to check its page_type.',
+          pinned === undefined
+            ? 'Whether this page is a disambiguation page could not be checked because the optional page-property lookup was unavailable. Call wikipedia_get_summary to check its page_type.'
+            : `Whether this page is a disambiguation page could not be checked because the optional page-property lookup was unavailable. Call wikipedia_get_sections with revision_id ${pinned} to check its page_type.`,
         );
+      }
       if (tableRead && input.limit !== undefined && input.limit > tableRead.limit)
         notices.push(
           `Requested limit ${input.limit} was clamped to ${tableRead.limit} rows per page.`,
@@ -399,12 +406,10 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         content_type: 'section',
         ...(result.disambiguation && { page_type: 'disambiguation' as const }),
         truncated: false,
-        ...(result.redirect && {
-          redirected_from: result.redirect.redirected_from,
-          redirect_section: result.redirect.redirect_section,
-        }),
+        ...result.redirect,
         ...(result.url !== undefined && { url: result.url }),
         ...(result.revisionId !== undefined && { revision_id: result.revisionId }),
+        ...(result.revisionUrl && { revision_url: result.revisionUrl }),
         language,
         ...(variant && { variant }),
       };
@@ -503,6 +508,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       }),
       ...(result.url !== undefined && { url: result.url }),
       ...(result.revisionId !== undefined && { revision_id: result.revisionId }),
+      ...(result.revisionUrl && { revision_url: result.revisionUrl }),
       ...(result.lastModified !== undefined && { last_modified: result.lastModified }),
     };
     const pageType = result.disambiguation ? { page_type: 'disambiguation' as const } : {};
@@ -584,6 +590,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       lines.push(`**Redirect section:** ${escapeMarkdown(result.redirect_section)}`);
     if (result.url) lines.push(`**URL:** ${urlLink(result.url)}`);
     if (result.revision_id) lines.push(`**Revision ID:** ${result.revision_id}`);
+    if (result.revision_url) lines.push(`**Revision URL:** ${urlLink(result.revision_url)}`);
     if (result.last_modified) lines.push(`**Last modified:** ${result.last_modified}`);
     if (result.table_index !== undefined) lines.push(`**Table index:** ${result.table_index}`);
     if (result.table_count !== undefined) lines.push(`**Table count:** ${result.table_count}`);

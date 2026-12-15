@@ -17,7 +17,7 @@ import {
   getWikipediaService,
   initWikipediaService,
 } from '@/services/wikipedia/wikipedia-service.js';
-import { parseInlineText } from '../../../helpers/commonmark.js';
+import { parseInlineText, parseTargets } from '../../../helpers/commonmark.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
 import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
@@ -965,6 +965,52 @@ describe('wikipediaGetSections — titles that name no page through the real ser
       http.restore();
     }
   });
+});
+
+describe('wikipediaGetSections — revision links', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, createInMemoryStorage(), 'test');
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { gsw: 'https://als.wikipedia.org' },
+      fetchedAt: '2026-12-15T00:00:00.000Z',
+    });
+  });
+
+  it.each([
+    [1014288, '1014288'],
+    [undefined, '1014289'],
+  ] as const)(
+    'retains the reported ID when deriving headings after parse revision %s',
+    async (revid, id) => {
+      const title = 'Westfälischer Friede';
+      const http = createFetchMock([
+        { match: /action=parse/, respond: Response.json({ parse: { title, revid } }) },
+        {
+          match: /action=query/,
+          respond: Response.json({
+            query: {
+              pages: [{ title, extract: '<h2>History</h2>', revisions: [{ revid: 1014289 }] }],
+            },
+          }),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+      const result = await runToolContract(wikipediaGetSections, { title, language: 'gsw' });
+      expect(result.structuredContent).toMatchObject({ revision_id: id, language: 'gsw' });
+      expect(http.calls.map(({ request }) => new URL(request.url).host)).toEqual([
+        'als.wikipedia.org',
+        'als.wikipedia.org',
+      ]);
+      const rendered = result.content.map((block) => ('text' in block ? block.text : '')).join('');
+      expect(rendered).toContain(`**Revision ID:** ${id}`);
+      expect(parseInlineText(rendered).join(' ')).toContain('History');
+      const href = `https://als.wikipedia.org/w/index.php?oldid=${id}`;
+      expect(result.structuredContent).toHaveProperty('revision_url', href);
+      expect(parseTargets(rendered)).toEqual([{ kind: 'link', href, text: 'als.wikipedia.org' }]);
+    },
+  );
 });
 
 describe('wikipediaGetSections — revision_id input and output (issue #100)', () => {

@@ -71,6 +71,7 @@ const mockStorage = {
 const TEST_EDITION_INDEX: EditionIndex = {
   hosts: {
     en: 'https://en.wikipedia.org',
+    es: 'https://es.wikipedia.org',
     fr: 'https://fr.wikipedia.org',
     de: 'https://de.wikipedia.org',
     ht: 'https://ht.wikipedia.org',
@@ -919,6 +920,8 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
               ? { title: NO_TOC_TITLE, pageid: 7, tocdata: { sections: [] }, categories: [] }
               : { ...pick(TOC_STORED, TOC_ZH_CN), categories: TAIWAN_CATEGORIES, properties: {} },
         });
+      case 'parse properties|revid':
+        return Response.json({ parse: { revid: TAIWAN_REVISION, properties: {} } });
       case 'parse text|revid': {
         if (page === '珍珠奶茶' || params.get('oldid') === String(BUBBLE_TEA_REVISION)) {
           return Response.json({
@@ -976,6 +979,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
   const DISAMBIGUATION_LOOKUP = {
     ...ACTION,
     action: 'query',
+    converttitles: 'true',
     titles: '台灣',
     prop: 'pageprops',
     ppprop: 'disambiguation',
@@ -984,6 +988,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
   const fullRead = (titles: string) => ({
     ...ACTION,
     action: 'query',
+    converttitles: 'true',
     titles,
     prop: 'extracts|info|revisions|pageprops',
     inprop: 'url',
@@ -1038,6 +1043,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
           request: {
             ...ACTION,
             action: 'query',
+            converttitles: 'true',
             titles: '台灣',
             prop: 'extracts',
             exintro: 'true',
@@ -1103,7 +1109,15 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
           request: { ...PARSE_TEXT, oldid: String(TAIWAN_REVISION), section: '1' },
           converts: true,
         },
-        { request: DISAMBIGUATION_LOOKUP, converts: false },
+        {
+          request: {
+            ...ACTION,
+            action: 'parse',
+            oldid: String(TAIWAN_REVISION),
+            prop: 'properties|revid',
+          },
+          converts: false,
+        },
       ],
     },
     {
@@ -1316,6 +1330,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
           longitude: 20.4568,
           url: 'https://sr.wikipedia.org/wiki/%D0%91%D0%B5%D0%BE%D0%B3%D1%80%D0%B0%D0%B4',
           revisionId: '30945112',
+          revisionUrl: 'https://sr.wikipedia.org/w/index.php?oldid=30945112',
           lastModified: '2026-11-28T10:00:00Z',
           redirect: { kind: 'none' },
         });
@@ -1788,7 +1803,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       expect(first.content).toBe('| 名称 |\n| --- |\n| 台北市 |');
       expect(storedFirst.content).toBe('| 名稱 |\n| --- |\n| 臺北市 |');
       const cursorOf = (page: typeof first) => page.tablePage?.next_cursor as string;
-      // The #85 cursor fields, and nothing naming a script.
+      // Position and redirect context, and nothing naming a script.
       expect(decodeCursor(cursorOf(first), ctx)).toEqual({
         kind: 'wikipedia_table_v1',
         title: '台灣',
@@ -1798,6 +1813,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
         revisionId: TAIWAN_REVISION,
         offset: 2,
         limit: 2,
+        redirect: { redirected_from: '台灣' },
       });
       expect(decodeCursor(cursorOf(storedFirst), ctx)).toEqual(decodeCursor(cursorOf(first), ctx));
       const { next_cursor: _c, ...firstPage } = first.tablePage ?? {};
@@ -5277,9 +5293,13 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     expect(counted).toEqual(Array.from({ length: 503 }, (_, i) => `| r${i + 1} |`));
     expect(pages.at(-1)?.tablePage?.next_cursor).toBeUndefined();
 
-    const parses = action.mock.calls.filter(([, params]) => params.action === 'parse');
+    const parses = action.mock.calls.filter(([, params]) => params.prop === 'text|revid');
     expect(parses).toHaveLength(26);
     for (const call of parses.slice(1)) expect(call[1]).toMatchObject({ oldid: '42' });
+    const checks = action.mock.calls.filter(([, params]) => params.prop === 'properties|revid');
+    expect(checks).toHaveLength(25);
+    for (const call of checks)
+      expect(call[1]).toEqual({ action: 'parse', prop: 'properties|revid', oldid: '42' });
   });
 
   it.each([
@@ -5365,7 +5385,29 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     expect(second?.content).toBe('| H |\n| --- |\n| b |');
   });
 
-  it('pins every continuation to oldid and preserves repeated and blank rows across pages', async () => {
+  it('preserves source coordinates across invisible charts in nested table cells', async () => {
+    const chart = '<div class="chart">Legend</div>';
+    const html = `<table class="infobox"><tr><td>First</td></tr><tr style="color:red; visibility: hidden !important"><td>${chart}</td></tr><tr><td>Last</td></tr></table>`;
+    const { read, ctx } = fixture(html);
+    const page = await read(undefined, 1, 1);
+    expect(page.tablePage?.table_rows).toBe(2);
+    expect(decodeCursor(page.tablePage?.next_cursor as string, ctx)).toMatchObject({ offset: 2 });
+    expect(
+      htmlSectionToPlainText(
+        `<div style="visibility:hidden"><table class="wikitable"><tr><td>${chart}</td></tr></table></div>${chart}`,
+      ),
+    ).toBe('[chart omitted]');
+  });
+
+  it('keeps a row with only carried text in both inline and selected tables', async () => {
+    const html =
+      '<table class="wikitable"><tr><th>H</th></tr><tr><td rowspan="2">X</td></tr><tr></tr></table>';
+    const expected = '| H |\n| --- |\n| X |\n| X |';
+    expect(htmlSectionToPlainText(html)).toBe(expected);
+    expect((await fixture(html).read()).content).toBe(expected);
+  });
+
+  it('pins every continuation to oldid and preserves repeated rows while skipping blank rows', async () => {
     const value = 'é_*'.repeat(6000);
     const html = `<h2>Rows</h2><table class="wikitable"><caption>Caption</caption><tr><th>H</th></tr><tr><td>A${value}</td></tr><tr><td></td></tr><tr><td>A${value}</td></tr><tr><td>Z</td></tr></table>`;
     const { read, action } = fixture(html);
@@ -5386,19 +5428,28 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     } while (cursor);
     // The caption opens page one only; page two repeats the header row and delimiter above its rows.
     expect(pages.map((page) => page.content)).toEqual([
-      `Caption\n\n| H |\n| --- |\n| A${value} |\n|  |`,
-      `| H |\n| --- |\n| A${value} |\n| Z |`,
+      `Caption\n\n| H |\n| --- |\n| A${value} |\n| A${value} |`,
+      '| H |\n| --- |\n| Z |',
     ]);
     expect(pages.map((page) => page.revisionId)).toEqual(['42', '42']);
     expect(pages.map((page) => page.tablePage?.row_offset)).toEqual([0, 3]);
-    expect(pages.map((page) => page.tablePage?.rows_returned)).toEqual([3, 2]);
-    // Each page also sends its page-property lookup, which reads no revision.
-    const parses = action.mock.calls.filter(([, params]) => params.action === 'parse');
+    expect(pages.map((page) => page.tablePage?.rows_returned)).toEqual([3, 1]);
+    const parses = action.mock.calls.filter(([, params]) => params.prop === 'text|revid');
     expect(parses).toHaveLength(2);
     for (const call of parses.slice(1)) {
       expect(call[1]).toMatchObject({ oldid: '42' });
       expect(call[1]).not.toHaveProperty('page');
     }
+  });
+
+  it.each(['wikitable', 'infobox'])('counts no rows in an image-only %s', async (kind) => {
+    const { read } = fixture(
+      `<table class="${kind}"><caption>Images</caption><tr><td><img src="a"></td></tr></table>`,
+    );
+    const page = await read();
+    expect(page.content).toBe('Images');
+    expect(page.tablePage).toMatchObject({ table_rows: 0, rows_returned: 0, row_offset: 0 });
+    expect(page.tablePage).not.toHaveProperty('next_cursor');
   });
 
   it('returns a header-only page at limit 1 and advances before the first data row', async () => {
@@ -5502,7 +5553,10 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
       });
     }
     // One parse per read, beside each read's page-property lookup.
-    expect(action.mock.calls.filter(([, params]) => params.action === 'parse')).toHaveLength(4);
+    expect(action.mock.calls.filter(([, params]) => params.prop === 'text|revid')).toHaveLength(4);
+    expect(
+      action.mock.calls.filter(([, params]) => params.prop === 'properties|revid'),
+    ).toHaveLength(3);
   });
 });
 
@@ -5894,7 +5948,7 @@ describe('htmlSectionToPlainText — parse-preview warnings (issue #57)', () => 
 
 describe('htmlSectionToPlainText — Module:Chart charts', () => {
   /**
-   * One `{{Bar chart}}` column from New Glenn, `action=parse&prop=text` section 15 at revision
+   * One bar chart from New Glenn, `action=parse&prop=text` section 15 at revision
    * 1388069267 (captured 2026-11-27): a heading, then `Module:Chart`'s `div.chart` of absolutely
    * positioned bars, axis labels, year labels, and a colour legend.
    */
@@ -5926,15 +5980,44 @@ describe('htmlSectionToPlainText — Module:Chart charts', () => {
 </div>
 </div>`;
 
-  it('drops a chart whole, axis labels and legend included', () => {
-    expect(htmlSectionToPlainText(`${BAR_CHART}<p>Launch outcomes follow.</p>`)).toBe(
-      '==== Rocket configurations ====\n\nLaunch outcomes follow.',
+  it.each([
+    'style="backface-visibility:hidden"',
+    'style="--visibility:hidden"',
+    'data-x-style="visibility:hidden"',
+    'style="visibility:visible"',
+    'style="visibility:hiddenish"',
+  ])('keeps charts visible with %s', (attribute) => {
+    expect(htmlSectionToPlainText(`<div class="chart" ${attribute}>Legend</div>`)).toBe(
+      '[chart omitted]',
     );
   });
 
-  it('drops a chart whose class lists the token anywhere', () => {
+  it('omits charts hidden by visibility on the chart or its parent', () => {
+    expect(
+      htmlSectionToPlainText(
+        '<div class="chart" style="visibility:hidden">1</div><div style="visibility: hidden;"><div class="chart">2</div></div><div class="chart" style="visibility:visible">3</div>',
+      ),
+    ).toBe('[chart omitted]');
+  });
+
+  it('leaves hidden charts and charts under dropped ancestors out entirely', () => {
+    const chart = '<div class="chart">Legend</div>';
+    expect(
+      htmlSectionToPlainText(
+        `<div class="chart" style="display: none">1</div><figure>${chart}</figure><div class="navbar">${chart}</div><div class="chart preview-warning">2</div><table class="navbox"><tr><td>${chart}</td></tr></table>`,
+      ),
+    ).toBe('');
+  });
+
+  it('marks a chart in place without its axis labels or legend', () => {
+    expect(htmlSectionToPlainText(`${BAR_CHART}<p>Launch outcomes follow.</p>`)).toBe(
+      '==== Rocket configurations ====\n\n[chart omitted]\n\nLaunch outcomes follow.',
+    );
+  });
+
+  it('marks a chart whose class lists the token anywhere', () => {
     expect(htmlSectionToPlainText('<p>Before.</p><div class="noresize chart">1 2</div>')).toBe(
-      'Before.',
+      'Before.\n\n[chart omitted]',
     );
   });
 
@@ -6655,6 +6738,7 @@ describe('WikipediaService — titles that name no page (issue #87)', () => {
       format: 'json',
       formatversion: '2',
       action: 'query',
+      converttitles: 'true',
       titles: 'Media:Example.jpg',
     });
   });
@@ -6739,6 +6823,7 @@ describe('WikipediaService — titles that name no page (issue #87)', () => {
     longitude: undefined,
     url: 'https://en.wikipedia.org/wiki/File:Example.jpg',
     revisionId: '1373614348',
+    revisionUrl: 'https://en.wikipedia.org/w/index.php?oldid=1373614348',
     lastModified: '2026-09-06T22:34:38Z',
     redirect: { kind: 'none' },
   };
@@ -8050,6 +8135,7 @@ describe('WikipediaService.getArticleFull — citation fields (issue #53)', () =
       redirect: { redirected_from: 'NYC' },
       redirects: [{ from: 'NYC', to: 'New York City' }],
       revisionId: '1376082128',
+      revisionUrl: 'https://en.wikipedia.org/w/index.php?oldid=1376082128',
       // The revision's own timestamp, never `touched`, which moves without an edit.
       lastModified: '2026-09-21T23:42:01Z',
       url: 'https://en.wikipedia.org/wiki/New_York_City',
@@ -8174,6 +8260,7 @@ describe('WikipediaService.getArticleSection — citation fields (issue #53)', (
         '== Etymology ==\n\n',
       ),
       revisionId: '1376082128',
+      revisionUrl: 'https://en.wikipedia.org/w/index.php?oldid=1376082128',
       url: 'https://en.wikipedia.org/wiki/New_York_City',
     });
     // action=parse carries no revision timestamp, and a second request is not spent on one.

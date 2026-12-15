@@ -10,6 +10,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { wikipediaGetArticle } from '@/mcp-server/tools/definitions/wikipedia-get-article.tool.js';
 import { wikipediaGetReferences } from '@/mcp-server/tools/definitions/wikipedia-get-references.tool.js';
 import { wikipediaGetSections } from '@/mcp-server/tools/definitions/wikipedia-get-sections.tool.js';
@@ -20,6 +21,7 @@ import {
   getWikipediaService,
   initWikipediaService,
 } from '@/services/wikipedia/wikipedia-service.js';
+import { readBackText } from '../../../helpers/commonmark.js';
 import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
 beforeEach(() => {
@@ -47,7 +49,7 @@ function expectActionRequests(calls: readonly { request: Request }[], action: st
   }
 }
 
-/** The calls one `action` made: a section read sends its `parse` beside a `query` page-prop lookup. */
+/** The calls for one MediaWiki action, including any page-property lookups. */
 function callsFor(calls: readonly { request: Request }[], action: string): { request: Request }[] {
   return calls.filter(({ request }) => new URL(request.url).searchParams.get('action') === action);
 }
@@ -63,7 +65,71 @@ function expectPagePropLookup(calls: readonly { request: Request }[], title: str
   expect(params.get('ppprop')).toBe('disambiguation');
 }
 
+it.each(allToolDefinitions)('$name defaults an omitted or empty language to English', (tool) => {
+  const field = tool.input.shape.language;
+  expect(field.parse(undefined)).toBe('en');
+  expect(field.parse('fr')).toBe('fr');
+  expect(field.parse('')).toBe('en');
+});
+
 const tableRequest = { title: 'Tables', language: 'en', section_index: 1, table_index: 1 };
+
+it.each(['fixed host', 'missing revision'])('omits permalinks for a %s', async (reason) => {
+  const fixed = reason === 'fixed host';
+  initWikipediaService(
+    {} as AppConfig,
+    createInMemoryStorage(),
+    'test',
+    fixed ? 'https://en.wikipedia.org' : undefined,
+  );
+  vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+    hosts: { en: 'https://en.wikipedia.org' },
+    fetchedAt: '2026-12-15T00:00:00.000Z',
+  });
+  const title = 'Tables';
+  const revid = fixed ? 42 : undefined;
+  const http = createFetchMock([
+    {
+      match: /\/summary\//,
+      respond: Response.json({ title, revision: fixed ? '42' : undefined, extract: 'Body.' }),
+    },
+    {
+      match: /action=parse/,
+      respond: Response.json({
+        parse: {
+          title,
+          revid,
+          text: '<p>Body.</p>',
+          tocdata: { sections: [{ index: '1', line: 'History' }] },
+        },
+      }),
+    },
+    {
+      match: /action=query/,
+      respond: Response.json({
+        query: { pages: [{ title, extract: '<p>Body.</p>', revisions: [{ revid }] }] },
+      }),
+    },
+  ]);
+  http.install();
+  onTestFinished(() => http.restore());
+  const reads = [
+    await runToolContract(wikipediaGetSummary, { title }),
+    await runToolContract(wikipediaGetArticle, { title }),
+    await runToolContract(wikipediaGetArticle, { title, section_index: 0 }),
+    await runToolContract(wikipediaGetSections, { title }),
+  ];
+  // A references response without revid is already an error.
+  if (fixed) reads.push(await runToolContract(wikipediaGetReferences, { title }));
+  for (const read of reads) {
+    expect(read.isError).toBeFalsy();
+    if (fixed) expect(read.structuredContent).toHaveProperty('revision_id', '42');
+    expect(read.structuredContent).not.toHaveProperty('revision_url');
+    expect(text(read)).not.toContain('oldid=');
+  }
+  expect(http.calls).toHaveLength(fixed ? 6 : 5);
+});
+
 const tableCursor = {
   kind: 'wikipedia_table_v1',
   title: 'Tables',
@@ -74,6 +140,59 @@ const tableCursor = {
   offset: 1,
   limit: 40000,
 };
+
+function expectPinnedTableRequests(calls: readonly { request: Request }[]) {
+  expect(calls).toHaveLength(2);
+  expectActionRequests(calls, 'parse');
+  const requests = calls.map(({ request }) => new URL(request.url).searchParams);
+  for (const params of requests) {
+    expect(params.get('oldid')).toBe('42');
+    expect(params.has('page')).toBe(false);
+    expect(params.has('redirects')).toBe(false);
+  }
+  expect(requests.map((p) => [p.get('prop'), p.get('section')])).toEqual([
+    ['text|revid', '1'],
+    ['properties|revid', null],
+  ]);
+}
+
+it.each([undefined, '42'])(
+  'reports a failed pinned table lookup with revision_id %s',
+  async (revision_id) => {
+    const http = createFetchMock([
+      {
+        match: () => true,
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Tables',
+              revid: 42,
+              text: '<table class="wikitable"><tr><th>A</th></tr><tr><td>B</td></tr></table>',
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    const result = await runToolContract(wikipediaGetArticle, {
+      ...tableRequest,
+      cursor: encodeCursor(tableCursor),
+      revision_id,
+      limit: 501,
+    });
+    expect(result.structuredContent).toMatchObject({
+      revision_id: '42',
+      row_offset: 1,
+      rows_returned: 1,
+      notice: expect.stringContaining('wikipedia_get_sections with revision_id 42'),
+    });
+    expect(result.structuredContent).not.toHaveProperty('page_type');
+    expect(text(result)).toContain('wikipedia_get_sections with revision_id 42');
+    expect(text(result)).toContain('501 was clamped to 500');
+    expect(text(result)).not.toContain('wikipedia_get_summary');
+    expectPinnedTableRequests(http.calls);
+  },
+);
 
 it('propagates caller cancellation through a pinned table fetch without restarting (#67)', async () => {
   const caller = new AbortController();
@@ -98,12 +217,7 @@ it('propagates caller cancellation through a pinned table fetch without restarti
       error: { code: JsonRpcErrorCode.RequestCancelled },
     });
     expect(text(result)).toContain('was aborted');
-    const parses = callsFor(http.calls, 'parse');
-    expect(parses).toHaveLength(1);
-    expectActionRequests(parses, 'parse');
-    expect(new URL(parses[0]!.request.url).searchParams.get('oldid')).toBe('42');
-    expectPagePropLookup(http.calls, 'Tables');
-    expect(http.calls).toHaveLength(2);
+    expectPinnedTableRequests(http.calls);
   } finally {
     http.restore();
   }
@@ -122,6 +236,17 @@ it.each([
     encodeCursor({ ...tableCursor, sectionIndex: 2 }),
     encodeCursor({ ...tableCursor, tableIndex: 2 }),
     encodeCursor({ ...tableCursor, extra: true }),
+    ...[
+      true,
+      [],
+      {},
+      { redirect_section: 'Section' },
+      { redirected_from: 7 },
+      { redirected_from: '  ' },
+      { redirected_from: 'Alias', redirect_section: '' },
+      { redirected_from: 'Alias', redirect_section: false },
+      { redirected_from: 'Alias', extra: 1 },
+    ].map((redirect) => encodeCursor({ ...tableCursor, redirect })),
   ].map((cursor) => ({ input: { ...tableRequest, cursor }, reason: 'invalid_cursor' })),
 ])('rejects $reason before any upstream call on both surfaces (#67)', async ({ input, reason }) => {
   const fetch = vi.spyOn(globalThis, 'fetch');
@@ -182,12 +307,15 @@ it.each([
       });
       expect(text(result)).toContain(reason);
       expect(text(result)).toContain('Recovery:');
-      const parses = callsFor(http.calls, 'parse');
-      expect(parses).toHaveLength(1);
-      expectActionRequests(parses, 'parse');
-      expect(new URL(parses[0]!.request.url).searchParams.get('section')).toBe('1');
-      expectPagePropLookup(http.calls, 'Tables');
-      expect(http.calls).toHaveLength(2);
+      if ('cursor' in input) expectPinnedTableRequests(http.calls);
+      else {
+        const parses = callsFor(http.calls, 'parse');
+        expect(parses).toHaveLength(1);
+        expectActionRequests(parses, 'parse');
+        expect(new URL(parses[0]!.request.url).searchParams.get('section')).toBe('1');
+        expectPagePropLookup(http.calls, 'Tables');
+        expect(http.calls).toHaveLength(2);
+      }
     } finally {
       http.restore();
     }
@@ -314,13 +442,20 @@ it('carries paged rows, revision, cursor and the repeated header on both surface
   const http = createFetchMock([
     {
       match: () => true,
-      respond: () => Response.json({ parse: { title: 'Tables', revid: 42, text: html } }),
+      respond: (request) => {
+        const prop = new URL(request.url).searchParams.get('prop');
+        if (prop === 'pageprops') return Response.json({ query: { pages: [{ title: 'Tables' }] } });
+        if (prop === 'properties|revid')
+          return Response.json({ parse: { revid: 42, properties: { disambiguation: '' } } });
+        return Response.json({ parse: { title: 'Tables', revid: 42, text: html } });
+      },
     },
   ]);
   http.install();
   try {
     const first = await runToolContract(wikipediaGetArticle, {
       ...tableRequest,
+      language: undefined,
       cursor: '',
       limit: 1,
     });
@@ -330,9 +465,12 @@ it('carries paged rows, revision, cursor and the repeated header on both surface
     expect(text(first)).toContain(page1.next_cursor);
     const second = await runToolContract(wikipediaGetArticle, {
       ...tableRequest,
+      language: '',
       cursor: page1.next_cursor,
       limit: 1,
     });
+    expect(second.structuredContent).toMatchObject({ language: 'en' });
+    expect(text(second)).toContain('**Language:** en');
     const page2 = wikipediaGetArticle.output.parse(second.structuredContent);
     expect(page2.content).toBe(`| H |\n| --- |\n| ${value} |`);
     expect(page2).toMatchObject({
@@ -358,19 +496,21 @@ it('carries paged rows, revision, cursor and the repeated header on both surface
     });
     expect(last.structuredContent).not.toHaveProperty('next_cursor');
     expect(text(last)).toContain('| H |\n| --- |\n| tail |');
-    // Three pages, each a parse beside its own page-property lookup.
-    const parses = callsFor(http.calls, 'parse');
-    expect(parses).toHaveLength(3);
-    expect(callsFor(http.calls, 'query')).toHaveLength(3);
-    expect(http.calls).toHaveLength(6);
-    expectActionRequests(parses, 'parse');
-    expect(new URL(parses[0]!.request.url).searchParams.get('page')).toBe('Tables');
-    for (const { request } of parses.slice(1)) {
-      const params = new URL(request.url).searchParams;
-      expect(params.get('oldid')).toBe('42');
-      expect(params.has('page')).toBe(false);
-      expect(params.get('section')).toBe('1');
+    expect(first.structuredContent).not.toHaveProperty('page_type');
+    for (const result of [second, last]) {
+      expect(result.structuredContent).toMatchObject({
+        page_type: 'disambiguation',
+        notice: expect.stringContaining('disambiguation page'),
+      });
+      expect(text(result)).toContain('**Page type:** disambiguation');
+      expect(text(result)).toContain('disambiguation page');
     }
+    expect(http.calls).toHaveLength(6);
+    expectPagePropLookup(http.calls, 'Tables');
+    expectActionRequests(http.calls.slice(0, 1), 'parse');
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('page')).toBe('Tables');
+    expectPinnedTableRequests(http.calls.slice(2, 4));
+    expectPinnedTableRequests(http.calls.slice(4));
   } finally {
     http.restore();
   }
@@ -382,7 +522,8 @@ describe('table and reference pages by a caller limit (#85)', () => {
     const http = createFetchMock([
       {
         match: (request) => new URL(request.url).searchParams.get('action') === 'parse',
-        respond: () => Response.json({ parse: { title: 'Tables', revid: 42, text: html } }),
+        respond: () =>
+          Response.json({ parse: { title: 'Tables', revid: 42, text: html, properties: {} } }),
       },
       {
         match: () => true,
@@ -439,14 +580,105 @@ describe('table and reference pages by a caller limit (#85)', () => {
         content: firstRows(3),
       });
       expect(text(sized)).toContain('**Rows returned:** 3');
-      const parses = callsFor(http.calls, 'parse');
-      expect(parses).toHaveLength(2);
-      for (const { request } of parses)
-        expect(new URL(request.url).searchParams.get('oldid')).toBe('42');
+      expectPinnedTableRequests(http.calls.slice(0, 2));
+      expectPinnedTableRequests(http.calls.slice(2));
     },
   );
 
-  it('reads the last row alone from a cursor at its offset, and rejects one at table_rows as past the end', async () => {
+  it('counts rendered infobox rows and resumes old cursors by source position', async () => {
+    tableUpstream(
+      '<table class="infobox"><tr><th>Fire</th></tr><tr><td><img src="a"></td></tr><tr><th>Date</th><td>1889</td></tr><tr><th>Location</th><td>Seattle</td></tr><tr><td><span class="wikidata-link">Edit</span></td></tr></table>',
+    );
+    const read = (offset: number) =>
+      runToolContract(wikipediaGetArticle, {
+        ...tableRequest,
+        limit: 1,
+        cursor: encodeCursor({ ...tableCursor, offset }),
+      });
+    const date = await read(1);
+    const next = encodeCursor({ ...tableCursor, offset: 3, limit: 1 });
+    expect(date.structuredContent).toMatchObject({
+      table_rows: 3,
+      row_offset: 1,
+      rows_returned: 1,
+      content: 'Date: 1889',
+      next_cursor: next,
+    });
+    expect(text(date)).toContain(next);
+    expect(text(date)).toContain('Date: 1889');
+    const location = await read(3);
+    expect(location.structuredContent).toMatchObject({
+      table_rows: 3,
+      row_offset: 2,
+      rows_returned: 1,
+      content: 'Location: Seattle',
+    });
+    expect(location.structuredContent).not.toHaveProperty('next_cursor');
+    expect(text(location)).toContain('**Table rows:** 3\n**Row offset:** 2\n**Rows returned:** 1');
+    expect(text(location)).toContain('Location: Seattle');
+    const end = await read(4);
+    expect(end.structuredContent).toMatchObject({
+      table_rows: 3,
+      row_offset: 3,
+      rows_returned: 0,
+      content: '',
+    });
+    expect(end.structuredContent).not.toHaveProperty('next_cursor');
+    expect(text(end)).toContain('**Rows returned:** 0');
+    expect(text(end)).not.toContain('Next cursor');
+    const past = await read(5);
+    expect(past.structuredContent).toMatchObject({ error: { data: { reason: 'invalid_cursor' } } });
+    expect(text(past)).toContain('omit cursor to restart');
+  });
+
+  it('repeats the first visible grid header and keeps a chart-only cell on both surfaces', async () => {
+    tableUpstream(
+      '<table class="wikitable"><caption>Cap</caption><tr><td><img src="a"></td></tr><tr></tr><tr><th>H</th></tr><tr><td></td></tr><tr><td><div class="chart"><div>Legend</div></div></td></tr><tr></tr></table>',
+    );
+    const inline = await runToolContract(wikipediaGetArticle, {
+      title: 'Tables',
+      section_index: 1,
+    });
+    const header = '| H |\n| --- |';
+    const grid = `${header}\n| [chart omitted] |`;
+    expect(inline.structuredContent).toMatchObject({ content: `Cap\n\n${grid}` });
+    expect(readBackText(text(inline))).toContain(grid);
+    const first = await runToolContract(wikipediaGetArticle, { ...tableRequest, limit: 1 });
+    const next = encodeCursor({ ...tableCursor, offset: 4, limit: 1, redirect: null });
+    expect(first.structuredContent).toMatchObject({
+      table_rows: 2,
+      row_offset: 0,
+      rows_returned: 1,
+      content: `Cap\n\n${header}`,
+      next_cursor: next,
+    });
+    const leading = await runToolContract(wikipediaGetArticle, {
+      ...tableRequest,
+      cursor: encodeCursor(tableCursor),
+    });
+    expect(leading.structuredContent).toMatchObject({
+      row_offset: 0,
+      rows_returned: 2,
+      content: grid,
+      table_continued: true,
+    });
+    const second = await runToolContract(wikipediaGetArticle, { ...tableRequest, cursor: next });
+    expect(second.structuredContent).toMatchObject({
+      row_offset: 1,
+      rows_returned: 1,
+      content: grid,
+    });
+    expect(second.structuredContent).not.toHaveProperty('next_cursor');
+    expect(readBackText(text(second))).toContain(grid);
+    const tail = await runToolContract(wikipediaGetArticle, {
+      ...tableRequest,
+      cursor: encodeCursor({ ...tableCursor, offset: 5 }),
+    });
+    expect(tail.structuredContent).toMatchObject({ row_offset: 2, rows_returned: 0, content: '' });
+    expect(text(tail)).not.toContain(header);
+  });
+
+  it('reads the last row alone and rejects a cursor at the source row count', async () => {
     const rows = Array.from({ length: 6 }, (_, i) => `<tr><td>r${i + 1}</td></tr>`).join('');
     tableUpstream(`<table class="wikitable"><tr><th>H</th></tr>${rows}</table>`);
     const read = (offset: number) =>
@@ -759,8 +991,19 @@ it.each([
       const params = new URL(parses[0]!.request.url).searchParams;
       expect(params.get('page')).toBe(title);
       expect(params.get('section')).toBe(String(section_index));
-      expectPagePropLookup(http.calls, title);
-      expect(http.calls).toHaveLength(2);
+      const queries = callsFor(http.calls, 'query');
+      const hasProp = ({ request }: { request: Request }) =>
+        new URL(request.url).searchParams.has('prop');
+      expectPagePropLookup(queries.filter(hasProp), title);
+      const conversions = queries.filter((call) => !hasProp(call));
+      expect(conversions).toHaveLength(code === 'missingtitle' ? 1 : 0);
+      if (code === 'missingtitle') {
+        const lookup = new URL(conversions[0]!.request.url).searchParams;
+        expect(lookup.get('converttitles')).toBe('true');
+        expect(lookup.get('titles')).toBe(title);
+        expect(lookup.has('redirects')).toBe(false);
+      }
+      expect(http.calls).toHaveLength(2 + conversions.length);
     } finally {
       http.restore();
     }

@@ -17,7 +17,6 @@ import {
   encodeRevisionsCursor,
   mapRevisionBounds,
   normalizeRevisionEntries,
-  parseRevisionBound,
   parseRevisionDateRange,
 } from '@/services/wikipedia/revisions.js';
 import {
@@ -52,22 +51,47 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('parseRevisionBound and parseRevisionDateRange', () => {
-  it('expands bare YYYY-MM-DD dates to full UTC day edges', () => {
-    expect(parseRevisionBound('2026-07-01', 'start')).toBe('2026-07-01T00:00:00Z');
-    expect(parseRevisionBound('2026-07-01', 'end')).toBe('2026-07-01T23:59:59Z');
-    expect(parseRevisionBound('2024-02-29', 'start')).toBe('2024-02-29T00:00:00Z');
+describe('parseRevisionDateRange', () => {
+  it('keeps exact seconds with zero fractions and floors the inclusive upper bound', () => {
+    expect(parseRevisionDateRange('2026-07-01T04:31:55.000Z', '2026-07-01T04:31:55.987Z')).toEqual({
+      ok: true,
+      start: '2026-07-01T04:31:55Z',
+      end: '2026-07-01T04:31:55Z',
+    });
   });
 
-  it('normalizes full ISO 8601 UTC and offset timestamps to YYYY-MM-DDTHH:MM:SSZ', () => {
-    expect(parseRevisionBound('2026-07-01T04:31:55Z', 'start')).toBe('2026-07-01T04:31:55Z');
-    expect(parseRevisionBound('2026-07-01t04:31:55z', 'end')).toBe('2026-07-01T04:31:55Z');
-    expect(parseRevisionBound('2026-07-01T04:31:55.987Z', 'start')).toBe('2026-07-01T04:31:55Z');
-    expect(parseRevisionBound('2026-07-01T01:30:00+02:00', 'start')).toBe('2026-06-30T23:30:00Z');
-    expect(parseRevisionBound('2026-07-01T22:00:00-05:00', 'end')).toBe('2026-07-02T03:00:00Z');
-    expect(parseRevisionBound('2026-07-01T12:00:00+0000', 'start')).toBe('2026-07-01T12:00:00Z');
-    expect(parseRevisionBound('0050-01-01T00:00:00Z', 'start')).toBe('0050-01-01T00:00:00Z');
-    expect(parseRevisionBound('0000-02-29', 'start')).toBe('0000-02-29T00:00:00Z');
+  it.each([
+    ['2026-07-01', '2026-07-01T00:00:00Z'],
+    ['2024-02-29', '2024-02-29T00:00:00Z'],
+    ['2026-07-01T04:31:55Z', '2026-07-01T04:31:55Z'],
+    ['2026-07-01T04:31:55.987Z', '2026-07-01T04:31:56Z'],
+    ['2026-07-01T01:30:00+02:00', '2026-06-30T23:30:00Z'],
+    ['2026-07-01T12:00:00+0000', '2026-07-01T12:00:00Z'],
+    ['0050-01-01T00:00:00Z', '0050-01-01T00:00:00Z'],
+    ['0000-02-29', '0000-02-29T00:00:00Z'],
+    ['2024-02-29T23:59:59.1Z', '2024-03-01T00:00:00Z'],
+  ])('normalizes the inclusive start %s to %s', (value, start) => {
+    expect(parseRevisionDateRange(value, undefined)).toEqual({ ok: true, start });
+  });
+
+  it('includes the last fractional instant of a bare end date before rounding', () => {
+    const start = '2019-06-17T01:59:59.999999999+0200';
+    expect(parseRevisionDateRange(start, '2019-06-16')).toEqual({
+      ok: true,
+      empty: true,
+      start: '2019-06-17T00:00:00Z',
+      end: '2019-06-16T23:59:59Z',
+    });
+    expect(parseRevisionDateRange(start, '2019-06-16T23:59:59Z').ok).toBe(false);
+    expect(parseRevisionDateRange('2019-06-17T00:00:00Z', '2019-06-16').ok).toBe(false);
+  });
+
+  it.each([
+    ['2026-07-01', '2026-07-01T23:59:59Z'],
+    ['2026-07-01t04:31:55z', '2026-07-01T04:31:55Z'],
+    ['2026-07-01T22:00:00-05:00', '2026-07-02T03:00:00Z'],
+  ])('normalizes the inclusive end %s to %s', (value, end) => {
+    expect(parseRevisionDateRange(undefined, value)).toEqual({ ok: true, end });
   });
 
   it.each([
@@ -89,8 +113,26 @@ describe('parseRevisionBound and parseRevisionDateRange', () => {
     '   ',
     '2026-07-01'.repeat(20),
   ])('rejects malformed or impossible date/timestamp "%s"', (bad) => {
-    expect(parseRevisionBound(bad, 'start')).toBeUndefined();
-    expect(parseRevisionBound(bad, 'end')).toBeUndefined();
+    expect(parseRevisionDateRange(bad, undefined).ok).toBe(false);
+    expect(parseRevisionDateRange(undefined, bad).ok).toBe(false);
+  });
+
+  it('compares all nine fractional digits across offsets before rounding inward', () => {
+    expect(
+      parseRevisionDateRange(
+        '2027-01-01T00:59:59.000000002+0100',
+        '2026-12-31T23:59:59.000000001Z',
+      ),
+    ).toMatchObject({ ok: false });
+    expect(
+      parseRevisionDateRange('2027-01-01T00:59:59.0001+01:00', '2026-12-31T23:59:59.000100000Z'),
+    ).toEqual({
+      ok: true,
+      start: '2027-01-01T00:00:00Z',
+      end: '2026-12-31T23:59:59Z',
+      empty: true,
+    });
+    expect(parseRevisionDateRange('9999-12-31T23:59:59.1Z', undefined).ok).toBe(false);
   });
 
   it('validates single-day, open-ended, omitted, and inverted date ranges', () => {
@@ -324,6 +366,87 @@ describe('normalizeRevisionEntries', () => {
 });
 
 describe('WikipediaService.getRevisions', () => {
+  it.each(['older', 'newer'] as const)(
+    'resolves only title metadata for subsecond windows going %s',
+    async (direction) => {
+      const http = createFetchMock([
+        {
+          match: /en\.wikipedia\.org/,
+          respond: (req) => {
+            const params = new URL(req.url).searchParams;
+            expect(params.get('prop')).toBe('info');
+            expect(params.get('converttitles')).toBe('true');
+            expect(params.get('redirects')).toBe('true');
+            expect([...params.keys()].some((key) => key.startsWith('rv'))).toBe(false);
+            return Response.json({
+              query: {
+                redirects: [{ from: 'USA', to: 'United States' }],
+                pages: [{ pageid: 42, title: 'United States' }],
+              },
+            });
+          },
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+      const instant = '2019-06-16T03:07:13.5Z';
+      const res = await initService().getRevisions(
+        { title: 'USA', language: 'en', direction, start: instant, end: instant, limit: 25 },
+        createMockContext(),
+      );
+      expect(res).toMatchObject({
+        title: 'United States',
+        redirectedFrom: 'USA',
+        pageid: 42,
+        start: '2019-06-16T03:07:14Z',
+        end: '2019-06-16T03:07:13Z',
+        revisions: [],
+      });
+      expect(res.nextCursor).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+    },
+  );
+
+  it('binds continuation to the first included whole second', async () => {
+    const http = createFetchMock([
+      {
+        match: /en\.wikipedia\.org/,
+        respond: (req) => {
+          const params = new URL(req.url).searchParams;
+          expect(params.get('rvstart')).toBe('2019-06-16T03:07:14Z');
+          return Response.json({
+            ...(!params.has('rvcontinue') && { continue: { rvcontinue: '20190616030715|2' } }),
+            query: {
+              pages: [
+                { title: 'Seattle', revisions: [{ revid: 2, timestamp: '2019-06-16T03:07:15Z' }] },
+              ],
+            },
+          });
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    const svc = initService();
+    const ctx = createMockContext();
+    const query = {
+      title: 'Seattle',
+      language: 'en',
+      direction: 'newer',
+      start: '2019-06-16T03:07:13.000000001Z',
+      limit: 1,
+    } as const;
+    const { nextCursor: cursor } = await svc.getRevisions(query, ctx);
+    expect(cursor).toBeDefined();
+    for (const start of [query.start, '2019-06-16T03:07:14Z']) {
+      expect((await svc.getRevisions({ ...query, start, cursor }, ctx)).nextCursor).toBeUndefined();
+    }
+    await expect(
+      svc.getRevisions({ ...query, start: '2019-06-16T03:07:13Z', cursor }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    expect(http.calls).toHaveLength(3);
+  });
+
   it('walks 3 pages across cursor continuation while allowing limit changes between pages', async () => {
     const http = createFetchMock([
       {

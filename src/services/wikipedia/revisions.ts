@@ -45,15 +45,11 @@ function formatUtcIsoSecond(utcMs: number): string | undefined {
   return `${String(year).padStart(4, '0')}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}T${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}:${pad2(date.getUTCSeconds())}Z`;
 }
 
-/**
- * Parse and normalize one revision date bound to canonical UTC `YYYY-MM-DDTHH:MM:SSZ`.
- *
- * Accepts either a real calendar date `YYYY-MM-DD` (expanded to `T00:00:00Z` when `edge` is
- * `'start'` or `T23:59:59Z` when `edge` is `'end'`) or an ISO 8601 timestamp with `Z` or an
- * explicit `±HH:MM` / `±HHMM` offset (converted to UTC, second precision). Returns `undefined`
- * for malformed strings, timezone-less timestamps, or impossible calendar dates/times.
- */
-export function parseRevisionBound(value: string, edge: 'start' | 'end'): string | undefined {
+/** Keep the exact UTC key beside the API bound. A valid start that overflows on rounding returns null. */
+function revisionInstant(
+  value: string,
+  edge: 'start' | 'end',
+): { key: string; bound: string; display: string } | null | undefined {
   if (value.length === 0 || value.length > MAX_BOUND_LENGTH) return undefined;
 
   const bare = BARE_DATE_RE.exec(value);
@@ -62,7 +58,13 @@ export function parseRevisionBound(value: string, edge: 'start' | 'end'): string
     const month = Number(bare[2]);
     const day = Number(bare[3]);
     if (!isRealCalendarDate(year, month, day)) return undefined;
-    return edge === 'start' ? `${value}T00:00:00Z` : `${value}T23:59:59Z`;
+    const bound = edge === 'start' ? `${value}T00:00:00Z` : `${value}T23:59:59Z`;
+    // A bare end includes the entire UTC day, even the fraction after its last edit time.
+    return {
+      key: `${bound}${edge === 'start' ? '000000000' : '999999999'}`,
+      bound,
+      display: bound,
+    };
   }
 
   const dt = ISO_DATETIME_RE.exec(value);
@@ -91,58 +93,63 @@ export function parseRevisionBound(value: string, edge: 'start' | 'end'): string
   date.setUTCFullYear(year, month - 1, day);
   date.setUTCHours(hour, minute, second, 0);
   const utcMs = date.getTime() - offsetMinutes * 60_000;
-  return formatUtcIsoSecond(utcMs);
+  const whole = formatUtcIsoSecond(utcMs);
+  if (!whole) return undefined;
+  const fraction = (dt[7] ?? '').padEnd(9, '0');
+  const fractional = fraction !== '000000000';
+  const bound = edge === 'start' && fractional ? formatUtcIsoSecond(utcMs + 1000) : whole;
+  return bound ? { key: `${whole}${fraction}`, bound, display: fractional ? value : whole } : null;
 }
 
 /** Result of parsing and validating optional revision `start` and `end` bounds. */
 export type RevisionDateRangeResult =
-  | { ok: true; start?: string; end?: string }
-  | { ok: false; message: string };
+  { ok: true; start?: string; end?: string; empty?: true } | { ok: false; message: string };
 
 /**
  * Parse and validate optional revision `start` and `end` bounds.
  *
- * Empty strings are treated as omitted (for form-based clients). Non-empty values must parse via
- * {@link parseRevisionBound}, and when both are supplied, normalized `start` must be on or before
- * normalized `end`.
+ * Empty strings are omitted. Compare exact instants before rounding to distinguish an
+ * inverted interval from a valid interval that contains no whole second.
  */
 export function parseRevisionDateRange(
   start: string | undefined,
   end: string | undefined,
 ): RevisionDateRangeResult {
-  let normalizedStart: string | undefined;
-  if (start !== undefined && start !== '') {
-    normalizedStart = parseRevisionBound(start, 'start');
-    if (!normalizedStart) {
-      return {
-        ok: false,
-        message: `Invalid start bound "${start}". Use a real YYYY-MM-DD date or an ISO 8601 timestamp with UTC "Z" or an explicit ±HH:MM offset.`,
-      };
-    }
-  }
-
-  let normalizedEnd: string | undefined;
-  if (end !== undefined && end !== '') {
-    normalizedEnd = parseRevisionBound(end, 'end');
-    if (!normalizedEnd) {
-      return {
-        ok: false,
-        message: `Invalid end bound "${end}". Use a real YYYY-MM-DD date or an ISO 8601 timestamp with UTC "Z" or an explicit ±HH:MM offset.`,
-      };
-    }
-  }
-
-  if (normalizedStart && normalizedEnd && normalizedStart > normalizedEnd) {
+  const lower = start ? revisionInstant(start, 'start') : undefined;
+  if (lower === null) {
     return {
       ok: false,
-      message: `Start bound "${normalizedStart}" must be on or before end bound "${normalizedEnd}".`,
+      message:
+        'Rounding the start up would exceed the last supported UTC second. Use a start at or before 9999-12-31T23:59:59Z.',
+    };
+  }
+  if (start && !lower) {
+    return {
+      ok: false,
+      message: `Invalid start bound "${start}". Use a real YYYY-MM-DD date or an ISO 8601 timestamp with UTC "Z" or an explicit ±HH:MM offset.`,
+    };
+  }
+
+  const upper = end ? revisionInstant(end, 'end') : undefined;
+  if (end && !upper) {
+    return {
+      ok: false,
+      message: `Invalid end bound "${end}". Use a real YYYY-MM-DD date or an ISO 8601 timestamp with UTC "Z" or an explicit ±HH:MM offset.`,
+    };
+  }
+
+  if (lower && upper && lower.key > upper.key) {
+    return {
+      ok: false,
+      message: `Start bound "${lower.display}" must be on or before end bound "${upper.display}".`,
     };
   }
 
   return {
     ok: true,
-    ...(normalizedStart && { start: normalizedStart }),
-    ...(normalizedEnd && { end: normalizedEnd }),
+    ...(lower && { start: lower.bound }),
+    ...(upper && { end: upper.bound }),
+    ...(lower && upper && lower.bound > upper.bound && { empty: true as const }),
   };
 }
 

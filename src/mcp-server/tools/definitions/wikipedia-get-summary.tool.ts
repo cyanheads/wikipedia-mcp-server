@@ -11,6 +11,8 @@ import {
   escapeMarkdownOutsideBlocks,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -42,7 +44,7 @@ function redirectSectionNotice(index: number | undefined): string {
 export const wikipediaGetSummary = tool('wikipedia_get_summary', {
   title: 'Get Wikipedia Summary',
   description:
-    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the revision the extract was read from, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". For the lead section in full, call wikipedia_get_article with section_index 0. Wikipedia\'s summary service removes formulas from the extract, leaving gaps ("is the equality where"); that section_index 0 read carries them. With variant, extract converts on every edition with a language converter; description converts only where Wikidata carries a variant-specific entry (such as zh). Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
+    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the reported revision and its revision_url when available, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". For the lead section in full, call wikipedia_get_article with section_index 0. Wikipedia\'s summary service removes formulas from the extract, leaving gaps ("is the equality where"); that section_index 0 read carries them. With variant, extract converts on every edition with a language converter; description converts only where Wikidata carries a variant-specific entry (such as zh). Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -50,10 +52,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       .describe(
         'Article title (URL-decoded), e.g. "Python (programming language)". A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
-    language: z
-      .string()
-      .default('en')
-      .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    language: languageInput,
     variant: variantInput,
   }),
   output: z.object({
@@ -114,8 +113,9 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       .string()
       .optional()
       .describe(
-        'ID of the revision the extract was read from. "https://<edition>.wikipedia.org/w/index.php?oldid=<revision_id>" is a permanent link to exactly that version.',
+        'Revision reported by the summary service. Cite it with revision_url. A converted extract may be cached separately.',
       ),
+    revision_url: revisionUrlOutput,
     last_modified: z
       .string()
       .optional()
@@ -259,6 +259,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       longitude: result.longitude,
       url: result.url,
       revision_id: result.revisionId,
+      ...(result.revisionUrl && { revision_url: result.revisionUrl }),
       last_modified: result.lastModified,
       ...(variant && { variant }),
       language,
@@ -291,6 +292,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       );
     }
     if (result.revision_id) lines.push(`**Revision ID:** ${result.revision_id}`);
+    if (result.revision_url) lines.push(`**Revision URL:** ${urlLink(result.revision_url)}`);
     if (result.last_modified) lines.push(`**Last modified:** ${result.last_modified}`);
     lines.push('');
     // The extract comes from the same renderer as an article read, so a fenced code block or a

@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   GEOSEARCH_MAX_LIMIT,
   GEOSEARCH_MAX_RADIUS_METERS,
@@ -59,10 +60,7 @@ export const wikipediaSearchNearby = tool('wikipedia_search_nearby', {
       .describe(
         `Maximum number of results to return (default 10). Positive integers above ${GEOSEARCH_MAX_LIMIT} are clamped with a notice. Geosearch has no pagination; use narrower radii at the ceiling.`,
       ),
-    language: z
-      .string()
-      .default('en')
-      .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".'),
+    language: languageInput,
   }),
   output: z.object({
     results: z

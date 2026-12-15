@@ -532,6 +532,7 @@ describe('wikipediaGetSummary', () => {
         longitude: 2.2945,
         url: 'https://en.wikipedia.org/wiki/Eiffel_Tower',
         revision_id: '1374916289',
+        revision_url: 'https://en.wikipedia.org/w/index.php?oldid=1374916289',
         last_modified: '2026-09-14T20:37:52Z',
         language: 'en',
       });
@@ -548,6 +549,7 @@ describe('wikipediaGetSummary', () => {
           '**Longitude:** 2.2945',
           '**Nearby:** pass latitude and longitude to wikipedia_search_nearby for other notable articles around this point.',
           '**Revision ID:** 1374916289',
+          '**Revision URL:** [en.wikipedia.org](<https://en.wikipedia.org/w/index.php?oldid=1374916289>)',
           '**Last modified:** 2026-09-14T20:37:52Z',
           '',
           'The Eiffel Tower is a wrought-iron lattice tower in Paris.',
@@ -718,6 +720,7 @@ describe('wikipedia_get_summary — redirects through the real service (issue #8
     longitude: 0.20666667,
     url: 'https://en.wikipedia.org/wiki/Seine',
     revision_id: '1384649318',
+    revision_url: 'https://en.wikipedia.org/w/index.php?oldid=1384649318',
     last_modified: '2026-11-09T09:42:16Z',
     language: 'en',
   };
@@ -734,6 +737,7 @@ describe('wikipedia_get_summary — redirects through the real service (issue #8
     '**Longitude:** 0.20666667',
     '**Nearby:** pass latitude and longitude to wikipedia_search_nearby for other notable articles around this point.',
     '**Revision ID:** 1384649318',
+    '**Revision URL:** [en.wikipedia.org](<https://en.wikipedia.org/w/index.php?oldid=1384649318>)',
     '**Last modified:** 2026-11-09T09:42:16Z',
     '',
     'The Seine is a river in northern France.',
@@ -1157,6 +1161,7 @@ describe('wikipedia_get_summary — script variants through the real service (#8
     extract: rest.extract,
     url: 'https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3',
     revision_id: '95743377',
+    revision_url: 'https://zh.wikipedia.org/w/index.php?oldid=95743377',
     last_modified: '2026-11-21T16:39:28Z',
     language: 'zh',
   });
@@ -1171,6 +1176,7 @@ describe('wikipedia_get_summary — script variants through the real service (#8
       '**Wikidata QID:** Q22502',
       '**URL:** [zh.wikipedia.org](<https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3>)',
       '**Revision ID:** 95743377',
+      '**Revision URL:** [zh.wikipedia.org](<https://zh.wikipedia.org/w/index.php?oldid=95743377>)',
       '**Last modified:** 2026-11-21T16:39:28Z',
       '',
       rest.extract,

@@ -95,6 +95,7 @@ type Page = {
   pageid?: number;
   url?: string;
   revision_id: string;
+  revision_url?: string;
   redirected_from?: string;
   redirect_section?: string;
   total_references: number;
@@ -351,6 +352,10 @@ describe('wikipedia_get_references — paging (Barack Obama, 458 footnotes)', ()
       const out = page(result);
       expect(out.total_references).toBe(458);
       expect(out.revision_id).toBe('1382497142');
+      expect(out.revision_url).toBe('https://en.wikipedia.org/w/index.php?oldid=1382497142');
+      expect(text(result)).toContain(
+        '**Revision URL:** [en.wikipedia.org](<https://en.wikipedia.org/w/index.php?oldid=1382497142>)',
+      );
       expect(text(result)).toContain(
         `**Total references:** 458 (${out.references.length} on this page)`,
       );
@@ -625,6 +630,7 @@ describe('wikipedia_get_references — URLs read back exactly under CommonMark (
     const targets = parseTargets(markdown);
     expect(targets.map((target) => target.href)).toEqual([
       out.url,
+      'https://en.wikipedia.org/w/index.php?oldid=7',
       ...LINKS.map(([, url]) => url),
       ASTERISK_PDF,
     ]);
@@ -709,6 +715,7 @@ describe('wikipedia_get_references — errors', () => {
       encodeCursor({ ...baseCursor, revisionId: 0 }),
       encodeCursor({ ...baseCursor, kind: 'wikipedia_table_v1' }),
       encodeCursor({ ...baseCursor, extra: true }),
+      encodeCursor({ ...baseCursor, redirect: { redirect_section: 'Orphan' } }),
     ].map((cursor) => ({
       input: { title: 'Seine', cursor },
       reason: 'invalid_cursor',

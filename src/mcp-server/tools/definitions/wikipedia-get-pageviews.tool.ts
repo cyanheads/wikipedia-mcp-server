@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   PAGEVIEW_ACCESS,
   PAGEVIEW_AGENTS,
@@ -14,6 +15,7 @@ import {
   PAGEVIEW_GRANULARITIES,
   validatePageviewDateRange,
 } from '@/services/wikipedia/pageviews.js';
+import type { PageviewsResult } from '@/services/wikipedia/types.js';
 import {
   getWikipediaService,
   isBlankTitle,
@@ -25,7 +27,43 @@ const NO_VIEWS_NOTICE =
   'No pageview counts were recorded for this article in the requested date range and filters. The article may not have existed yet, may have received zero views, or data for very recent dates may not be loaded yet; try broadening the date range or setting access to "all-access" and agent to "all-agents".';
 
 const PARTIAL_MONTHLY_EDGES_NOTICE =
-  'One or both date boundaries fall mid-month; Wikimedia Analytics returns partial-month totals for boundary months, stamped with the first of the month (YYYY-MM-01). Align start to the first day of a month and end to the last day of a month for complete monthly counts.';
+  'A mid-month boundary gives a partial-month total labeled with the first of the month (YYYY-MM-01). For whole months, select months that have ended and request the first through the last day.';
+
+function pageviewNotices(result: PageviewsResult): string[] {
+  const { start, end, granularity, items } = result;
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
+  const monthly = granularity === 'monthly';
+  const notices: string[] = [];
+  if (result.noViews && start < today) notices.push(NO_VIEWS_NOTICE);
+  if (result.partialMonthlyEdges) notices.push(PARTIAL_MONTHLY_EDGES_NOTICE);
+
+  // A daily row (even a zero) confirms publication. A monthly total cannot do that.
+  const includesToday = start <= today && today <= end;
+  if (
+    start <= yesterday &&
+    yesterday <= end &&
+    (monthly || !items.some((item) => item.date === yesterday))
+  ) {
+    notices.push(`Counts for ${yesterday} UTC may still be missing.`);
+    if (monthly && (!includesToday || today.endsWith('-01'))) {
+      notices.push(`The ${yesterday.slice(0, 7)}-01 bucket may be partial.`);
+    }
+  }
+  if (includesToday) {
+    notices.push(`${today} UTC is unfinished.`);
+    if (monthly) notices.push(`The ${today.slice(0, 7)}-01 bucket is partial.`);
+  }
+  if (end > today) {
+    const tomorrow = new Date(now + 86_400_000).toISOString().slice(0, 10);
+    const first = start > today ? start : tomorrow;
+    notices.push(
+      `No final counts exist for future dates (${first === end ? first : `${first} through ${end}`} UTC).`,
+    );
+  }
+  return notices;
+}
 
 export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
   title: 'Get Wikipedia Article Pageviews',
@@ -38,21 +76,18 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       .describe(
         'Article title (URL-decoded), e.g. "2026 FIFA World Cup final" or "AC/DC". Redirects are followed automatically and a trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
       ),
-    language: z
-      .string()
-      .default('en')
-      .describe(
-        'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple", "gsw", "nb".',
-      ),
+    language: languageInput.describe(
+      'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple", "gsw", "nb".',
+    ),
     start: z
       .string()
       .describe(
-        `Inclusive start date in YYYY-MM-DD format (earliest ${PAGEVIEW_EARLIEST_DATE}). For monthly granularity, align to the 1st of a month to avoid partial-month totals.`,
+        `Inclusive start date in YYYY-MM-DD format (earliest ${PAGEVIEW_EARLIEST_DATE}). For whole months, start on the first day of a month that has ended.`,
       ),
     end: z
       .string()
       .describe(
-        'Inclusive end date in YYYY-MM-DD format (on or after start). For monthly granularity, align to the last day of a month and cover at least one complete calendar month.',
+        'Inclusive YYYY-MM-DD date on or after start. Monthly granularity requires at least one complete calendar month. For whole months, end on the last day of a month that has ended. Today (UTC) is unfinished and yesterday may still be missing.',
       ),
     granularity: z
       .enum(PAGEVIEW_GRANULARITIES)
@@ -127,7 +162,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       .string()
       .optional()
       .describe(
-        'Guidance when no pageview counts were recorded for the range or when monthly boundaries fall mid-month.',
+        'Flags empty results, mid-month boundaries, and dates or monthly totals affected by unfinished days or possible publication delays.',
       ),
   },
 
@@ -242,9 +277,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     }
 
     // `notice` is last-wins, so combine all applicable notices into one call.
-    const notices: string[] = [];
-    if (result.noViews) notices.push(NO_VIEWS_NOTICE);
-    if (result.partialMonthlyEdges) notices.push(PARTIAL_MONTHLY_EDGES_NOTICE);
+    const notices = pageviewNotices(result);
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     ctx.log.info('Pageviews fetched', {
