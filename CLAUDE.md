@@ -2,9 +2,9 @@
 
 **Server:** wikipedia-mcp-server
 **Version:** 0.5.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -272,7 +272,8 @@ src/
       index.ts                         # Barrel export: allToolDefinitions[]
     tools/utils/
       escape-markdown.ts               # Markdown escaping for format() — prose escaped, code fences and row delimiters kept, list blocks fenced, URLs as links; `quotedNotice` renders notices that quote caller or upstream text
-      revision-id.ts                   # Shared optional `revision_id` input schema and positive safe-integer parser for historical read tools
+      language-input.ts                # Shared edition input for all nine tools. An omitted or empty string selects English.
+      revision-id.ts                   # Shared `revision_id` input, positive safe-integer parser and optional `revision_url` output
       script-variant.ts                # The `variant` input and output, the pre-read `invalid_variant` check, and the `invalid_language` wording for a variant code, shared by the four tools that take it
 skills/
   wikipedia-guide/SKILL.md             # Published agent skill — served over MCP via createApp({ skills: 'skills' }), shipped in the package
