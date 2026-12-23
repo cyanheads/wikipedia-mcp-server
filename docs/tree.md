@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 12:32:35
+Generated on: 2026-12-23 06:06:23
 
 ```text
 wikipedia-mcp-server/
@@ -197,14 +197,16 @@ wikipedia-mcp-server/
 │   │   │   ├── tree-traversal-s3.json
 │   │   │   ├── twelve-step-program-s3.json
 │   │   │   └── world-heritage-site-s6.json
-│   │   └── references/
-│   │       ├── anne-hathaway.json
-│   │       ├── augustus.json
-│   │       ├── barack-obama.json
-│   │       ├── districts-of-algeria.json
-│   │       ├── fr-seine.json
-│   │       ├── seine.json
-│   │       └── simple-seine.json
+│   │   ├── references/
+│   │   │   ├── anne-hathaway.json
+│   │   │   ├── augustus.json
+│   │   │   ├── barack-obama.json
+│   │   │   ├── districts-of-algeria.json
+│   │   │   ├── fr-seine.json
+│   │   │   ├── seine.json
+│   │   │   └── simple-seine.json
+│   │   └── tables/
+│   │       └── unclassed-and-icons.json
 │   ├── helpers/
 │   │   ├── commonmark.ts
 │   │   ├── cpu-growth.ts
@@ -235,6 +237,7 @@ wikipedia-mcp-server/
 │   │   └── wikipedia/
 │   │       ├── historical-revisions.test.ts
 │   │       ├── mathml.test.ts
+│   │       ├── near-match-title.test.ts
 │   │       ├── pageviews.test.ts
 │   │       ├── revisions.test.ts
 │   │       ├── text-blocks.test.ts

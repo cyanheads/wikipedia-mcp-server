@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-22
+
+Unclassed tables, inline icons, near-match, and full-text reads
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-15
 
 Link to the Wikipedia revision behind a read and keep redirect context across table and footnote pages.
