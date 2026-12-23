@@ -13,6 +13,7 @@ import {
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { wikipediaGetPageviews } from '@/mcp-server/tools/definitions/wikipedia-get-pageviews.tool.js';
+import { quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
 import type { PageviewsResult } from '@/services/wikipedia/types.js';
 import { parseInlineText } from '../../../helpers/commonmark.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
@@ -179,6 +180,7 @@ describe('wikipediaGetPageviews', () => {
         granularity: 'daily',
         access: 'all-access',
         agent: 'user',
+        followRedirects: true,
       },
       expect.anything(),
     );
@@ -501,6 +503,160 @@ describe('wikipediaGetPageviews', () => {
     expect(res.isError).toBe(true);
     expect(res.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+  });
+
+  it('wires quotedNotice on enrichmentTrailer and documents per-title counts and revision edit comments', () => {
+    expect(wikipediaGetPageviews.enrichmentTrailer?.notice?.render).toBe(quotedNotice);
+    expect(wikipediaGetPageviews.description).toMatch(/per title/i);
+    expect(wikipediaGetPageviews.description).toMatch(/wikipedia_get_revisions/);
+    expect(wikipediaGetPageviews.description).toMatch(/follow_redirects/);
+    expect(wikipediaGetPageviews.input.shape.title.description).toMatch(/per title/i);
+    expect(wikipediaGetPageviews.input.shape.title.description).toMatch(/wikipedia_get_revisions/);
+    expect(wikipediaGetPageviews.output.shape.title.description).toMatch(
+      /redirects and former titles/i,
+    );
+  });
+
+  it('forwards follow_redirects: false and emits a missing-page notice (joined with empty-views/partial-month notices) when titleMissing is true', async () => {
+    const trickyMissing = 'Old *Title* [link](x) &amp; `code`';
+    const getPageviewsFn = vi.fn().mockResolvedValue({
+      ...baseResult,
+      title: trickyMissing,
+      granularity: 'monthly',
+      start: '2026-07-15',
+      end: '2026-08-31',
+      total: 0,
+      peak: undefined,
+      items: [],
+      noViews: true,
+      partialMonthlyEdges: true,
+      titleMissing: true,
+    });
+    mockWikipediaService({ getPageviews: getPageviewsFn });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'Old *Title* _2025_',
+      start: '2026-07-15',
+      end: '2026-08-31',
+      granularity: 'monthly',
+      follow_redirects: false,
+    });
+
+    expect(res.isError).toBeUndefined();
+    expect(getPageviewsFn).toHaveBeenCalledWith(
+      expect.objectContaining({ followRedirects: false }),
+      expect.anything(),
+    );
+    expect(res.structuredContent).not.toHaveProperty('redirected_from');
+    const { notice } = withNotice.parse(res.structuredContent);
+    expect(notice).toMatch(/no .*page currently exists/i);
+    expect(notice).toContain(trickyMissing);
+    expect(notice).toMatch(/no pageview/i);
+    expect(notice).toMatch(/mid-month/i);
+    expect(joinedText(res.content)).toContain(quotedNotice(notice));
+    const parsedLines = parseInlineText(joinedText(res.content)).flatMap((block) =>
+      block.split('\n'),
+    );
+    expect(parsedLines.some((line) => line.includes(trickyMissing))).toBe(true);
+  });
+
+  it('emits only the missing-page notice (no empty-views notice) when a missing title has recorded historical counts', async () => {
+    mockWikipediaService({
+      getPageviews: vi.fn().mockResolvedValue({
+        ...baseResult,
+        title: 'Deleted article',
+        total: 42,
+        items: [{ date: '2026-07-01', views: 42 }],
+        peak: { date: '2026-07-01', views: 42 },
+        noViews: false,
+        titleMissing: true,
+      }),
+    });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'Deleted article',
+      start: '2026-07-01',
+      end: '2026-07-02',
+      follow_redirects: false,
+    });
+
+    expect(res.isError).toBeUndefined();
+    const { notice } = withNotice.parse(res.structuredContent);
+    expect(notice).toMatch(/no .*page currently exists/i);
+    expect(notice).not.toMatch(/no pageview/i);
+    expect(joinedText(res.content)).toContain(quotedNotice(notice));
+  });
+
+  it('emits a move notice citing the move date and follow_redirects: false, combined with other notices and CommonMark-escaped on content[]', async () => {
+    const trickyOld = 'Tobacco *taxation* [old]';
+    const trickyNew = 'Tobacco _tax_ <new>';
+    mockWikipediaService({
+      getPageviews: vi.fn().mockResolvedValue({
+        ...baseResult,
+        title: trickyNew,
+        redirectedFrom: trickyOld,
+        start: '2026-09-01',
+        end: '2026-10-31',
+        granularity: 'monthly',
+        total: 0,
+        peak: undefined,
+        items: [],
+        noViews: true,
+        movedOn: '2026-11-19',
+      }),
+    });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'Tobacco *taxation* _old_',
+      start: '2026-09-01',
+      end: '2026-10-31',
+      granularity: 'monthly',
+    });
+
+    expect(res.isError).toBeUndefined();
+    const { notice } = withNotice.parse(res.structuredContent);
+    expect(notice).toContain('2026-11-19');
+    expect(notice).toContain('follow_redirects: false');
+    expect(notice).toContain(trickyOld);
+    expect(notice).toContain(trickyNew);
+    expect(notice).toMatch(/no pageview/i);
+    expect(joinedText(res.content)).toContain(quotedNotice(notice));
+    const parsedLines = parseInlineText(joinedText(res.content)).flatMap((block) =>
+      block.split('\n'),
+    );
+    expect(
+      parsedLines.some(
+        (line) =>
+          line.includes(trickyOld) &&
+          line.includes(trickyNew) &&
+          line.includes('2026-11-19') &&
+          line.includes('follow_redirects: false'),
+      ),
+    ).toBe(true);
+  });
+
+  it('still rejects blank and invalid titles when follow_redirects is false', async () => {
+    const blank = await runToolContract(wikipediaGetPageviews, {
+      title: '   ',
+      start: '2026-07-01',
+      end: '2026-07-02',
+      follow_redirects: false,
+    });
+    expect(blank.isError).toBe(true);
+    expect(blank.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } },
+    });
+
+    const invalid = await runToolContract(wikipediaGetPageviews, {
+      title: 'Cat|Dog',
+      start: '2026-07-01',
+      end: '2026-07-02',
+      follow_redirects: false,
+    });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_title' } },
     });
   });
 });

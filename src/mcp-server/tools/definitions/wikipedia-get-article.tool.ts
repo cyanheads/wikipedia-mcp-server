@@ -32,6 +32,7 @@ import {
   isInvalidTitle,
   isMalformedLanguage,
   LEAD_SECTION_TITLE,
+  matchedTitleNotice,
   PAGE_DEFAULT_LIMIT,
   PAGE_MAX_LIMIT,
   redirectInfo,
@@ -47,7 +48,7 @@ const DISAMBIGUATION_NOTICE =
 export const wikipediaGetArticle = tool('wikipedia_get_article', {
   title: 'Get Wikipedia Article',
   description:
-    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read instead of the full text. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders data tables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; a table too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. Section and historical article text mark Module:Chart graphics as "[chart omitted]". Current full articles omit charts, data tables and infoboxes upstream, so read the section for those. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the current full-article path drops them, so read the section for those lists. Page furniture is omitted as well — maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Cite the reported revision_id with revision_url when available. The canonical url opens the current page. A current full read also returns the revision timestamp. Redirect pages are followed automatically, and the citation fields name the target article.',
+    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget and full_text is false, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read or full_text: true instead of the full text. Pass full_text: true on a full read (current or historical) to lift the outline budget and return the full rendered text in one call. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders wikitables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; an outer wikitable or infobox too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. Non-furniture unclassed tables (such as match boxes, tournament draws, and census tables) also render inline as pipe rows, and outer unclassed tables holding nested tables are read through as layout; neither receives a table_index or omission marker, leaving outer wikitable/infobox table_index values unchanged. Small inline icons (<= 30px with alt text) render as bare alt when alone in a cell or line (e.g. Yes/No, chess pieces) and as (alt) beside other text (e.g. winner ticks, cards, flags), while headings and code blocks omit icons. Section and historical article text mark Module:Chart graphics as "[chart omitted]". Current full articles omit charts, data tables, infoboxes and reference lists upstream (any leaf section left empty is named in notice), so read the section for those or call wikipedia_get_references for sources. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the current full-article path drops them, so read the section for those lists. Page furniture is omitted as well — navboxes, sidebars, barboxes, maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Cite the reported revision_id with revision_url when available. The canonical url opens the current page. A current full read also returns the revision timestamp. Redirect pages are followed automatically, and the citation fields name the target article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -62,6 +63,12 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .optional()
       .describe(
         'Section index from wikipedia_get_sections. 0 reads the lead section (Introduction) — the text above the first heading. Omit for the full article. Providing this returns the targeted section plus every subsection nested under it, as plain text.',
+      ),
+    full_text: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Return the full rendered article text even when it exceeds the outline size budget (default false, which outlines long articles). Lifts only the outline budget on full-article reads — current reads still omit tables and charts, and historical reads still omit oversized inline tables. Has no effect when section_index is set.',
       ),
     table_index: z
       .number()
@@ -141,7 +148,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     content: z
       .string()
       .describe(
-        'Plain-text article content. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Formulas read as linear text in that notation (TeX on a wiki that still serves it), with a/b for a fraction (set apart by a space from what it multiplies: 1/2 (a + b)), √(…) for a root, and parentheses grouping a numerator, denominator, or script of more than one part (x = (−b ± √(b² − 4ac))/(2a)); a display formula stands on a line of its own, as does each row of a displayed system of equations, and an inline formula stays in its sentence. Section reads also carry data tables as | cell | cell | rows with a | --- | row under the header. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus a pointer to the targeted-read path.',
+        'Plain-text article content. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Formulas read as linear text in that notation (TeX on a wiki that still serves it), with a/b for a fraction (set apart by a space from what it multiplies: 1/2 (a + b)), √(…) for a root, and parentheses grouping a numerator, denominator, or script of more than one part (x = (−b ± √(b² − 4ac))/(2a)); a display formula stands on a line of its own, as does each row of a displayed system of equations, and an inline formula stays in its sentence. Section and historical reads also carry data and non-furniture unclassed tables as | cell | cell | rows with a | --- | row under the header, and small inline icons (<= 30px) as bare alt when alone in a cell/line or (alt) beside other text. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus pointers to section_index and full_text: true.',
       ),
     section_title: z
       .string()
@@ -159,7 +166,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     truncated: z
       .boolean()
       .describe(
-        'True when a full-article read exceeded the size budget and content is a section outline instead of the full text. Always false for section reads and for full articles within budget.',
+        'True when a full-article read exceeded the size budget (with full_text false) and content is a section outline instead of the full text. Always false for section reads, full_text: true reads, and full articles within budget.',
       ),
     original_length: z
       .number()
@@ -199,11 +206,11 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'Disambiguation-page guidance, redirect guidance, disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable, or that a table read clamped limit.',
+        'Near-match title resolution (naming requested and matched titles), disambiguation-page guidance, redirect guidance, empty-section disclosure on current full reads (naming leaf sections left empty after tables, charts and reference lists are omitted), disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable, or that a table read clamped limit.',
       ),
   },
   enrichmentTrailer: {
-    // The redirect guidance quotes the upstream section an alias targets.
+    // Near-match notices quote caller and matched titles, redirect guidance quotes the target section, and empty-section notices quote upstream heading names.
     notice: { render: quotedNotice },
   },
 
@@ -383,6 +390,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       });
       // `notice` is last-wins, so every condition that has something to say contributes a segment.
       const notices: string[] = [];
+      if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
       if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
       else if (result.disambiguation === undefined) {
         const pinned = revisionId ?? tableRead?.continuation?.revisionId;
@@ -420,6 +428,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       title: input.title,
       language,
       variant,
+      ...(input.full_text && { fullText: true }),
       ...(revisionId !== undefined && { revisionId }),
     });
     let result: Awaited<ReturnType<typeof svc.getArticleFull>>;
@@ -438,41 +447,46 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
 
     // Overflow handling: pre-shape the article into one key per section (so the primitive
     // measures real sections, not one giant `content` blob), then let outlineOnOverflow decide
-    // full vs. outline against this server's domain-tuned byte budget. Section-targeted reads
-    // above never reach here, so they are unaffected.
+    // full vs. outline against this server's domain-tuned byte budget — unless the caller passed
+    // full_text: true to lift the outline budget. Section-targeted reads above never reach here.
     const originalLength = result.content.length;
-    const sectionDoc: Record<string, string> = Object.create(null);
+    const parts =
+      !input.full_text || revisionId === undefined ? splitArticleIntoSections(result.content) : [];
     const seen = new Map<string, number>();
-    const parts = splitArticleIntoSections(result.content);
-    for (const { heading } of parts) seen.set(heading, (seen.get(heading) ?? 0) + 1);
-    const nextSuffix = new Map<string, number>();
     const outlineHeadings = new Map<string, string>();
-    for (const { heading, body } of parts) {
-      let name = heading;
-      if (Object.hasOwn(sectionDoc, name)) {
-        let suffix = nextSuffix.get(heading) ?? 2;
-        do {
-          name = `${heading} (${suffix++})`;
-        } while (seen.has(name) || Object.hasOwn(sectionDoc, name));
-        nextSuffix.set(heading, suffix);
+    let overflow: ReturnType<typeof outlineOnOverflow> | undefined;
+    if (!input.full_text) {
+      const sectionDoc: Record<string, string> = Object.create(null);
+      for (const { heading } of parts) seen.set(heading, (seen.get(heading) ?? 0) + 1);
+      const nextSuffix = new Map<string, number>();
+      for (const { heading, body } of parts) {
+        let name = heading;
+        if (Object.hasOwn(sectionDoc, name)) {
+          let suffix = nextSuffix.get(heading) ?? 2;
+          do {
+            name = `${heading} (${suffix++})`;
+          } while (seen.has(name) || Object.hasOwn(sectionDoc, name));
+          nextSuffix.set(heading, suffix);
+        }
+        // Reserve actual headings before assigning duplicate labels, so a real "Foo (2)" survives.
+        sectionDoc[name] = body;
+        outlineHeadings.set(name, heading);
       }
-      // Reserve actual headings before assigning duplicate labels, so a real "Foo (2)" survives.
-      sectionDoc[name] = body;
-      outlineHeadings.set(name, heading);
-    }
 
-    const reCallNotice =
-      revisionId !== undefined
-        ? `This article is large. Use a listed section_index together with revision_id ${revisionId} on wikipedia_get_article to read a specific section of this revision; call wikipedia_get_sections with revision_id ${revisionId} for unindexed entries. section_index 0 reads ${LEAD_SECTION_TITLE}, the text above the first heading.`
-        : `This article is large. Use a listed section_index with wikipedia_get_article to read a specific section; call wikipedia_get_sections for unindexed entries. section_index 0 reads ${LEAD_SECTION_TITLE}, the text above the first heading.`;
-    const overflow = outlineOnOverflow(sectionDoc, {
-      budget: getServerConfig().articleOverflowBytes,
-      notice: () => reCallNotice,
-    });
+      const reCallNotice =
+        revisionId !== undefined
+          ? `This article is large. Use a listed section_index together with revision_id ${revisionId} on wikipedia_get_article to read a specific section of this revision, or pass full_text: true together with revision_id ${revisionId} to read the full text in one call; call wikipedia_get_sections with revision_id ${revisionId} for unindexed entries. section_index 0 reads ${LEAD_SECTION_TITLE}, the text above the first heading.`
+          : `This article is large. Use a listed section_index with wikipedia_get_article to read a specific section, or pass full_text: true to read the full text in one call; call wikipedia_get_sections for unindexed entries. section_index 0 reads ${LEAD_SECTION_TITLE}, the text above the first heading.`;
+      overflow = outlineOnOverflow(sectionDoc, {
+        budget: getServerConfig().articleOverflowBytes,
+        notice: () => reCallNotice,
+      });
+    }
+    const isOutlined = overflow?.kind === 'outline';
 
     // In the read's variant, so its lines match the converted headings the outline names.
     // Historical reads already carry the revision's own tocdata from action=parse&oldid.
-    const needsToc = overflow.kind === 'outline' || Boolean(result.redirect?.redirect_section);
+    const needsToc = isOutlined || Boolean(result.redirect?.redirect_section);
     const toc =
       result.toc ??
       (needsToc && revisionId === undefined
@@ -480,6 +494,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         : undefined);
     const redirect = result.redirects ? redirectInfo(result.redirects, toc) : result.redirect;
     const notices: string[] = [];
+    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
     if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
     if (needsToc && !toc)
       notices.push(
@@ -492,12 +507,30 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
           : `The alias targets "${redirect.redirect_section}". This remains a full-article read; use wikipedia_get_article with section_index: ${redirect.redirect_section_index}${revisionId !== undefined ? ` and revision_id: ${revisionId}` : ''} to read that section.`,
       );
     }
+    if (!isOutlined && revisionId === undefined) {
+      const emptyLeaves = parts
+        .filter((part, i) => {
+          if (part.level < 2 || part.body !== '') return false;
+          const next = parts[i + 1];
+          return !next || next.level <= part.level;
+        })
+        .map((part) => part.heading);
+      if (emptyLeaves.length === 1) {
+        notices.push(
+          `1 section has no text in a full read, which omits tables, charts and reference lists (${emptyLeaves[0]}); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.`,
+        );
+      } else if (emptyLeaves.length > 1) {
+        notices.push(
+          `${emptyLeaves.length} sections have no text in a full read, which omits tables, charts and reference lists (${emptyLeaves.join(', ')}); read one by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.`,
+        );
+      }
+    }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     ctx.log.info('Article fetched', {
       title: result.title,
       contentLength: originalLength,
-      truncated: overflow.kind === 'outline',
+      truncated: isOutlined,
     });
 
     // The outline cites the same revision the full text would have, so both shapes carry it.
@@ -513,7 +546,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     };
     const pageType = result.disambiguation ? { page_type: 'disambiguation' as const } : {};
 
-    if (overflow.kind === 'outline') {
+    if (overflow?.kind === 'outline') {
       const indices = new Map<string, number>();
       const tocHeadings = new Map<string, Array<string | undefined>>();
       for (const section of toc?.tocdata?.sections ?? []) {

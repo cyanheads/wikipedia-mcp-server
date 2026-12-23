@@ -6,7 +6,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { escapeMarkdown, quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   PAGEVIEW_ACCESS,
@@ -21,6 +21,7 @@ import {
   isBlankTitle,
   isInvalidTitle,
   isMalformedLanguage,
+  matchedTitleNotice,
 } from '@/services/wikipedia/wikipedia-service.js';
 
 const NO_VIEWS_NOTICE =
@@ -36,6 +37,16 @@ function pageviewNotices(result: PageviewsResult): string[] {
   const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
   const monthly = granularity === 'monthly';
   const notices: string[] = [];
+  if (result.movedOn && result.redirectedFrom) {
+    notices.push(
+      `"${result.redirectedFrom}" was moved to "${result.title}" on ${result.movedOn}. Counts above only cover "${result.title}"; query "${result.redirectedFrom}" with follow_redirects: false for pre-move views.`,
+    );
+  }
+  if (result.titleMissing) {
+    notices.push(
+      `No Wikipedia page currently exists at "${result.title}" (it may have been moved without a redirect, deleted, or never existed); counts reflect historical Wikimedia Analytics records for that title.`,
+    );
+  }
   if (result.noViews && start < today) notices.push(NO_VIEWS_NOTICE);
   if (result.partialMonthlyEdges) notices.push(PARTIAL_MONTHLY_EDGES_NOTICE);
 
@@ -68,13 +79,13 @@ function pageviewNotices(result: PageviewsResult): string[] {
 export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
   title: 'Get Wikipedia Article Pageviews',
   description:
-    'Fetch daily or monthly pageview counts for a Wikipedia article from the Wikimedia Analytics Pageviews API (coverage from 2015-07-01 onward). Redirects are resolved automatically through the Wikipedia edition before querying Analytics, reporting the canonical title and redirected_from when an alias was followed, so aliases like "USA" report the target article\'s readership instead of the redirect\'s own traffic. Returns per-period view counts verbatim (upstream may omit zero-view days or return explicit 0 rows), the summed total, and the peak period (earliest date on ties; omitted when no views were recorded). Use granularity "monthly" for multi-month trends (requires at least one complete calendar month in the range) and "daily" for day-level spikes; filter by access ("all-access", "desktop", "mobile-app", "mobile-web") and agent ("user" by default to exclude automated/spider traffic). Unavailable when WIKIPEDIA_BASE_URL points at a non-Wikimedia host.',
+    'Fetch daily or monthly pageview counts for a Wikipedia article from the Wikimedia Analytics Pageviews API (coverage from 2015-07-01 onward). Wikimedia counts views per title, excluding redirects and former titles: when an article was moved, pre-move views stay under the old title (check wikipedia_get_revisions edit comments for earlier titles) and can be read with follow_redirects set to false. By default (follow_redirects true), redirects are resolved through the Wikipedia edition before querying Analytics (falling back once to Wikipedia\'s near-match title lookup when no exact title matches, reported in notice), reporting the canonical title and redirected_from when an alias was followed, and flagging recent moves onto the target title in notice. Returns per-period view counts verbatim (upstream may omit zero-view days or return explicit 0 rows), the summed total, and the peak period (earliest date on ties; omitted when no views were recorded). Use granularity "monthly" for multi-month trends (requires at least one complete calendar month in the range) and "daily" for day-level spikes; filter by access ("all-access", "desktop", "mobile-app", "mobile-web") and agent ("user" by default to exclude automated/spider traffic). Unavailable when WIKIPEDIA_BASE_URL points at a non-Wikimedia host.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
       .string()
       .describe(
-        'Article title (URL-decoded), e.g. "2026 FIFA World Cup final" or "AC/DC". Redirects are followed automatically and a trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
+        'Article title (URL-decoded), e.g. "2026 FIFA World Cup final" or "AC/DC". Counts are tracked per title, excluding redirects and former titles; check wikipedia_get_revisions edit comments for earlier titles after a page move, then pass follow_redirects: false to read pre-move views. Redirects are followed by default and a trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
       ),
     language: languageInput.describe(
       'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple", "gsw", "nb".',
@@ -107,14 +118,24 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       .describe(
         'Client access filter: "all-access" (default), "desktop", "mobile-app", or "mobile-web".',
       ),
+    follow_redirects: z
+      .boolean()
+      .default(true)
+      .describe(
+        'Follow Wikipedia redirects to the canonical article before querying Analytics (default true). Set to false to query Analytics under the normalized title verbatim (without following redirects or near-match fallback) — useful for reading views under a former title from before a page move or under a redirect itself.',
+      ),
   }),
   output: z.object({
-    title: z.string().describe('Resolved canonical article title queried in Analytics.'),
+    title: z
+      .string()
+      .describe(
+        'Article title queried in Analytics (the resolved canonical title when follow_redirects is true, or the normalized requested title when follow_redirects is false). Counts cover only this title, excluding redirects and former titles.',
+      ),
     redirected_from: z
       .string()
       .optional()
       .describe(
-        'Original redirect alias followed to the canonical title. Absent when not a redirect.',
+        'Original redirect alias followed to the canonical title. Absent when not a redirect or when follow_redirects is false.',
       ),
     language: z.string().describe('Wikipedia language edition code queried.'),
     project: z
@@ -162,8 +183,12 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       .string()
       .optional()
       .describe(
-        'Flags empty results, mid-month boundaries, and dates or monthly totals affected by unfinished days or possible publication delays.',
+        'Reports near-match title resolution (when follow_redirects is true), recent page moves whose pre-move views remain under redirected_from, missing pages queried with follow_redirects false, empty results, mid-month boundaries, and dates or monthly totals affected by unfinished days or possible publication delays.',
       ),
+  },
+  enrichmentTrailer: {
+    // Near-match, move, and missing-page notices quote caller or upstream title text.
+    notice: { render: quotedNotice },
   },
 
   errors: [
@@ -176,7 +201,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No Wikipedia article exists for the given title, or the title is blank.',
+      when: 'No Wikipedia article exists for the given title (when follow_redirects is true), or the title is blank.',
       recovery:
         'Use wikipedia_search_articles to discover the correct article title and try again.',
     },
@@ -205,7 +230,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
   ],
 
   async handler(input, ctx) {
-    const { language, start, end, granularity, access, agent } = input;
+    const { language, start, end, granularity, access, agent, follow_redirects } = input;
     const svc = getWikipediaService();
 
     if (isMalformedLanguage(language)) {
@@ -257,12 +282,22 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       granularity,
       access,
       agent,
+      followRedirects: follow_redirects,
     });
 
     let result: Awaited<ReturnType<typeof svc.getPageviews>>;
     try {
       result = await svc.getPageviews(
-        { title: input.title, language, start, end, granularity, access, agent },
+        {
+          title: input.title,
+          language,
+          start,
+          end,
+          granularity,
+          access,
+          agent,
+          followRedirects: follow_redirects,
+        },
         ctx,
       );
     } catch (err) {
@@ -278,6 +313,9 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
 
     // `notice` is last-wins, so combine all applicable notices into one call.
     const notices = pageviewNotices(result);
+    if (result.matchedTitle) {
+      notices.unshift(matchedTitleNotice(input.title, result.matchedTitle));
+    }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     ctx.log.info('Pageviews fetched', {

@@ -6,13 +6,14 @@
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { escapeMarkdown } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { escapeMarkdown, quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   getWikipediaService,
   isBlankTitle,
   isInvalidTitle,
   isMalformedLanguage,
+  matchedTitleNotice,
   type WikipediaService,
 } from '@/services/wikipedia/wikipedia-service.js';
 
@@ -121,7 +122,7 @@ async function applyEditionsFilter(
 export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
   title: 'Get Wikipedia Article Languages',
   description:
-    'List the language editions available for a Wikipedia article. Returns language codes, article titles in each language, and full URLs. Useful for cross-language research and for discovering the correct article title in a target language before fetching it. A popular article exists in hundreds of editions, so pass editions to narrow the answer to the codes you care about — the codes with no article come back under missing, and total_languages still reports the full count. Redirect pages are followed automatically, and source_title reports the resolved article the links belong to. The language parameter specifies which edition to query from.',
+    "List the language editions available for a Wikipedia article. Returns language codes, article titles in each language, and full URLs. Useful for cross-language research and for discovering the correct article title in a target language before fetching it. A popular article exists in hundreds of editions, so pass editions to narrow the answer to the codes you care about — the codes with no article come back under missing, and total_languages still reports the full count. Redirect pages are followed automatically, and source_title reports the resolved article the links belong to. If no exact title matches, falls back once to Wikipedia's near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. The language parameter specifies which edition to query from.",
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -204,7 +205,13 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
     notice: z
       .string()
       .optional()
-      .describe('Guidance when a requested code names no Wikipedia edition.'),
+      .describe(
+        'Near-match title resolution (naming requested and matched titles), or guidance when a requested code names no Wikipedia edition.',
+      ),
+  },
+  enrichmentTrailer: {
+    // Near-match notices quote caller and matched title text.
+    notice: { render: quotedNotice },
   },
 
   errors: [
@@ -297,7 +304,7 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
       }
       throw err;
     }
-    const { title: resolvedTitle, languages } = getLanguagesResult;
+    const { title: resolvedTitle, matchedTitle, languages } = getLanguagesResult;
 
     // With editions given, every requested code is still classified, so a bare article answers
     // with an empty match instead of failing before any code is placed.
@@ -329,12 +336,14 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
       ...(filter && { requested: input.editions?.length, matched: filter.matched.length }),
     });
 
+    const notices: string[] = [];
+    if (matchedTitle) notices.push(matchedTitleNotice(input.title, matchedTitle));
     if (filter?.unknownEditions.length) {
-      // Static text: the codes themselves ride unknown_editions, escaped where format() renders them.
-      ctx.enrich.notice(
+      notices.push(
         'The codes under unknown_editions name no Wikipedia edition. An edition code is a Wikipedia subdomain or language code, such as "ja" (not "jp") or "zh" (not "cn").',
       );
     }
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     return {
       source_title: resolvedTitle,

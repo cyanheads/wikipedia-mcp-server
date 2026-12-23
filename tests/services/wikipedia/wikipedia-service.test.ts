@@ -4,6 +4,7 @@
  * @module tests/services/wikipedia/wikipedia-service.test
  */
 
+import { readFileSync } from 'node:fs';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
@@ -1626,6 +1627,9 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
         const actionStarted = Promise.withResolvers<void>();
         const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
           const url = new URL(typeof input === 'string' ? input : (input as Request).url);
+          if (url.searchParams.get('srwhat') === 'nearmatch') {
+            return Response.json({ batchcomplete: true, query: { search: [] } });
+          }
           if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
             await actionStarted.promise;
             return new Response(JSON.stringify({ status: 404, title: 'Not found.' }), {
@@ -1660,6 +1664,9 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
         const actionFailed = Promise.withResolvers<void>();
         const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
           const url = new URL(typeof input === 'string' ? input : (input as Request).url);
+          if (url.searchParams.get('srwhat') === 'nearmatch') {
+            return Response.json({ batchcomplete: true, query: { search: [] } });
+          }
           if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
             await actionFailed.promise;
             return new Response(JSON.stringify({ status: 404, title: 'Not found.' }), {
@@ -3661,6 +3668,10 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
         }),
       },
       {
+        match: (request) => new URL(request.url).searchParams.get('srwhat') === 'nearmatch',
+        respond: Response.json({ batchcomplete: true, query: { search: [] } }),
+      },
+      {
         match: actionIs('query'),
         // A lookup that never answers on its own.
         respond: (request) => {
@@ -4215,27 +4226,66 @@ describe('WikipediaService.search — pagination (issue #22)', () => {
   });
 });
 
-describe('splitArticleIntoSections — section splitting (issue #23)', () => {
-  it('splits on == Heading == markers with the lead captured as Introduction', () => {
+describe('splitArticleIntoSections — section splitting (issues #23, #119)', () => {
+  it('splits on == Heading == markers with level 1 for the lead and level 2..6 for headings', () => {
     const parts = splitArticleIntoSections(
       'Lead text.\n\n== History ==\n\nHist body.\n\n== Syntax ==\n\nSyntax body.',
     );
     expect(parts).toEqual([
-      { heading: 'Introduction', body: 'Lead text.' },
-      { heading: 'History', body: 'Hist body.' },
-      { heading: 'Syntax', body: 'Syntax body.' },
+      { heading: 'Introduction', level: 1, body: 'Lead text.' },
+      { heading: 'History', level: 2, body: 'Hist body.' },
+      { heading: 'Syntax', level: 2, body: 'Syntax body.' },
+    ]);
+  });
+
+  it('preserves heading levels 2 through 6 and empty section bodies in document order', () => {
+    const parts = splitArticleIntoSections(
+      [
+        '== Level 2 ==',
+        '=== Level 3 ===',
+        '==== Level 4 ====',
+        '===== Level 5 =====',
+        '====== Level 6 ======',
+        '',
+        'Deep body.',
+        '',
+        '== Skipped Parent ==',
+        '==== Skipped Child ====',
+        '== Tail ==',
+      ].join('\n'),
+    );
+    expect(parts).toEqual([
+      { heading: 'Level 2', level: 2, body: '' },
+      { heading: 'Level 3', level: 3, body: '' },
+      { heading: 'Level 4', level: 4, body: '' },
+      { heading: 'Level 5', level: 5, body: '' },
+      { heading: 'Level 6', level: 6, body: 'Deep body.' },
+      { heading: 'Skipped Parent', level: 2, body: '' },
+      { heading: 'Skipped Child', level: 4, body: '' },
+      { heading: 'Tail', level: 2, body: '' },
+    ]);
+  });
+
+  it('distinguishes synthetic lead (level 1) from a real == Introduction == heading (level 2)', () => {
+    const parts = splitArticleIntoSections('Lead.\n\n== Introduction ==\n\n=== Notes ===');
+    expect(parts).toEqual([
+      { heading: 'Introduction', level: 1, body: 'Lead.' },
+      { heading: 'Introduction', level: 2, body: '' },
+      { heading: 'Notes', level: 3, body: '' },
     ]);
   });
 
   it('handles subsection heading levels (=== ... ===)', () => {
     const parts = splitArticleIntoSections('== A ==\n\nA body.\n\n=== A.1 ===\n\nSub body.');
-    expect(parts.map((p) => p.heading)).toEqual(['A', 'A.1']);
-    expect(parts[1]?.body).toBe('Sub body.');
+    expect(parts).toEqual([
+      { heading: 'A', level: 2, body: 'A body.' },
+      { heading: 'A.1', level: 3, body: 'Sub body.' },
+    ]);
   });
 
-  it('returns a single Introduction part when there are no headings', () => {
+  it('returns a single Introduction part with level 1 when there are no headings', () => {
     expect(splitArticleIntoSections('Just a lead, no sections.')).toEqual([
-      { heading: 'Introduction', body: 'Just a lead, no sections.' },
+      { heading: 'Introduction', level: 1, body: 'Just a lead, no sections.' },
     ]);
   });
 
@@ -4329,9 +4379,9 @@ describe('htmlSectionToPlainText — parser HTML rendering (issue #28)', () => {
     expect(text).not.toMatch(/\uFFFF/);
   });
 
-  it('drops a table whole, including one nested inside another', () => {
+  it('drops a furniture table whole, including one nested inside another', () => {
     const nested =
-      '<p>Before.</p><table><tr><td>outer cell<table><tr><td>inner cell</td></tr></table>trailing outer cell</td></tr></table><p>After.</p>';
+      '<p>Before.</p><table class="navbox"><tr><td>outer cell<table><tr><td>inner cell</td></tr></table>trailing outer cell</td></tr></table><p>After.</p>';
     expect(htmlSectionToPlainText(nested)).toBe('Before.\n\nAfter.');
   });
 
@@ -4452,19 +4502,19 @@ describe('htmlSectionToPlainText — layout vs data tables (issue #32)', () => {
     );
   });
 
-  // The two nesting cases below use an unclassed table without `role` — a table the renderer still
-  // drops. A `wikitable` renders since issue #50, and its own nesting cases are covered there.
-  it('drops a layout table nested inside a data table along with its parent', () => {
+  // The two nesting cases below use named furniture (`navbox` / `sidebar`) — tables the renderer
+  // drops explicitly. Ordinary unclassed tables render since issue #115.
+  it('drops a layout table nested inside a furniture table along with its parent', () => {
     const nested =
-      '<p>Lead.</p><table><tbody><tr><td>cell<table role="presentation"><tbody><tr><td><ul><li>list item</li></ul></td></tr></tbody></table>trailing cell</td></tr></tbody></table><p>After.</p>';
+      '<p>Lead.</p><table class="navbox"><tbody><tr><td>cell<table role="presentation"><tbody><tr><td><ul><li>list item</li></ul></td></tr></tbody></table>trailing cell</td></tr></tbody></table><p>After.</p>';
     const text = htmlSectionToPlainText(nested);
     expect(text).toBe('Lead.\n\nAfter.');
     expect(text).not.toContain('list item');
   });
 
-  it('drops a data table nested inside a layout table while keeping the layout table content', () => {
+  it('drops a furniture table nested inside a layout table while keeping the layout table content', () => {
     const nested =
-      '<table role="presentation"><tbody><tr><td><ul><li>keep me</li></ul><table><tbody><tr><td>drop me</td></tr></tbody></table><p>keep me too</p></td></tr></tbody></table>';
+      '<table role="presentation"><tbody><tr><td><ul><li>keep me</li></ul><table class="sidebar"><tbody><tr><td>drop me</td></tr></tbody></table><p>keep me too</p></td></tr></tbody></table>';
     const text = htmlSectionToPlainText(nested);
     expect(text).toBe('- keep me\n\nkeep me too');
     expect(text).not.toContain('drop me');
@@ -6978,7 +7028,7 @@ describe('WikipediaService — titles that name no page (issue #87)', () => {
       code: JsonRpcErrorCode.NotFound,
       message: `No Wikipedia article found for "${title}" in language "en". Use wikipedia_search_articles to find the correct title.`,
     });
-    expect(endpoints(http)).toEqual(['action=query', 'rest']);
+    expect(endpoints(http)).toEqual(['action=query', 'rest', 'action=query']);
   });
 
   /**
@@ -7069,7 +7119,7 @@ describe('WikipediaService — titles that name no page (issue #87)', () => {
       message:
         'No Wikipedia article found for "Special:Random" in language "en". Use wikipedia_search_articles to find the correct title.',
     });
-    expect(endpoints(http)).toEqual(['action=query', 'rest']);
+    expect(endpoints(http)).toEqual(['action=query', 'rest', 'action=query']);
   });
 
   it('gives up on a stalled pre-check at its own 5 s attempt and summarizes from REST', async () => {
@@ -9297,7 +9347,7 @@ describe('rendering compatibility characterization', () => {
   it('keeps nested cell tables flat and excluded furniture invisible', () => {
     expect(
       htmlSectionToPlainText(
-        '<p>Before.</p><table class="wikitable"><tr><th>H</th></tr><tr><td>A<table><tr><td>B</td></tr></table>C</td></tr></table><table class="navbox"><tr><td>hidden</td></tr></table><table><tr><td>chart</td></tr></table><p>After.</p>',
+        '<p>Before.</p><table class="wikitable"><tr><th>H</th></tr><tr><td>A<table><tr><td>B</td></tr></table>C</td></tr></table><table class="navbox"><tr><td>hidden</td></tr></table><div class="barbox"><table><tr><td>chart</td></tr></table></div><p>After.</p>',
       ),
     ).toBe('Before.\n\n| H |\n| --- |\n| A; B; C |\n\nAfter.');
   });
@@ -9422,7 +9472,12 @@ describe('htmlSectionToPlainText — attribute names read whole, never after a h
     [
       'PRESENTATION_ROLE',
       '<p>Before.</p><table data-x-role="presentation"><tr><td>Chart cell</td></tr></table>',
-      'Before.',
+      'Before.\n\n| Chart cell |\n| --- |',
+    ],
+    [
+      'ICON_WIDTH_HEIGHT',
+      '<p>See <img data-x-width="13" data-x-height="13" width="100" height="100" alt="Large"> and <img data-x-width="100" width="13" data-x-height="100" height="13" alt="Icon">.</p>',
+      'See and (Icon).',
     ],
     [
       'CLASS_ATTRIBUTE',
@@ -9806,4 +9861,395 @@ describe('extractReferences — work stays linear in the payload (#72)', () => {
   it('stays linear on a long digit run inside a footnote, 5,000 to 320,000 characters', () => {
     expectLinear((n) => inEntry(fill('1', n)), 5_000);
   });
+});
+
+describe('unclassed tables (#115) and icon alt text (#116) — characterization', () => {
+  it('keeps French bandeau-container metadata hatnotes, math fallback images, and integral glyphs', () => {
+    expect(
+      htmlSectionToPlainText(
+        '<div class="bandeau-container bandeau-section metadata bandeau-niveau-information">Article détaillé : Paris.</div>',
+      ),
+    ).toBe('Article détaillé : Paris.');
+    expect(
+      htmlSectionToPlainText(
+        '<p>Formula <img class="mwe-math-fallback-image-inline" width="13" height="13" alt="x^2"> and <img class="mw-file-element" width="13" height="13" alt="\\oiint">.</p>',
+      ),
+    ).toBe('Formula x^2 and ∯.');
+  });
+
+  it('keeps headings, TOC lines, and pre blocks free of image alt text', () => {
+    const heading = '<img width="13" height="13" alt="Yes"> Overview';
+    expect(tocLineToPlainText(heading)).toBe('Overview');
+    expect(htmlSectionToPlainText(`<h2>${heading}</h2>`)).toBe('== Overview ==');
+    expect(htmlSectionToPlainText('<pre><img width="13" height="13" alt="Yes">code()</pre>')).toBe(
+      '```\ncode()\n```',
+    );
+  });
+
+  it('drops images above 30px or without explicit integer width and height', () => {
+    expect(
+      htmlSectionToPlainText(
+        '<p>A <img width="31" height="13" alt="TooWide"> <img width="13" height="31" alt="TooTall"> <img width="0" height="13" alt="Zero"> <img width="13px" height="13" alt="Px"> <img width="13.5" height="13" alt="Float"> <img width="-5" height="13" alt="Neg"> <img width="13" alt="NoH"> <img data-x-width="13" data-x-height="13" alt="DataOnly"> <img title="width=13 height=13" alt="InTitle"> B</p>',
+      ),
+    ).toBe('A B');
+  });
+});
+
+describe('unclassed tables (#115)', () => {
+  beforeEach(() => vi.restoreAllMocks());
+
+  it('renders leaf unclassed and custom-classed tables as pipe rows with rowspan/colspan', () => {
+    const fevent =
+      '<table class="fevent"><tr><th>Spain</th><th>1–0 (a.e.t.)</th><th>Argentina</th></tr><tr><td>Torres 106\'</td><td></td><td></td></tr></table>';
+    expect(htmlSectionToPlainText(fevent)).toBe(
+      "| Spain | 1–0 (a.e.t.) | Argentina |\n| --- | --- | --- |\n| Torres 106' |  |  |",
+    );
+
+    const draw =
+      '<table><tr><th colspan="2">Semi-finals</th><th>Final</th></tr><tr><td rowspan="2">Alcaraz</td><td>6</td><td rowspan="2">Alcaraz</td></tr><tr><td>7</td></tr></table>';
+    expect(htmlSectionToPlainText(draw)).toBe(
+      '| Semi-finals | Semi-finals | Final |\n| --- | --- | --- |\n| Alcaraz | 6 | Alcaraz |\n| Alcaraz | 7 | Alcaraz |',
+    );
+  });
+
+  it('adds nothing for an empty unclassed leaf table with no cell text or caption', () => {
+    expect(
+      htmlSectionToPlainText(
+        '<p>Before.</p><table><tr><td></td><td>   </td></tr></table><p>After.</p>',
+      ),
+    ).toBe('Before.\n\nAfter.');
+    expect(htmlSectionToPlainText('<table><tr><td></td></tr></table>')).toBe('');
+  });
+
+  it('treats an unclassed table containing a nested table as layout while still dropping nested furniture', () => {
+    const html =
+      '<table><tr><td><table><tr><th>Spain</th></tr><tr><td>Simón</td></tr></table></td><td><table><tr><th>Argentina</th></tr><tr><td>Martínez</td></tr></table></td><td><table class="navbox"><tr><td>Nav</td></tr></table><div class="barbox"><table><tr><td>Bar</td></tr></table></div></td></tr></table>';
+    const text = htmlSectionToPlainText(html);
+    expect(text).toBe('| Spain |\n| --- |\n| Simón |\n\n| Argentina |\n| --- |\n| Martínez |');
+  });
+
+  it('reads through an outer unclassed wrapper around a presentation table and inner leaf tables plus prose commentary', () => {
+    const html =
+      '<table align="right"><tr><td><table class="col-begin" role="presentation"><tr><td><table><tr><td>8</td><td>a8</td></tr></table></td><td><table><tr><td>1</td><td>h1</td></tr></table></td></tr></table>Position after 17.Nc4.</td></tr></table>';
+    expect(htmlSectionToPlainText(html)).toBe(
+      '| 8 | a8 |\n| --- | --- |\n\n| 1 | h1 |\n| --- | --- |\n\nPosition after 17.Nc4.',
+    );
+  });
+
+  it('drops named navbox, sidebar, metadata table, and barbox furniture while preserving whole-token non-matches', () => {
+    const dropped = [
+      '<div class="navbox"><table><tr><td>A</td></tr></table></div>',
+      '<div class="navbox-container"><table><tr><td>B</td></tr></table></div>',
+      '<table class="navbox"><tr><td>C</td></tr></table>',
+      '<table class="navbox-inner"><tr><td>D</td></tr></table>',
+      '<table class="navbox-subgroup"><tr><td>E</td></tr></table>',
+      '<table class="vertical-navbox"><tr><td>F</td></tr></table>',
+      '<table class="sidebar"><tr><td>G</td></tr></table>',
+      '<table class="metadata"><tr><td>H</td></tr></table>',
+      '<div class="barbox"><table><tr><td>I</td></tr></table></div>',
+    ].join('');
+    expect(htmlSectionToPlainText(`<p>Keep.</p>${dropped}<p>End.</p>`)).toBe('Keep.\n\nEnd.');
+
+    const kept =
+      '<table class="my-navbox" data-x-class="metadata"><tr><td>Kept cell</td></tr></table><div class="barbox-extra" data-x-class="barbox">Kept div</div>';
+    expect(htmlSectionToPlainText(kept)).toBe('| Kept cell |\n| --- |\n\nKept div');
+  });
+
+  it('keeps table_index stable and renders newly rendered tables and tables inside newly rendered layout wrappers whole without omission markers', async () => {
+    const huge = 'x'.repeat(DATA_TABLE_MAX_BYTES + 100);
+    const html =
+      `<table class="us-census-pop"><tr><th>Year</th><th>Pop</th></tr><tr><td>1860</td><td>${huge}</td></tr></table>` +
+      `<table><tr><td><table class="wikitable"><tr><th>NestedWiki</th></tr><tr><td>${huge}</td></tr></table><table role="presentation"><tr><td><table class="infobox"><tr><th>Box</th><td>${huge}</td></tr></table></td></tr></table></td></tr></table>` +
+      '<table role="presentation"><tr><td><table class="wikitable"><tr><th>Indexed1</th></tr><tr><td>One</td></tr></table></td></tr></table>' +
+      '<table class="wikitable"><tr><th>Indexed2</th></tr><tr><td>Two</td></tr></table>';
+
+    const inline = htmlSectionToPlainText(html);
+    expect(inline).not.toContain('[table omitted:');
+    expect(inline).toContain(`| 1860 | ${huge} |`);
+    expect(inline).toContain(`| ${huge} |`);
+    expect(inline).toContain(`Box: ${huge}`);
+
+    const svc = initService();
+    vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: { title: 'Seattle', revid: 99, text: html },
+    });
+    const ctx = createMockContext();
+    const t1 = await svc.getArticleSection(
+      'Seattle',
+      9,
+      'en',
+      ctx,
+      articleTableRead('Seattle', 'en', 9, 1, undefined, undefined, ctx),
+    );
+    expect(t1.content).toBe('| Indexed1 |\n| --- |\n| One |');
+    expect(t1.tablePage?.table_count).toBe(2);
+
+    const t2 = await svc.getArticleSection(
+      'Seattle',
+      9,
+      'en',
+      ctx,
+      articleTableRead('Seattle', 'en', 9, 2, undefined, undefined, ctx),
+    );
+    expect(t2.content).toBe('| Indexed2 |\n| --- |\n| Two |');
+  });
+});
+
+describe('icon alt text (#116) and wikidata-linkback fold-in', () => {
+  beforeEach(() => vi.restoreAllMocks());
+
+  it('drops wikidata-linkback edit chrome while ignoring data-x-class and partial-token lookalikes', () => {
+    expect(
+      htmlSectionToPlainText(
+        '<table class="infobox"><tr><th>Site</th><td>paris.fr <span class="noprint wikidata-linkback">Modifier <img alt="Voir et modifier les données sur Wikidata" width="10" height="10" /></span></td></tr></table>',
+      ),
+    ).toBe('Site: paris.fr');
+    expect(
+      htmlSectionToPlainText(
+        '<p><span data-x-class="wikidata-linkback" class="wikidata-linkback-extra">Keep</span></p>',
+      ),
+    ).toBe('Keep');
+  });
+
+  it('drops edition-agnostic Wikidata statement-edit anchors while keeping item links and lookalikes', () => {
+    const enInfobox =
+      '<table class="infobox"><tr><th>Website</th><td><a href="https://seattle.gov">seattle.gov</a> <span class="mw-valign-text-top noprint" typeof="mw:File/Frameless"><a href="https://www.wikidata.org/wiki/Q5083#P856" title="Edit this at Wikidata"><img alt="Edit this at Wikidata" width="10" height="10" /></a></span></td></tr></table>';
+    expect(htmlSectionToPlainText(enInfobox)).toBe('Website: seattle.gov');
+
+    const enTableNoNoprint =
+      '<table class="wikitable"><tr><th>Distro</th><th>Latest</th></tr><tr><td>Debian</td><td>13.8 <span class="mw-valign-text-top" typeof="mw:File/Frameless"><a href="https://www.wikidata.org/wiki/Q106601457?uselang=en#P348" title="Edit this on Wikidata"><img alt="Edit this on Wikidata" width="10" height="10" /></a></span></td></tr></table>';
+    expect(htmlSectionToPlainText(enTableNoNoprint)).toBe(
+      '| Distro | Latest |\n| --- | --- |\n| Debian | 13.8 |',
+    );
+
+    const nlInfobox =
+      '<table class="infobox"><tr><th>Geboortedatum</th><td>14 maart 1879 <span class="mw-valign-text-top"><a href="https://www.wikidata.org/wiki/Q937?uselang=nl#P569" title="Bewerken op Wikidata"><img alt="Bewerken op Wikidata" width="10" height="10" /></a></span></td></tr></table>';
+    expect(htmlSectionToPlainText(nlInfobox)).toBe('Geboortedatum: 14 maart 1879');
+
+    // Ordinary Wikidata item/property links and non-href attribute lookalikes stay intact.
+    expect(
+      htmlSectionToPlainText(
+        '<p><a href="https://www.wikidata.org/wiki/Q42">Douglas Adams</a> and <a href="https://www.wikidata.org/wiki/Property:P31">instance of</a> and <a data-href="https://www.wikidata.org/wiki/Q5083#P856" href="/wiki/Seattle">Seattle</a>.</p>',
+      ),
+    ).toBe('Douglas Adams and instance of and Seattle.');
+  });
+
+  it('drops French hatnote div.bandeau-icone decorative icon cells while keeping hatnote text and bandeau-icone-css', () => {
+    const frHatnote =
+      '<div class="bandeau-container metadata homonymie hatnote"><div class="bandeau-cell bandeau-icone"><span class="noviewer"><a href="/wiki/Aide:Homonymie"><img alt="Page d’aide sur l’homonymie" width="20" height="15" /></a></span></div><div class="bandeau-cell">Pour les articles homonymes, voir <a href="/wiki/Paris_(homonymie)">Paris</a>.</div></div>';
+    expect(htmlSectionToPlainText(frHatnote)).toBe('Pour les articles homonymes, voir Paris.');
+
+    const partialToken =
+      '<div class="bandeau-container bandeau-section metadata"><div class="bandeau-cell bandeau-icone-css loupe">Article détaillé : <a href="/wiki/Plans_de_Paris">Plans de Paris</a>.</div></div>';
+    expect(htmlSectionToPlainText(partialToken)).toBe('Article détaillé : Plans de Paris.');
+  });
+
+  it('renders a lone icon bare in cells, chess piece divs, lists, infoboxes, prose, and footnotes', () => {
+    const table =
+      '<table class="wikitable"><tr><th>Lang</th><th>Code</th><th>ICU</th><th>Google</th><th>MS</th></tr>' +
+      '<tr><td>Abkhaz</td><td>ab</td><td><img width="13" height="13" alt="No"></td><td><span style="display:none">Y</span><img width="13" height="13" alt="Yes"><sup class="reference">[1]</sup></td><td><img width="176" height="176" alt="Bg"><img width="13" height="13" alt="No"></td></tr></table>';
+    expect(htmlSectionToPlainText(table)).toBe(
+      '| Lang | Code | ICU | Google | MS |\n| --- | --- | --- | --- | --- |\n| Abkhaz | ab | No | Yes | No |',
+    );
+
+    const chess =
+      '<table><tr><td colspan="2" rowspan="2"><div class="chess-pieces"><img width="176" height="176" src="board.png"><div><img width="22" height="22" alt="b8 black rook"></div><div><img width="22" height="22" alt="c8 black bishop"></div></div></td></tr><tr></tr></table>';
+    expect(htmlSectionToPlainText(chess)).toBe(
+      '| b8 black rook; c8 black bishop |  |\n| --- | --- |\n| b8 black rook; c8 black bishop |  |',
+    );
+
+    expect(
+      htmlSectionToPlainText(
+        '<ul><li><img width="1" height="1" alt="Min"></li><li><img width="30" height="30" alt="Max"></li></ul>',
+      ),
+    ).toBe('- Min\n- Max');
+    expect(
+      htmlSectionToPlainText(
+        '<table class="infobox"><tr><th>Status</th><td><img width="13" height="13" alt="Active"></td></tr></table>',
+      ),
+    ).toBe('Status: Active');
+    expect(htmlSectionToPlainText('<p><img width="13" height="13" alt="Yes"></p>')).toBe('Yes');
+  });
+
+  it('wraps icons in parentheses beside other text or beside another icon, spacing cleanly', () => {
+    const senate =
+      '<table class="wikitable"><tr><th>Candidates</th></tr><tr><td><ul><li><span style="color:#0044C9">▌</span><span><img alt="Green tick" width="13" height="13" /></span><span style="display:none">Y</span> <b>Adam Schiff</b> (Democratic) 58.8%</li></ul></td></tr></table>';
+    expect(htmlSectionToPlainText(senate)).toBe(
+      '| Candidates |\n| --- |\n| ▌ (Green tick) Adam Schiff (Democratic) 58.8% |',
+    );
+
+    const cards =
+      '<table><tr><td><img alt="Yellow card" width="10" height="13" />&#160;82\'&#160;<img alt="Yellow-red card" width="12" height="12" />&#160;90+3\'</td></tr></table>';
+    expect(htmlSectionToPlainText(cards)).toBe(
+      "| (Yellow card) 82' (Yellow-red card) 90+3' |\n| --- |",
+    );
+
+    expect(
+      htmlSectionToPlainText(
+        '<p>Foo<img alt="Yes" width="13" height="13">. (2023 <img alt="en diminution" width="11" height="11">) <img alt="A" width="13" height="13"><img alt="B" width="13" height="13"></p>',
+      ),
+    ).toBe('Foo (Yes). (2023 (en diminution)) (A) (B)');
+
+    expect(
+      htmlSectionToPlainText(
+        '<table><tr><td><img alt="Yellow card" width="10" height="13"><img alt="Red card" width="10" height="13"></td></tr></table>',
+      ),
+    ).toBe('| (Yellow card) (Red card) |\n| --- |');
+  });
+
+  it('drops icons inside dropped ancestors, on hidden imgs, and when alt is empty or whitespace-only', () => {
+    const html =
+      '<p>Keep' +
+      '<figure><img width="13" height="13" alt="Fig"></figure>' +
+      '<span style="display:none"><img width="13" height="13" alt="Hidden"></span>' +
+      '<img style="display:none" width="13" height="13" alt="SelfHidden">' +
+      '<div class="infobox-caption"><img width="13" height="13" alt="Cap"></div>' +
+      '<div class="navbox"><img width="13" height="13" alt="Nav"></div>' +
+      '<sup class="reference"><img width="13" height="13" alt="Ref"></sup>' +
+      '<img width="13" height="13" alt="">' +
+      '<img width="13" height="13" alt="   ">' +
+      '<img width="13" height="13" alt="&nbsp;">' +
+      '<img width="13" height="13">' +
+      '</p>';
+    expect(htmlSectionToPlainText(html)).toBe('Keep');
+  });
+
+  it('decodes icon alt entities once without stripping tag-like text, and round-trips pipes and Markdown safely', () => {
+    const html =
+      '<table class="wikitable"><tr><th>Col</th></tr>' +
+      '<tr><td><img width="13" height="13" alt="Drapeau de l&#39;Italie"></td></tr>' +
+      '<tr><td><img width="13" height="13" alt="&amp;lt;tag&amp;gt; and &lt;b&gt;bold&lt;/b&gt;"></td></tr>' +
+      '<tr><td><img width="13" height="13" alt="A | B *c*"></td></tr></table>' +
+      '<p>Lead <img width="13" height="13" alt="&#xFFFF;0&#xFFFF;"> tail</p><pre>code</pre>';
+    const plain = htmlSectionToPlainText(html);
+    expect(plain).toBe(
+      "| Col |\n| --- |\n| Drapeau de l'Italie |\n| &lt;tag&gt; and <b>bold</b> |\n| A \\| B *c* |\n\nLead (&#xFFFF;0&#xFFFF;) tail\n\n```\ncode\n```",
+    );
+    expect(plain).not.toMatch(/\uFFFF/);
+    const md = escapeMarkdownOutsideBlocks(plain);
+    expect(md).toContain('| A \\| B \\*c\\* |');
+    expect(readBackText(escapeMarkdownOutsideBlocks('Lead (A *b* &lt;tag&gt;) tail'))).toBe(
+      'Lead (A *b* &lt;tag&gt;) tail',
+    );
+  });
+
+  it('renders footnote icons through extractReferences and pages icon-only rows through table_index', async () => {
+    const refs = extractReferences(
+      '<ol class="references"><li id="cite_note-1"><span class="reference-text"><img width="9" height="14" alt="Accès payant"> Le Monde.</span></li></ol>',
+    );
+    expect(refs.references[0]?.text).toBe('(Accès payant) Le Monde.');
+
+    const svc = initService();
+    const html =
+      '<table class="wikitable"><tr><th>Lang</th><th>Yes/No</th></tr>' +
+      '<tr><td><img width="13" height="13" alt="Yes"></td><td><img width="13" height="13" alt="No"></td></tr>' +
+      '<tr><td>Abkhaz</td><td><img width="13" height="13" alt="Yes"></td></tr></table>';
+    vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: { title: 'MT', revid: 55, text: html },
+    });
+    const ctx = createMockContext();
+    const first = await svc.getArticleSection(
+      'MT',
+      2,
+      'en',
+      ctx,
+      articleTableRead('MT', 'en', 2, 1, undefined, 2, ctx),
+    );
+    expect(first.content).toBe('| Lang | Yes/No |\n| --- | --- |\n| Yes | No |');
+    expect(first.tablePage).toMatchObject({ table_rows: 3, rows_returned: 2, row_offset: 0 });
+    const second = await svc.getArticleSection(
+      'MT',
+      2,
+      'en',
+      ctx,
+      articleTableRead('MT', 'en', 2, 1, first.tablePage?.next_cursor, 2, ctx),
+    );
+    expect(second.content).toBe('| Lang | Yes/No |\n| --- | --- |\n| Abkhaz | Yes |');
+    expect(second.tablePage?.next_cursor).toBeUndefined();
+  });
+
+  it('matches verbatim captured upstream HTML fixtures for #115, #116, and fr-seine footnotes', () => {
+    const { cases } = JSON.parse(
+      readFileSync(
+        new URL('../../fixtures/tables/unclassed-and-icons.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { cases: Record<string, string> };
+
+    expect(htmlSectionToPlainText(cases.wc2026_fevent as string)).toBe(
+      "| Spain | 1–0 (a.e.t.) | Argentina |\n| --- | --- | --- |\n| Torres 106' |  |  |",
+    );
+    expect(htmlSectionToPlainText(cases.wc2026_enzo_row as string)).toBe(
+      "| CM | 24 | Enzo Fernández | (Yellow card) 82' (Yellow-red card) 90+3' |\n| --- | --- | --- | --- |",
+    );
+    expect(htmlSectionToPlainText(cases.us_senate_california as string)).toContain(
+      '▌ (Green tick) Adam Schiff (Democratic) 58.8%; ▌Steve Garvey (Republican) 41.2%',
+    );
+    expect(htmlSectionToPlainText(cases.fr_paris_wikidata_linkback as string)).toBe(
+      'Site web: paris.fr',
+    );
+    expect(htmlSectionToPlainText(cases.mt_apps_abkhaz_row as string)).toBe(
+      '| Abkhaz | ab | No | Yes | No | No | Yes | No | No | No | No |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    );
+
+    const frSeine = JSON.parse(
+      readFileSync(new URL('../../fixtures/references/fr-seine.json', import.meta.url), 'utf8'),
+    ) as { parse?: { text?: string }; html?: string };
+    const { references } = extractReferences(frSeine.parse?.text ?? frSeine.html ?? '');
+    const paywalled = references.find((ref) => ref.id === 'cite_note-:0-65');
+    expect(paywalled?.text).toContain(
+      '« A Paris, le réseau de froid lutte contre la canicule » (Accès payant), sur lemonde.fr',
+    );
+  });
+});
+
+describe('unclassed tables (#115) and icon alt text (#116) — linear-time bounds', () => {
+  const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+
+  // Each scan stays linear across a 64x input-size span (ratio < 256).
+  it.each([
+    ['unclosed img openers with trailing close', (n: number) => `${fill('<img ', n)}>`],
+    ['unclosed img openers without close', (n: number) => fill('<img ', n)],
+    ['unclosed nested tables', (n: number) => fill('<table>', n)],
+    [
+      'balanced nested tables',
+      (n: number) => `${fill('<table>', n / 2)}${fill('</table>', n / 2)}`,
+    ],
+    [
+      'data-prefixed width and height attributes',
+      (n: number) => `<img${fill(' data-x-width="13" data-x-height="13"', n)} alt="x">`,
+    ],
+    ['valueless icon attribute names', (n: number) => `<img${fill(' width height alt', n)}>`],
+    [
+      'long icon alt attribute',
+      (n: number) => `<img width="13" height="13" alt="${'a'.repeat(n)}">`,
+    ],
+    [
+      'many small icons on one line',
+      (n: number) => fill('<img width="13" height="13" alt="x">', n),
+    ],
+    [
+      'long line with icon and break',
+      (n: number) => `<img width="13" height="13" alt="x">${fill('§1 x', n)}\ny`,
+    ],
+    [
+      'breaks throughout with icon',
+      (n: number) => `<img width="13" height="13" alt="x">${fill('  \r\n', n)}`,
+    ],
+  ])(
+    'stays linear on %s (1,250 to 80,000)',
+    (_label, shape) => {
+      expectLinearGrowth(htmlSectionToPlainText, shape, 1_250);
+    },
+    0,
+  );
+
+  it('stays linear on long icon alt and nested tables (5,000 to 320,000)', () => {
+    expectLinearGrowth(
+      htmlSectionToPlainText,
+      (n) => `<img width="13" height="13" alt="${'a'.repeat(n)}">`,
+      5_000,
+    );
+    expectLinearGrowth(htmlSectionToPlainText, (n) => fill('<table>', n), 5_000);
+  }, 0);
 });

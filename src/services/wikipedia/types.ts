@@ -114,6 +114,8 @@ export type ActionSearchRaw = {
  */
 export type ActionExtractsRaw = {
   query?: {
+    normalized?: Array<{ from?: string; to?: string }>;
+    converted?: Array<{ from?: string; to?: string }>;
     redirects?: ActionRedirectRaw[];
     interwiki?: ActionInterwikiRaw[];
     pages?: Record<
@@ -221,6 +223,8 @@ export type ActionParseTextRaw = {
  */
 export type ActionLangLinksRaw = {
   query?: {
+    normalized?: Array<{ from?: string; to?: string }>;
+    converted?: Array<{ from?: string; to?: string }>;
     interwiki?: ActionInterwikiRaw[];
     pages?: Record<
       string,
@@ -228,7 +232,7 @@ export type ActionLangLinksRaw = {
         pageid?: number;
         /** Resolved article title — the redirect target when the request followed one. */
         title?: string;
-        missing?: string;
+        missing?: boolean | string;
         langlinks?: Array<{
           lang: string;
           /** formatversion=2: plain key. formatversion=1 used `'*'` — no longer used. */
@@ -367,6 +371,28 @@ export type PageviewItem = {
   views: number;
 };
 
+/** One raw move-log entry returned by `action=query&list=logevents&letype=move` (`formatversion=2`). */
+export type ActionMoveLogEventRaw = {
+  logid?: number;
+  title?: string;
+  timestamp?: string;
+  params?: {
+    target_ns?: number;
+    target_title?: string;
+    suppressredirect?: boolean;
+  };
+};
+
+/**
+ * Action API move-log response (`action=query&list=logevents&letype=move`, `formatversion=2`).
+ */
+export type ActionMoveLogRaw = {
+  query?: {
+    logevents?: ActionMoveLogEventRaw[];
+  };
+  error?: ActionApiErrorRaw;
+};
+
 /** Parameters accepted by {@link WikipediaService.getPageviews}. */
 export type PageviewsQuery = {
   title: string;
@@ -376,11 +402,13 @@ export type PageviewsQuery = {
   granularity: PageviewGranularity;
   access: PageviewAccess;
   agent: PageviewAgent;
+  followRedirects?: boolean;
 };
 
 /** Normalized pageviews result returned by {@link WikipediaService.getPageviews}. */
 export type PageviewsResult = {
   title: string;
+  matchedTitle?: string;
   redirectedFrom?: string;
   language: string;
   project: string;
@@ -394,6 +422,10 @@ export type PageviewsResult = {
   items: PageviewItem[];
   noViews: boolean;
   partialMonthlyEdges: boolean;
+  /** UTC `YYYY-MM-DD` date of the most recent move from `redirectedFrom` to `title` on or after `start`. */
+  movedOn?: string;
+  /** True when `followRedirects` is `false` and no Wikipedia page currently exists at `title`. */
+  titleMissing?: boolean;
 };
 
 /** Direction accepted by MediaWiki `prop=revisions` (`rvdir`). */
@@ -424,6 +456,7 @@ export type ActionRevisionsRaw = {
   };
   query?: {
     normalized?: Array<{ from?: string; to?: string }>;
+    converted?: Array<{ from?: string; to?: string }>;
     redirects?: ActionRedirectRaw[];
     interwiki?: ActionInterwikiRaw[];
     pages?: Array<
@@ -467,6 +500,7 @@ export type RevisionsQuery = {
 /** Normalized revision-history page returned by {@link WikipediaService.getRevisions}. */
 export type RevisionsResult = {
   title: string;
+  matchedTitle?: string;
   pageid?: number;
   url?: string;
   redirectedFrom?: string;

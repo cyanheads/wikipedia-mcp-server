@@ -6,6 +6,7 @@
 
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type {
+  ActionMoveLogEventRaw,
   AnalyticsPageviewItemRaw,
   PageviewAccess,
   PageviewAgent,
@@ -230,4 +231,23 @@ export function normalizePageviewsItems(rawItems: readonly AnalyticsPageviewItem
     total,
     ...(peak && { peak }),
   };
+}
+
+/**
+ * Find the most recent move date (`YYYY-MM-DD`, UTC) in MediaWiki's newest-first `logevents` list
+ * where `params.target_title` equals `targetTitle` and the UTC date is on or after `start`.
+ */
+export function findRecentMoveDate(
+  events: readonly ActionMoveLogEventRaw[],
+  targetTitle: string,
+  start: string,
+): string | undefined {
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue;
+    if (event.params?.target_title !== targetTitle) continue;
+    if (typeof event.timestamp !== 'string') continue;
+    const date = event.timestamp.slice(0, 10);
+    if (parseCalendarDate(date) && date >= start) return date;
+  }
+  return undefined;
 }

@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdown, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { escapeMarkdown, quotedNotice, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   parseRevisionId,
@@ -25,6 +25,7 @@ import {
   isMalformedLanguage,
   LEAD_SECTION_INDEX,
   LEAD_SECTION_TITLE,
+  matchedTitleNotice,
 } from '@/services/wikipedia/wikipedia-service.js';
 
 /**
@@ -55,7 +56,7 @@ function unindexedNotice(count: number): string {
 export const wikipediaGetSections = tool('wikipedia_get_sections', {
   title: 'Get Wikipedia Article Sections',
   description:
-    'Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. "2.1"), section_index values, and the reported revision_id with its revision_url when available. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia\'s own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section, or pass optional revision_id (from wikipedia_get_revisions or a prior read) to inspect a historical revision\'s section structure. Headings transcluded from another page have no section_index of their own and are left out, with a notice giving their count; wikipedia_get_article returns each inside the listed section above it. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically.',
+    "Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. \"2.1\"), section_index values, and the reported revision_id with its revision_url when available. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia's own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section, or pass optional revision_id (from wikipedia_get_revisions or a prior read) to inspect a historical revision's section structure. Headings transcluded from another page have no section_index of their own and are left out, with a notice giving their count; wikipedia_get_article returns each inside the listed section above it. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically. If no exact title matches, falls back once to Wikipedia's near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.",
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -138,8 +139,12 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       .string()
       .optional()
       .describe(
-        'Guidance for a disambiguation page, whose sections group candidate articles, and the count of transcluded headings left out of sections.',
+        'Near-match title resolution (naming requested and matched titles), guidance for a disambiguation page, whose sections group candidate articles, and the count of transcluded headings left out of sections.',
       ),
+  },
+  enrichmentTrailer: {
+    // Near-match notices quote caller and matched title text.
+    notice: { render: quotedNotice },
   },
 
   errors: [
@@ -295,8 +300,9 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
 
     ctx.log.info('Sections fetched', { title: input.title, count: result.sections.length });
 
-    // One notice call carries both: a second ctx.enrich.notice() would replace the first.
+    // One notice call carries all active notices: a second ctx.enrich.notice() would replace the first.
     const notices: string[] = [];
+    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
     if (result.disambiguation) {
       notices.push(
         'This is a disambiguation page: its sections group the articles the title can refer to rather than covering one topic. Use wikipedia_search_articles to find the intended article, or pass a candidate title the page lists to wikipedia_get_article.',

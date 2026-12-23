@@ -213,10 +213,11 @@ it('checks a genuine miss only once and keeps the original recovery', async () =
   });
   expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'not_found' } } });
   expect(text(result)).toContain('wikipedia_search_articles');
-  expect(calls.map((p) => p.get('action'))).toEqual(['parse', 'query']);
+  // parse miss + #102 conversion lookup + #118 nearmatch lookup (0 retries).
+  expect(calls.map((p) => p.get('action'))).toEqual(['parse', 'query', 'query']);
 });
 
-it.each(['lookup', 'retry', 'empty', 'incomplete'] as const)(
+it.each(['lookup', 'retry', 'empty', 'incomplete', 'empty-pages', 'blank-page'] as const)(
   'does not infer an absent article from a failed conversion (%s)',
   async (failure) => {
     const http = createFetchMock([
@@ -227,6 +228,8 @@ it.each(['lookup', 'retry', 'empty', 'incomplete'] as const)(
           if (params.get('page') === input.title) return Response.json(missing);
           if (failure === 'empty') return Response.json({});
           if (failure === 'incomplete') return Response.json({ query: { converted: [{}] } });
+          if (failure === 'empty-pages') return Response.json({ query: { pages: [] } });
+          if (failure === 'blank-page') return Response.json({ query: { pages: [{}] } });
           if (failure === 'retry' && params.has('titles')) {
             return Response.json({
               query: { converted: [{ from: input.title, to: stored.title }] },
@@ -251,13 +254,174 @@ it.each(['lookup', 'retry', 'empty', 'incomplete'] as const)(
   },
 );
 
+it.each([
+  [
+    'wikipedia_get_sections (uz Al-Nassr)',
+    'uz',
+    'https://uz.wikipedia.org',
+    'Al-Nassr',
+    324761,
+    () => runToolContract(wikipediaGetSections, { title: 'Al-Nassr', language: 'uz' }),
+  ],
+  [
+    'wikipedia_get_article section_index 0 (uz Al-Nassr)',
+    'uz',
+    'https://uz.wikipedia.org',
+    'Al-Nassr',
+    324761,
+    () =>
+      runToolContract(wikipediaGetArticle, {
+        title: 'Al-Nassr',
+        language: 'uz',
+        section_index: 0,
+      }),
+  ],
+  [
+    'wikipedia_get_references (sr El Once, Pánuco)',
+    'sr',
+    'https://sr.wikipedia.org',
+    'El Once, Pánuco',
+    2530124,
+    () => runToolContract(wikipediaGetReferences, { title: 'El Once, Pánuco', language: 'sr' }),
+  ],
+] as const)(
+  'returns not_found with search hint when a redirect targets a missing page on %s',
+  async (label, language, host, title, pageid, read) => {
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { [language]: host },
+      fetchedAt: '2026-12-22T00:00:00.000Z',
+    });
+    const actions: string[] = [];
+    const http = createFetchMock([
+      {
+        match: () => true,
+        respond: (request) => {
+          const p = new URL(request.url).searchParams;
+          actions.push(p.get('action') ?? '');
+          if (p.get('action') === 'parse') {
+            return Response.json({
+              error: { code: 'missingtitle', info: "The page you specified doesn't exist." },
+            });
+          }
+          if (p.get('prop') === 'pageprops') {
+            return Response.json({
+              batchcomplete: true,
+              query: {
+                redirects: [{ from: title, to: 'Missing target' }],
+                pages: [{ ns: 0, title: 'Missing target', missing: true }],
+              },
+            });
+          }
+          return Response.json({
+            batchcomplete: true,
+            query: { pages: [{ pageid, ns: 0, title }] },
+          });
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await read();
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'not_found' },
+      },
+    });
+    expect(text(result)).toContain('wikipedia_search_articles');
+    expect(text(result)).not.toContain('could not resolve the title spelling');
+    // Section reads also issue a parallel best-effort disambiguation query; sections and references make parse + #102 query + #118 nearmatch (0 retries).
+    if (!label.includes('section_index')) {
+      expect(actions).toEqual(['parse', 'query', 'query']);
+    }
+  },
+);
+
+it('returns not_found for redirect-to-missing on language "en" under WIKIPEDIA_BASE_URL', async () => {
+  initWikipediaService(
+    {} as AppConfig,
+    createInMemoryStorage(),
+    'test',
+    'https://wiki.internal.example',
+  );
+  const actions: string[] = [];
+  const http = createFetchMock([
+    {
+      match: () => true,
+      respond: (request) => {
+        const p = new URL(request.url).searchParams;
+        actions.push(p.get('action') ?? '');
+        if (p.get('action') === 'parse') {
+          return Response.json({
+            error: { code: 'missingtitle', info: "The page you specified doesn't exist." },
+          });
+        }
+        return Response.json({
+          batchcomplete: true,
+          query: { pages: [{ pageid: 42, ns: 0, title: 'BrokenRedirect' }] },
+        });
+      },
+    },
+  ]);
+  http.install();
+  onTestFinished(() => http.restore());
+
+  const result = await runToolContract(wikipediaGetSections, {
+    title: 'BrokenRedirect',
+    language: 'en',
+  });
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'not_found' },
+    },
+  });
+  expect(text(result)).toContain('wikipedia_search_articles');
+  expect(actions).toEqual(['parse', 'query', 'query']);
+});
+
+it.each([
+  ['invalid', { pages: [{ title: 'BadTitle', invalid: true, invalidreason: 'Bad characters' }] }],
+  ['special', { pages: [{ ns: -1, title: 'Special:BlankPage', special: true }] }],
+  ['interwiki', { interwiki: [{ title: 'wikt:cat', iw: 'wikt' }] }],
+] as const)(
+  'keeps rejecting unnameable lookup entries as invalid_title (%s)',
+  async (_kind, query) => {
+    const http = createFetchMock([
+      {
+        match: () => true,
+        respond: (request) => {
+          const p = new URL(request.url).searchParams;
+          if (p.get('action') === 'parse') return Response.json(missing);
+          return Response.json({ batchcomplete: true, query });
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await runToolContract(wikipediaGetSections, input);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_title' },
+      },
+    });
+  },
+);
+
 it('does not start another lookup when the converted parse also misses', async () => {
   const calls = upstream(() =>
     Response.json({ query: { converted: [{ from: input.title, to: '已刪除' }] } }),
   );
   const result = await runToolContract(wikipediaGetSections, input);
   expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'not_found' } } });
-  expect(calls.map((p) => p.get('action'))).toEqual(['parse', 'query', 'parse']);
+  // parse miss + #102 conversion + converted parse miss + #118 nearmatch (0 further parse retries).
+  expect(calls.map((p) => p.get('action'))).toEqual(['parse', 'query', 'parse', 'query']);
   expect(text(result)).toContain('電磁感應');
 });
 

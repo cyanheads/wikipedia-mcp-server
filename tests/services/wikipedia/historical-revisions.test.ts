@@ -302,14 +302,75 @@ describe('wikipedia_get_article — historical full-article reads with revision_
     expect(out.content).toContain('(section_index: 1)');
     expect(out.content).toContain('(section_index: 2)');
     expect(out.content).not.toContain('T-1');
-    // Outline guidance tells caller to pass revision_id alongside section_index.
+    // Outline guidance tells caller to pass revision_id alongside section_index or full_text: true.
     expect(out.content).toContain(`revision_id ${GSF_REV}`);
+    expect(out.content).toContain(`full_text: true together with revision_id ${GSF_REV}`);
     expect(out.notice).toBeUndefined();
     // Only ONE upstream call — no current-page getArticleToc call!
     expect(http.calls).toHaveLength(1);
     expect(parseInlineText(contentText(result))).toEqual(
-      expect.arrayContaining([expect.stringContaining(`revision_id ${GSF_REV}`)]),
+      expect.arrayContaining([
+        expect.stringContaining(`full_text: true together with revision_id ${GSF_REV}`),
+      ]),
     );
+  });
+
+  it('returns full historical text on full_text: true without outlining, without TOC-unavailable or empty-section notices, while keeping the inline table cap (#119, #120)', async () => {
+    const bigBody = 'Seattle burned through Pioneer Square. '.repeat(2_500);
+    const bigRows = Array.from(
+      { length: 500 },
+      (_, i) => `<tr><td>Row ${i}</td><td>${'x'.repeat(90)}</td></tr>`,
+    ).join('');
+    const bigTable = `<table class="wikitable"><tr><th>Name</th><th>Value</th></tr>${bigRows}</table>`;
+    const http = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: Response.json({
+          parse: {
+            title: 'Great Seattle Fire',
+            pageid: GSF_PAGEID,
+            revid: GSF_REV,
+            // Omit tocdata intentionally and include an empty heading + oversized table.
+            text: `<div class="mw-parser-output"><p>Lead paragraph.</p><h2>Early Seattle</h2><p>${bigBody}</p><h2>Data</h2>${bigTable}<h2>References</h2></div>`,
+            properties: {},
+          },
+        }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await runToolContract(wikipediaGetArticle, {
+      title: 'Great Seattle Fire',
+      revision_id: GSF_REV,
+      full_text: true,
+    });
+    expect(result.isError).toBeFalsy();
+    const out = result.structuredContent as {
+      truncated: boolean;
+      original_length?: number;
+      sections_suggested?: boolean;
+      content: string;
+      revision_id: string;
+      last_modified?: string;
+      notice?: string;
+    };
+    expect(out.truncated).toBe(false);
+    expect(out.original_length).toBeUndefined();
+    expect(out.sections_suggested).toBeUndefined();
+    expect(out.last_modified).toBeUndefined();
+    expect(out.revision_id).toBe(String(GSF_REV));
+    // No spurious TOC-unavailable notice (tocdata omitted, no redirect_section) and no #119 notice (historical).
+    expect(out.notice).toBeUndefined();
+    expect(out.content).toContain('== Early Seattle ==');
+    expect(out.content).toContain('Seattle burned through Pioneer Square.');
+    expect(out.content).toContain('[table omitted: 501 rows — call with section_index to read]');
+    expectPermalink(result, GSF_REV);
+    expect(contentText(result)).toContain('== Early Seattle ==');
+    expect(contentText(result)).toContain(
+      '\\[table omitted: 501 rows — call with section\\_index to read\\]',
+    );
+    expect(http.calls).toHaveLength(1);
   });
 
   it('forwards variant on historical full-article read', async () => {

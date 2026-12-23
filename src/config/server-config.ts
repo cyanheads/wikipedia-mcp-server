@@ -24,7 +24,7 @@ const ServerConfigSchema = z.object({
     .positive()
     .default(80_000)
     .describe(
-      'Byte budget above which a full-article read (wikipedia_get_article without section_index) returns a section outline instead of the full text. Tuned for this domain: ordinary articles run large (Dog ~51 KB, Python ~40 KB) and stay whole, while only genuine mega-articles (World War II ~86 KB, United States ~94 KB) outline. Section-targeted reads are never affected.',
+      'Byte budget above which a full-article read (wikipedia_get_article without section_index, unless full_text is true) returns a section outline instead of the full text. Tuned for this domain: ordinary articles run large (Dog ~51 KB, Python ~40 KB) and stay whole, while only genuine mega-articles (World War II ~86 KB, United States ~94 KB) outline. Section-targeted reads and full_text: true reads are never affected.',
     ),
 });
 

@@ -6,7 +6,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdown, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
+import { escapeMarkdown, quotedNotice, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
 import {
   decodeRevisionsCursor,
@@ -18,6 +18,7 @@ import {
   isBlankTitle,
   isInvalidTitle,
   isMalformedLanguage,
+  matchedTitleNotice,
   PAGE_DEFAULT_LIMIT,
   PAGE_MAX_LIMIT,
 } from '@/services/wikipedia/wikipedia-service.js';
@@ -116,7 +117,7 @@ type RevisionsOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
   title: 'Get Wikipedia Article Revisions',
   description:
-    'List an article\'s revision history metadata (revision_id, parent_id, timestamp, user, comment, size, minor) from the MediaWiki Action API prop=revisions. Filter by an optional inclusive UTC window using start and end — bare YYYY-MM-DD dates expand to full UTC days (T00:00:00Z for start, T23:59:59Z for end, so start === end covers the whole day), and full ISO 8601 timestamps with Z or an explicit ±HH:MM offset normalize to UTC. Use direction "older" (default, newest-first) or "newer" (oldest-first). Returns up to limit revisions per page (default 25; values above 500 are clamped with a notice) and an opaque next_cursor when more revisions remain; pass next_cursor as cursor with the same title, language, start, end, and direction (limit may change between pages). No total count is available upstream, so page until next_cursor is absent to count edits in a window. Revision-deleted editor names or edit summaries omit the text field and set user_hidden or comment_hidden to true; empty edit summaries return comment: ""; the initial revision omits parent_id. Redirects are followed automatically and reported via redirected_from and redirect_section.',
+    'List an article\'s revision history metadata (revision_id, parent_id, timestamp, user, comment, size, minor) from the MediaWiki Action API prop=revisions. Filter by an optional inclusive UTC window using start and end — bare YYYY-MM-DD dates expand to full UTC days (T00:00:00Z for start, T23:59:59Z for end, so start === end covers the whole day), and full ISO 8601 timestamps with Z or an explicit ±HH:MM offset normalize to UTC. Use direction "older" (default, newest-first) or "newer" (oldest-first). Returns up to limit revisions per page (default 25; values above 500 are clamped with a notice) and an opaque next_cursor when more revisions remain; pass next_cursor as cursor with the same title, language, start, end, and direction (limit may change between pages). No total count is available upstream, so page until next_cursor is absent to count edits in a window. Revision-deleted editor names or edit summaries omit the text field and set user_hidden or comment_hidden to true; empty edit summaries return comment: ""; the initial revision omits parent_id. Redirects are followed automatically and reported via redirected_from and redirect_section. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -165,8 +166,12 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       .string()
       .optional()
       .describe(
-        'Guidance when no revisions exist in the requested window, or when limit was clamped to the 500-revision page cap.',
+        'Near-match title resolution (naming requested and matched titles), guidance when no revisions exist in the requested window, or when limit was clamped to the 500-revision page cap.',
       ),
+  },
+  enrichmentTrailer: {
+    // Near-match notices quote caller and matched title text.
+    notice: { render: quotedNotice },
   },
 
   errors: [
@@ -308,6 +313,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
 
     // `notice` is last-wins, so combine all applicable notices into one call.
     const notices: string[] = [];
+    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
     if (result.requestedLimit > result.appliedLimit) {
       notices.push(
         `Requested limit ${result.requestedLimit} was clamped to ${result.appliedLimit} revisions per page.`,

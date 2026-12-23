@@ -1472,6 +1472,9 @@ describe('wikipedia_get_summary — script variants through the real service (#8
       const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const url = new URL(typeof input === 'string' ? input : (input as Request).url);
         if (url.searchParams.get('meta') === 'siteinfo') return Response.json(SR_SITEINFO);
+        if (url.searchParams.get('srwhat') === 'nearmatch') {
+          return Response.json({ batchcomplete: true, query: { search: [] } });
+        }
         if (url.pathname.startsWith('/api/rest_v1/page/summary/')) {
           await extractStarted.promise;
           return new Response(JSON.stringify({ status: 404, title: 'Not found.' }), {

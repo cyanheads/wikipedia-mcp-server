@@ -29,6 +29,7 @@ import { linearizeMathml } from './mathml.js';
 import {
   ANALYTICS_PAGEVIEWS_BASE,
   encodePageviewsArticle,
+  findRecentMoveDate,
   isWikimediaWikipediaHost,
   normalizePageviewsItems,
   projectFromBaseUrl,
@@ -54,6 +55,7 @@ import type {
   ActionGeoSearchRaw,
   ActionInterwikiRaw,
   ActionLangLinksRaw,
+  ActionMoveLogRaw,
   ActionPageMetaQueryRaw,
   ActionPageMetaRaw,
   ActionParseTextRaw,
@@ -190,12 +192,45 @@ function isFurniture(openTag: string): boolean {
 const HIDDEN_BY_STYLE = /(?<=\s)style\s*=\s*"[^"]*display\s*:\s*none/i;
 
 /**
- * Links for editing the page or its Wikidata item rather than content: `Module:Navbar`'s `navbar`
- * (English "view · talk · edit", French "modifier") and the `wikidata-link` Spanish infoboxes close
- * with ("[editar datos en Wikidata]"). Named by class, not by `noprint`, which also marks content
- * inside infoboxes — an age, a date's "137 years ago", German coordinates.
+ * Single-pass attribute scanner for an HTML open tag: reads each attribute name and quoted or
+ * bare value sequentially in linear time, so `data-*` lookalikes and text quoted inside other
+ * attribute values are never mistaken for `width`, `height`, `alt`, or `href`.
  */
-const isEditLinks = hasClass('navbar', 'wikidata-link');
+const TAG_ATTRIBUTE =
+  /(?<=\s)([a-z][a-z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+)))?/gi;
+
+/** Fast pre-check so non-Wikidata `<a>` tags skip attribute scanning. */
+const WIKIDATA_STATEMENT_HINT = /wikidata\.org\/wiki\/Q\d/i;
+
+/**
+ * Wikidata statement-edit anchor (`https://www.wikidata.org/wiki/Q123#P456`, with optional query
+ * params such as `?uselang=en`). English, Dutch, and other editions emit Wikidata edit-pencil
+ * icons inside these links without `wikidata-link*` or `noprint` classes. Ordinary item links
+ * (`Q42`) and property pages (`Property:P31`) do not match.
+ */
+const WIKIDATA_STATEMENT_LINK =
+  /^https?:\/\/(?:www\.)?wikidata\.org\/wiki\/Q\d+(?:\?[^"#]*)?#P\d+/i;
+
+function isWikidataEditAnchor(openTag: string): boolean {
+  if (!WIKIDATA_STATEMENT_HINT.test(openTag)) return false;
+  const attr = new RegExp(TAG_ATTRIBUTE.source, 'gi');
+  for (let match = attr.exec(openTag); match; match = attr.exec(openTag)) {
+    if ((match[1] as string).toLowerCase() === 'href') {
+      const href = match[2] ?? match[3] ?? match[4];
+      return href !== undefined && WIKIDATA_STATEMENT_LINK.test(href);
+    }
+  }
+  return false;
+}
+
+/**
+ * Links for editing the page or its Wikidata item rather than content: `Module:Navbar`'s `navbar`
+ * (English "view · talk · edit", French "modifier"), Spanish infoboxes' `wikidata-link`
+ * ("[editar datos en Wikidata]"), and French infoboxes' `wikidata-linkback` edit-pencil spans.
+ * Named by class, not by `noprint`, which also marks content inside infoboxes — an age, a date's
+ * "137 years ago", German coordinates.
+ */
+const isEditLinks = hasClass('navbar', 'wikidata-link', 'wikidata-linkback');
 
 /** Module:Chart positions bars and pie slices visually. The legend and axes alone lose their meaning. */
 const isChart = hasClass('chart');
@@ -209,22 +244,22 @@ const HIDDEN_VISIBILITY =
  * open tag, so a rule reaches only the elements carrying the artifact it is written for.
  *
  * `figure` goes because the plain-text conventions of the full-article extract path drop it too.
- * `table` goes unless it is a layout table, which wraps ordinary lists and paragraphs, or a data
- * table ({@link dataTableKind}), which {@link renderDataTables} renders as rows, or a clade tree,
- * rendered as fenced branches. What remains are
- * navboxes, sidebars, and unclassed chart tables — page furniture, or a picture of numbers a
- * neighbouring data table carries. Inside a data table no table is dropped by this rule: the cell
- * holding it is flattened to text instead. `div.spoken-wikipedia` is `{{Spoken Wikipedia}}`, whose
- * body is a duration, the revision date the recording was read from, and a disclaimer that later
- * edits are not reflected — claims about the article rather than any of its content, and the audio
- * itself is not reachable from plain text. It carries neither the `metadata` marker nor `side-box`,
- * so {@link isFurniture} does not reach it. `div.infobox-caption` is an infobox image's or map's
- * caption, which a rendered infobox would otherwise print as a stray line between the title and the
- * first field — dropped for the same reason `figure` is: it describes a picture the text cannot carry.
- * `span.cs1-maint` and `span.cs1-hidden-error` are Citation Style 1's editor-facing messages
- * ("{{cite book}}: CS1 maint: ignored ISBN errors"), which the page hides through TemplateStyles CSS
- * rather than an inline style, so {@link HIDDEN_BY_STYLE} never sees them. `span.cs1-visible-error`
- * stays: readers see it.
+ * Named table and div furniture goes explicitly: navboxes (`div.navbox`, `div.navbox-container`,
+ * `table.navbox`, `table.navbox-inner`, `table.navbox-subgroup`, `table.vertical-navbox`),
+ * sidebars (`table.sidebar`), `metadata` tables (whole-token on `<table>` only, leaving French
+ * `div.bandeau-container.metadata` hatnotes intact), and `div.barbox` bar charts. Any other table
+ * survives for {@link renderDataTables} — as a data table, a clade tree, a layout wrapper when it
+ * holds nested tables, or a leaf pipe-row table. `div.spoken-wikipedia` is `{{Spoken Wikipedia}}`,
+ * whose body is a duration, the revision date the recording was read from, and a disclaimer that
+ * later edits are not reflected — claims about the article rather than any of its content, and the
+ * audio itself is not reachable from plain text. It carries neither the `metadata` marker nor
+ * `side-box`, so {@link isFurniture} does not reach it. `div.infobox-caption` is an infobox
+ * image's or map's caption, which a rendered infobox would otherwise print as a stray line between
+ * the title and the first field — dropped for the same reason `figure` is: it describes a picture
+ * the text cannot carry. `span.cs1-maint` and `span.cs1-hidden-error` are Citation Style 1's
+ * editor-facing messages ("{{cite book}}: CS1 maint: ignored ISBN errors"), which the page hides
+ * through TemplateStyles CSS rather than an inline style, so {@link HIDDEN_BY_STYLE} never sees
+ * them. `span.cs1-visible-error` stays: readers see it.
  *
  * The rest are artifacts of asking the parser for one section in isolation: for a section that cites
  * something, `sup.reference` is the `[1]` footnote marker whose target is not in the payload,
@@ -244,10 +279,21 @@ const DROP_RULES: ReadonlyMap<string, (openTag: string) => boolean> = new Map<
   ['figure', () => true],
   [
     'table',
-    (openTag) =>
-      !isClade(openTag) && !isLayoutTable(openTag) && dataTableKind(openTag) === undefined,
+    hasClass('navbox', 'navbox-inner', 'navbox-subgroup', 'vertical-navbox', 'sidebar', 'metadata'),
   ],
-  ['div', hasClass('spoken-wikipedia', 'infobox-caption', 'preview-warning')],
+  [
+    'div',
+    hasClass(
+      'spoken-wikipedia',
+      'infobox-caption',
+      'preview-warning',
+      'navbox',
+      'navbox-container',
+      'barbox',
+      'bandeau-icone',
+    ),
+  ],
+  ['a', isWikidataEditAnchor],
   ['sup', hasClass('reference')],
   ['ol', hasClass('references')],
   ['span', hasClass('mw-ext-cite-error', 'cs1-maint', 'cs1-hidden-error')],
@@ -316,6 +362,110 @@ const INTEGRAL_IMAGE_GLYPHS: ReadonlyMap<string, string> = new Map([
 /** The `alt` attribute of a single tag, still HTML-escaped as the parser emitted it. */
 const ALT_ATTRIBUTE = /(?<=\s)alt\s*=\s*"([^"]*)"/i;
 
+/** Fast pre-check so lines with no `<img>` skip icon scanning completely. */
+const ICON_HINT = /<img\b/i;
+
+/** Maximum width and height (in px) for an inline status/flag/chess `<img>` icon. */
+const ICON_MAX_PX = 30;
+
+/** Strict positive decimal integer string for icon `width`/`height` attributes. */
+const POSITIVE_INT = /^\d+$/;
+
+/** A positive integer dimension within `1..ICON_MAX_PX`, or `undefined`. */
+function iconDimension(raw: string | undefined): number | undefined {
+  if (!raw || !POSITIVE_INT.test(raw)) return;
+  const value = Number(raw);
+  return value >= 1 && value <= ICON_MAX_PX ? value : undefined;
+}
+
+/**
+ * Decoded, whitespace-normalized `alt` text of a qualifying inline icon `<img>` (`width` and
+ * `height` both positive integers `1..30`, non-empty `alt`, not hidden or furniture/edit chrome),
+ * or `undefined` if the image stays dropped.
+ */
+function iconAlt(openTag: string): string | undefined {
+  if (HIDDEN_BY_STYLE.test(openTag) || isFurniture(openTag) || isEditLinks(openTag)) return;
+  const attr = new RegExp(TAG_ATTRIBUTE.source, 'gi');
+  let width: string | undefined;
+  let height: string | undefined;
+  let alt: string | undefined;
+  for (let match = attr.exec(openTag); match; match = attr.exec(openTag)) {
+    const name = (match[1] as string).toLowerCase();
+    const value = match[2] ?? match[3] ?? match[4];
+    if (name === 'width' && width === undefined) width = value;
+    else if (name === 'height' && height === undefined) height = value;
+    else if (name === 'alt' && alt === undefined) alt = value;
+  }
+  if (iconDimension(width) === undefined || iconDimension(height) === undefined) return;
+  if (alt === undefined) return;
+  const decoded = decodeEntities(alt).replace(/\s+/g, ' ').trim();
+  return decoded || undefined;
+}
+
+/**
+ * Render one line-broken HTML fragment to plain text while expanding surviving icon `<img>` tags.
+ *
+ * Math fallback images and integral glyphs were already replaced in {@link prepareInlineHtml},
+ * dropped ancestors are gone from {@link dropElements}, and headings / `<pre>` / TOC lines strip
+ * tags before reaching here — so every qualifying `<img>` remaining on a line is a real icon. A
+ * single icon with no other non-whitespace text on the line renders bare `alt`; beside other text
+ * (or another icon) each icon renders as `(alt)` spaced cleanly from its neighbors. Entities in
+ * both text and `alt` are decoded once, and decoded `<tag>` text in `alt` never passes through
+ * {@link stripTags}. Runs in linear time in `lineHtml.length`.
+ */
+function renderHtmlLine(lineHtml: string, preserveNewlines = false): string {
+  const spaceRe = preserveNewlines ? /[^\S\n]+/g : /\s+/g;
+  const normalize = (value: string) =>
+    (preserveNewlines
+      ? value.replace(spaceRe, ' ').replace(/ *\n */g, '\n')
+      : value.replace(spaceRe, ' ')
+    ).trim();
+
+  if (!ICON_HINT.test(lineHtml)) return normalize(decodeEntities(stripTags(lineHtml)));
+
+  const tagged = taggedPrefix(lineHtml);
+  const img = new RegExp(IMAGE_TAG.source, 'gi');
+  const parts: Array<{ icon: boolean; text: string }> = [];
+  let cursor = 0;
+  let iconCount = 0;
+  let hasText = false;
+
+  const pushText = (raw: string) => {
+    if (!raw) return;
+    const text = decodeEntities(stripTags(raw)).replace(spaceRe, ' ');
+    if (/\S/.test(text)) hasText = true;
+    const prev = parts.at(-1);
+    if (prev && !prev.icon) prev.text += text;
+    else parts.push({ icon: false, text });
+  };
+
+  for (let match = img.exec(tagged); match; match = img.exec(tagged)) {
+    const alt = iconAlt(match[0]);
+    if (alt === undefined) continue;
+    pushText(lineHtml.slice(cursor, match.index));
+    parts.push({ icon: true, text: alt });
+    iconCount++;
+    cursor = match.index + match[0].length;
+  }
+  pushText(lineHtml.slice(cursor));
+
+  if (iconCount === 0) return normalize(parts[0]?.text ?? '');
+  if (iconCount === 1 && !hasText) return (parts.find((part) => part.icon)?.text ?? '').trim();
+
+  let out = '';
+  for (const part of parts) {
+    if (part.icon) {
+      if (out && !/[\s([{]$/.test(out)) out += ' ';
+      out += `(${part.text})`;
+    } else {
+      if (!part.text) continue;
+      if (out.endsWith(')') && !/^[\s.,;:!?)\]}]/.test(part.text)) out += ' ';
+      out += part.text;
+    }
+  }
+  return normalize(out);
+}
+
 /**
  * A MathML formula, visible — the form both the parser and TextExtracts' HTML mode now emit, with no
  * fallback image and no hidden twin. Group 1 is the open tag's attributes, whose `alttext` carries the
@@ -363,25 +513,22 @@ function elementEnd(html: string, tagName: string, from: number): number {
  * enumeration of gadget class names would keep needing new entries. Whatever the page does not
  * render is not content. {@link isFurniture} and {@link isEditLinks} are tag-agnostic for the same
  * reason — the families they name are emitted as a `<div>` on one edition and a `<p>`, a `<td>`, or
- * a `<table>` on another. Inside a data table
- * the `table` rule is off: a table nested in a cell is part of that cell's text.
+ * a `<table>` on another.
  */
-function isDropped(openTag: string, tagName: string, insideDataTable: boolean): boolean {
+function isDropped(openTag: string, tagName: string): boolean {
   if (HIDDEN_BY_STYLE.test(openTag) || isFurniture(openTag) || isEditLinks(openTag)) return true;
-  if (tagName === 'table' && insideDataTable) return false;
   return DROP_RULES.get(tagName)?.(openTag) ?? false;
 }
 
 /**
- * Remove every element {@link isDropped} selects, in one pass over `html`'s open tags.
+ * Remove every element {@link isDropped} selects, in one linear pass over `html`'s open tags.
  *
  * A selected element is removed with its whole subtree, so a nested selection inside it needs no
- * separate visit. An element that is *not* selected is walked into, so a navbox table nested in a
- * layout table still goes while the layout table's own content survives. A data table's body is
- * walked with `insideDataTable` set: hidden elements, furniture, and footnote markers still go from
- * its cells, but a table nested in a cell stays, to be flattened into that cell's text.
+ * separate visit. An element that is *not* selected is walked into, so named furniture nested in a
+ * layout table, an unclassed container table, or a data table still drops while non-furniture
+ * tables inside cells survive to be rendered or flattened by {@link renderDataTables}.
  */
-function dropElements(html: string, insideDataTable = false, hiddenUntil = 0): string {
+function dropElements(html: string, hiddenUntil = 0): string {
   const openTag = new RegExp(OPEN_TAG.source, 'gi');
   const tagged = html.slice(0, html.lastIndexOf('>') + 1);
   let kept = '';
@@ -395,19 +542,13 @@ function dropElements(html: string, insideDataTable = false, hiddenUntil = 0): s
     if (open.index >= hiddenUntil && HIDDEN_VISIBILITY.test(open[0])) {
       hiddenUntil = elementEnd(html, tagName, bodyStart);
     }
-    if (isDropped(open[0], tagName, insideDataTable)) {
+    if (isDropped(open[0], tagName)) {
       kept += html.slice(cursor, open.index);
       cursor = elementEnd(html, tagName, bodyStart);
     } else if (tagName === 'div' && isChart(open[0])) {
       kept += html.slice(cursor, open.index);
       if (open.index >= hiddenUntil) kept += '<div>[chart omitted]</div>';
       cursor = elementEnd(html, tagName, bodyStart);
-    } else if (tagName === 'table' && !insideDataTable && dataTableKind(open[0])) {
-      const end = elementEnd(html, tagName, bodyStart);
-      kept +=
-        html.slice(cursor, bodyStart) +
-        dropElements(html.slice(bodyStart, end), true, hiddenUntil - bodyStart);
-      cursor = end;
     } else {
       continue;
     }
@@ -786,14 +927,29 @@ function spanAttribute(openTag: string, name: 'colspan' | 'rowspan'): number {
 }
 
 /**
- * A cell's text on one line: the inline pipeline — tags stripped, entities decoded once, whitespace
- * collapsed — with each line break or block inside the cell joined by `separator`. Code inside a cell
- * is flattened with the rest: a row holds one line, and a fence cannot sit inside one.
+ * A cell's text on one line: the inline pipeline — icon `alt` expansion, tags stripped, entities
+ * decoded once, whitespace collapsed — with each line break or block inside the cell joined by
+ * `separator`. Code inside a cell is flattened with the rest: a row holds one line, and a fence
+ * cannot sit inside one.
  */
 function cellText(html: string, separator: string): string {
-  return decodeEntities(stripTags(html.replace(/\s+/g, ' ').replace(CELL_LINE_BREAK, '\n')))
+  const broken = html.replace(/\s+/g, ' ').replace(CELL_LINE_BREAK, '\n');
+  if (!ICON_HINT.test(broken)) {
+    return decodeEntities(stripTags(broken))
+      .split('\n')
+      .map((line) => line.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(separator);
+  }
+  return broken
     .split('\n')
-    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .flatMap((line) =>
+      ICON_HINT.test(line)
+        ? [renderHtmlLine(line)]
+        : decodeEntities(stripTags(line))
+            .split('\n')
+            .map((part) => part.replace(/\s+/g, ' ').trim()),
+    )
     .filter(Boolean)
     .join(separator);
 }
@@ -987,32 +1143,108 @@ function renderTable(
   return tableContent(kind, caption, rendered);
 }
 
+/** Render a table whole with no `table_index` and no byte-budget omission marker. */
+function renderUnindexedTable(kind: 'grid' | 'infobox', body: string): string {
+  const { caption, table } = pageTable(kind, body);
+  return tableContent(kind, caption, table);
+}
+
+/** One `<table>` element in the linear nesting forest built by {@link parseTableTree}. */
+type TableNode = {
+  openStart: number;
+  bodyStart: number;
+  end: number;
+  kind: 'grid' | 'infobox' | undefined;
+  clade: boolean;
+  layout: boolean;
+  children: TableNode[];
+};
+
+/** Open or close `<table>` tag, used to build the nesting forest in one linear scan. */
+const TABLE_TAG = /<(\/?)table\b[^>]*>/gi;
+
 /**
- * Render data tables and clade trees in `html` and park the result, so the prose passes
- * that follow cannot re-decode its text or strip a `<tag>` its cells quote. A data table nested in a
- * cell of another is flattened into that cell rather than rendered on its own. Only data tables
- * consume selector ordinals; a tree's nested tables belong to that tree.
+ * Build the nesting forest of all `<table>` elements in `html` in one linear pass (iterative stack,
+ * O(n) even on deeply nested or unclosed openers).
+ */
+function parseTableTree(html: string): TableNode[] {
+  const tagged = taggedPrefix(html);
+  const tag = new RegExp(TABLE_TAG.source, 'gi');
+  const roots: TableNode[] = [];
+  const stack: TableNode[] = [];
+  for (let match = tag.exec(tagged); match; match = tag.exec(tagged)) {
+    if (match[1] === '/') {
+      const node = stack.pop();
+      if (node) node.end = match.index + match[0].length;
+    } else {
+      const openTag = match[0];
+      const node: TableNode = {
+        openStart: match.index,
+        bodyStart: match.index + openTag.length,
+        end: html.length,
+        kind: dataTableKind(openTag),
+        clade: isClade(openTag),
+        layout: isLayoutTable(openTag),
+        children: [],
+      };
+      const parent = stack.at(-1);
+      if (parent) parent.children.push(node);
+      else roots.push(node);
+      stack.push(node);
+    }
+  }
+  return roots;
+}
+
+/**
+ * Render data tables, clade trees, and leaf unclassed tables in `html` and park the result, so the
+ * prose passes that follow cannot re-decode their text or strip a `<tag>` their cells quote.
+ *
+ * A data table nested in a cell of another is flattened into that cell rather than rendered on its
+ * own. A non-`wikitable`, non-`infobox`, non-`clade`, non-`role="presentation"` table holding a
+ * nested `<table>` is read through as layout; its descendants (including nested `wikitable` and
+ * `infobox` tables) and every leaf unclassed table render whole with no `table_index` and no
+ * omission marker. A `wikitable` or `infobox` directly inside `role="presentation"` keeps its
+ * `table_index`.
  */
 function renderDataTables(html: string, parked: ParkedBlocks, render: TableRenderer): string {
-  const openTag = /<table\b[^>]*>/gi;
+  const roots = parseTableTree(html);
+  if (!roots.length) return html;
+
   let rendered = '';
   let cursor = 0;
   let index = 0;
-  for (let open = openTag.exec(html); open; open = openTag.exec(html)) {
-    const kind = dataTableKind(open[0]);
-    const clade = isClade(open[0]);
-    if (!kind && !clade) continue;
-    const bodyStart = open.index + open[0].length;
-    const end = elementEnd(html, 'table', bodyStart);
-    rendered +=
-      html.slice(cursor, open.index) +
-      parked.park(
-        kind && !clade
-          ? render(kind, html.slice(bodyStart, end), ++index)
-          : renderClade(html.slice(bodyStart, end)),
-      );
-    cursor = end;
-    openTag.lastIndex = end;
+  const pending: Array<{ node: TableNode; unindexed: boolean }> = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    pending.push({ node: roots[i] as TableNode, unindexed: false });
+  }
+
+  for (let task = pending.pop(); task; task = pending.pop()) {
+    const { node, unindexed } = task;
+    if (node.clade) {
+      rendered +=
+        html.slice(cursor, node.openStart) +
+        parked.park(renderClade(html.slice(node.bodyStart, node.end)));
+      cursor = node.end;
+    } else if (node.kind) {
+      const body = html.slice(node.bodyStart, node.end);
+      rendered +=
+        html.slice(cursor, node.openStart) +
+        parked.park(
+          unindexed ? renderUnindexedTable(node.kind, body) : render(node.kind, body, ++index),
+        );
+      cursor = node.end;
+    } else if (node.layout || node.children.length > 0) {
+      const childUnindexed = unindexed || !node.layout;
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        pending.push({ node: node.children[i] as TableNode, unindexed: childUnindexed });
+      }
+    } else {
+      rendered +=
+        html.slice(cursor, node.openStart) +
+        parked.park(renderUnindexedTable('grid', html.slice(node.bodyStart, node.end)));
+      cursor = node.end;
+    }
   }
   return rendered + html.slice(cursor);
 }
@@ -1263,11 +1495,15 @@ function renderProse(html: string): string {
       .replace(/<br\s*\/?>/gi, '\n')
       .replace(/<\/?(p|div|ul|ol|dl|dd|dt|blockquote|section|tr|td|th)\b[^>]*>/gi, '\n\n') +
     text.slice(end);
-  return decodeEntities(stripTags(text))
-    .replace(/[^\S\n]+/g, ' ')
-    .replace(/ *\n */g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const plain = ICON_HINT.test(text)
+    ? text
+        .split('\n')
+        .map((line) => renderHtmlLine(line, true))
+        .join('\n')
+    : decodeEntities(stripTags(text))
+        .replace(/[^\S\n]+/g, ' ')
+        .replace(/ *\n */g, '\n');
+  return plain.replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /** `html` without its comments. An unclosed `<!--` stays, as text, with everything after it. */
@@ -1806,26 +2042,29 @@ export const LEAD_SECTION_INDEX = 0;
 /**
  * Split a plain-text article extract into per-section parts on its preserved `== Heading ==`
  * markers (via the shared {@link HEADING_LINE}). Text before the first heading becomes the
- * {@link LEAD_SECTION_TITLE} lead; each subsequent heading opens a part whose body runs to the next
- * heading. Empty parts are dropped. Pure and exported — the overflow-outline pre-shaping in
- * `wikipedia_get_article` relies on it, and it is unit-tested directly.
+ * {@link LEAD_SECTION_TITLE} lead at `level: 1` (omitted when empty); each subsequent heading
+ * opens a part at `level` 2–6 (matching the `=` run length) whose trimmed body runs to the next
+ * heading (empty bodies are preserved so empty leaf sections remain visible). Pure and exported —
+ * `wikipedia_get_article` relies on it for overflow outlining and empty-section detection, and it
+ * is unit-tested directly.
  */
 export function splitArticleIntoSections(
   content: string,
-): Array<{ heading: string; body: string }> {
+): Array<{ heading: string; level: number; body: string }> {
   const matches = [...content.matchAll(HEADING_LINE)];
-  const parts: Array<{ heading: string; body: string }> = [];
+  const parts: Array<{ heading: string; level: number; body: string }> = [];
 
   const firstStart = matches[0]?.index ?? content.length;
   const lead = content.slice(0, firstStart).trim();
-  if (lead) parts.push({ heading: LEAD_SECTION_TITLE, body: lead });
+  if (lead) parts.push({ heading: LEAD_SECTION_TITLE, level: 1, body: lead });
 
   for (const [i, m] of matches.entries()) {
+    const level = m[1]?.length ?? 2;
     const heading = m[2] ?? `Section ${i + 1}`;
     const bodyStart = (m.index ?? 0) + (m[0] ?? '').length;
     const bodyEnd = matches[i + 1]?.index ?? content.length;
     const body = content.slice(bodyStart, bodyEnd).trim();
-    parts.push({ heading, body });
+    parts.push({ heading, level, body });
   }
 
   return parts;
@@ -2846,6 +3085,44 @@ const RevisionPropsLookupSchema = z.object({
 });
 
 /**
+ * Notice emitted when a read fell back to MediaWiki's `nearmatch` spelling matcher after the
+ * requested title missed. Names both the requested and matched titles; every title-taking tool
+ * renders `notice` through `quotedNotice` so Markdown-active characters round-trip cleanly.
+ */
+export function matchedTitleNotice(requestedTitle: string, matchedTitle: string): string {
+  return `No exact title matched "${requestedTitle}"; resolved to "${matchedTitle}" via Wikipedia's near-match title lookup.`;
+}
+
+/** Whether an `action=query` page entry marks a missing page (`true` in formatversion 2, `""` in v1). */
+function isPageMissing(page: { missing?: boolean | string } | undefined): boolean {
+  return page?.missing !== undefined && page.missing !== false;
+}
+
+/** Collect every non-empty normalized or converted spelling already tried by an `action=query`. */
+function triedQueryTitles(query?: {
+  normalized?: Array<{ to?: string }>;
+  converted?: Array<{ to?: string }>;
+}): string[] {
+  const tried: string[] = [];
+  for (const entry of query?.converted ?? []) if (entry.to) tried.push(entry.to);
+  for (const entry of query?.normalized ?? []) if (entry.to) tried.push(entry.to);
+  return tried;
+}
+
+/**
+ * The Action API `list=search&srwhat=nearmatch` response, parsed rather than cast so a malformed
+ * payload degrades cleanly to `not_found`.
+ */
+const NearMatchSchema = z.object({
+  error: z.object({ code: z.string().optional(), info: z.string().optional() }).optional(),
+  query: z
+    .object({
+      search: z.array(z.object({ title: z.string().min(1) })),
+    })
+    .optional(),
+});
+
+/**
  * The summary pre-check's `action=query&titles=…` response: the flags {@link nameablePageEntry}
  * reads, parsed rather than cast, so a body of any other shape leaves the title to REST.
  */
@@ -2956,6 +3233,13 @@ export class WikipediaService {
 
   /** Shared in-flight variant lookups by edition base URL: concurrent calls send one between them. */
   private readonly variantsInFlight = new Map<string, Promise<readonly string[]>>();
+
+  /**
+   * Last `#102` script-converted spelling tried for a `parse` response object that still came back
+   * `missingtitle`, keyed by the returned body so callers can pass it to {@link nearMatchTitle}
+   * without altering {@link actionGet}'s call signature.
+   */
+  private readonly convertedParseTitles = new WeakMap<object, string>();
 
   constructor(
     _config: AppConfig,
@@ -3073,13 +3357,17 @@ export class WikipediaService {
     language: string,
     params: Record<string, string>,
     ctx: ServiceContext,
-    options: { timeoutMs?: number; maxRetries?: number } = {},
+    options: {
+      timeoutMs?: number;
+      maxRetries?: number;
+      skipTitleConversion?: boolean;
+    } = {},
   ): Promise<T> {
     const base = await this.resolveBaseUrl(language, ctx);
     const startedAt = Date.now();
     const get = <R>(
       fields: Record<string, string>,
-      settings: typeof options & { deadlineMs?: number } = options,
+      settings: { timeoutMs?: number; maxRetries?: number; deadlineMs?: number } = options,
     ) => {
       const qs = new URLSearchParams({ format: 'json', formatversion: '2', ...fields });
       if (fields.action === 'query' && fields.titles !== undefined) qs.set('converttitles', 'true');
@@ -3094,6 +3382,7 @@ export class WikipediaService {
     const body = await get<T & { error?: ActionApiErrorRaw }>(params);
     // A custom host may convert titles even when the caller passes language=en.
     if (
+      options.skipTitleConversion ||
       params.action !== 'parse' ||
       !params.page ||
       params.oldid !== undefined ||
@@ -3126,13 +3415,19 @@ export class WikipediaService {
     if (lookup.error) throw actionApiError(lookup.error, language, params.page);
     const spelling = lookup.query?.converted?.[0]?.to;
     if (typeof spelling !== 'string' || !spelling) {
-      if (nameablePageEntry(params.page, lookup.query)?.missing === true) return body;
+      const page = nameablePageEntry(params.page, lookup.query);
+      if (page && (page.missing === true || typeof page.pageid === 'number')) return body;
       throw serviceUnavailable(unavailable);
     }
     if (spelling === params.page) return body;
-    return get<T>({ ...params, page: spelling }, { ...options, deadlineMs: remainingMs() }).catch(
-      conversionFailure,
-    );
+    const retried = await get<T>(
+      { ...params, page: spelling },
+      { ...options, deadlineMs: remainingMs() },
+    ).catch(conversionFailure);
+    if (typeof retried === 'object' && retried !== null) {
+      this.convertedParseTitles.set(retried, spelling);
+    }
+    return retried;
   }
 
   // ---------------------------------------------------------------------------
@@ -3423,6 +3718,91 @@ export class WikipediaService {
   // ---------------------------------------------------------------------------
 
   /**
+   * Best-effort fallback for a missing title: asks MediaWiki's Go-box matcher
+   * (`list=search&srwhat=nearmatch`) for a single verified title differing in letter case, hyphens,
+   * diacritics, underscores, or namespace casing.
+   *
+   * One attempt under {@link PAGE_META_TIMEOUT_MS} and no retries. Returns `undefined` on a miss,
+   * on a fragment-only input, on any upstream/shape failure (logged at warning), or when the
+   * candidate is already equivalent to `title` under MediaWiki normalization
+   * ({@link resolvesWithoutRedirect}) or equals a spelling already tried (such as a `#102`
+   * script-converted title). Caller cancellation propagates.
+   */
+  private async nearMatchTitle(
+    title: string,
+    language: string,
+    ctx: ServiceContext,
+    triedTitles: readonly string[] = [],
+  ): Promise<string | undefined> {
+    if (!(title.split('#', 1)[0] ?? '').trim()) return;
+
+    const degrade = (detail: string): undefined => {
+      logger.warning(
+        'Wikipedia near-match title lookup failed; reporting article not found.',
+        withExtra(ctx, { error: detail }),
+      );
+      return;
+    };
+
+    let body: unknown;
+    try {
+      body = await this.actionGet<unknown>(
+        language,
+        {
+          action: 'query',
+          list: 'search',
+          srwhat: 'nearmatch',
+          srsearch: title,
+        },
+        ctx,
+        { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
+      );
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      if (err instanceof McpError) return degrade(err.message);
+      throw err;
+    }
+
+    const parsed = NearMatchSchema.safeParse(body);
+    if (!parsed.success) return degrade('The near-match response had an unexpected shape.');
+    if (parsed.data.error) {
+      return degrade(parsed.data.error.info ?? parsed.data.error.code ?? 'unknown API error');
+    }
+    if (!parsed.data.query) return degrade('The near-match response omitted query.');
+    const matched = parsed.data.query.search[0]?.title;
+    if (!matched) return;
+    if (
+      resolvesWithoutRedirect(title, matched) ||
+      triedTitles.some((tried) => tried === matched || resolvesWithoutRedirect(tried, matched))
+    ) {
+      return;
+    }
+    return matched;
+  }
+
+  /**
+   * Retry a `missingtitle` parse once with MediaWiki's near-match spelling, skipping `#102` title
+   * conversion so the fallback cannot chain a second conversion lookup.
+   */
+  private async retryParseWithNearMatch<T extends { error?: ActionApiErrorRaw }>(
+    failedBody: T,
+    title: string,
+    language: string,
+    parseParams: (lookupTitle: string) => Record<string, string>,
+    ctx: ServiceContext,
+    options: { timeoutMs?: number } = {},
+  ): Promise<{ raw: T; matchedTitle: string }> {
+    const converted = this.convertedParseTitles.get(failedBody);
+    const matched = await this.nearMatchTitle(title, language, ctx, converted ? [converted] : []);
+    if (!matched) throw articleNotFoundError(title, language);
+    const raw = await this.actionGet<T>(language, parseParams(matched), ctx, {
+      ...options,
+      skipTitleConversion: true,
+    });
+    return { raw, matchedTitle: matched };
+  }
+
+  /**
    * Fetch the REST summary for an article.
    *
    * The extract is rendered from `extract_html` through {@link htmlSectionToPlainText}, the renderer
@@ -3461,6 +3841,7 @@ export class WikipediaService {
     variant?: ScriptVariant,
   ): Promise<{
     title: string;
+    matchedTitle?: string;
     pageType: string;
     pageid: number | undefined;
     wikidataQid: string | undefined;
@@ -3478,93 +3859,112 @@ export class WikipediaService {
     if (title.includes(':')) await this.refuseUnnameableTitle(title, language, ctx);
 
     const origin = await this.resolveBaseUrl(language, ctx);
-    const encodedTitle = encodeURIComponent(title.replace(/ /g, '_'));
-    // Match 404 by error code (reliable) rather than message text (fragile).
-    const remapRestError = (err: unknown): unknown =>
-      err instanceof McpError && err.code === JsonRpcErrorCode.NotFound
-        ? articleNotFoundError(title, language)
-        : err;
+    const isNotFound = (err: unknown): boolean =>
+      err instanceof McpError && err.code === JsonRpcErrorCode.NotFound;
 
-    let raw: RestSummaryRaw;
-    let extractRaw: ActionExtractsRaw | undefined;
-    if (variant) {
-      const stopExtract = new AbortController();
-      const extractSignal = ctx.signal
-        ? AbortSignal.any([ctx.signal, stopExtract.signal])
-        : stopExtract.signal;
+    const fetchSummary = async (
+      lookupTitle: string,
+    ): Promise<{ raw: RestSummaryRaw; extractRaw?: ActionExtractsRaw }> => {
+      const encodedTitle = encodeURIComponent(lookupTitle.replace(/ /g, '_'));
+      if (variant) {
+        const stopExtract = new AbortController();
+        const extractSignal = ctx.signal
+          ? AbortSignal.any([ctx.signal, stopExtract.signal])
+          : stopExtract.signal;
+        // A 404 is an outcome here, not a failure — remapped below to a friendly notFound. Listing
+        // it drops the framework's error-level log line for every article miss to debug.
+        const restPromise = this.restGet<RestSummaryRaw>(
+          language,
+          `/page/summary/${encodedTitle}`,
+          ctx,
+          { expectedStatuses: [404], headers: { 'Accept-Language': variant } },
+        ).then(
+          (summary) => {
+            if (summary.type === 'no-extract' || !(summary.extract_html || summary.extract)) {
+              stopExtract.abort();
+            }
+            return summary;
+          },
+          (err: unknown) => {
+            stopExtract.abort();
+            throw err;
+          },
+        );
+        const extractPromise = this.actionGet<ActionExtractsRaw>(
+          language,
+          {
+            action: 'query',
+            titles: lookupTitle,
+            prop: 'extracts',
+            exintro: 'true',
+            redirects: 'true',
+            variant,
+          },
+          { ...ctx, signal: extractSignal },
+        );
+
+        const [restResult, extractResult] = await Promise.allSettled([restPromise, extractPromise]);
+        if (ctx.signal?.aborted) {
+          if (restResult.status === 'rejected') throw restResult.reason;
+          if (extractResult.status === 'rejected') throw extractResult.reason;
+          throw ctx.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        }
+        if (restResult.status === 'rejected') throw restResult.reason;
+        const summaryRaw = restResult.value;
+        const needsConvertedExtract =
+          summaryRaw.type !== 'no-extract' &&
+          Boolean(summaryRaw.extract_html || summaryRaw.extract);
+        let convertedRaw: ActionExtractsRaw | undefined;
+        if (needsConvertedExtract) {
+          if (extractResult.status === 'rejected') throw extractResult.reason;
+          convertedRaw = extractResult.value;
+          if (convertedRaw.error) throw actionApiError(convertedRaw.error, language, lookupTitle);
+        }
+        return { raw: summaryRaw, ...(convertedRaw && { extractRaw: convertedRaw }) };
+      }
+
       // A 404 is an outcome here, not a failure — remapped below to a friendly notFound. Listing
       // it drops the framework's error-level log line for every article miss to debug.
-      const restPromise = this.restGet<RestSummaryRaw>(
+      const summaryRaw = await this.restGet<RestSummaryRaw>(
         language,
         `/page/summary/${encodedTitle}`,
         ctx,
-        { expectedStatuses: [404], headers: { 'Accept-Language': variant } },
-      ).then(
-        (summary) => {
-          if (summary.type === 'no-extract' || !(summary.extract_html || summary.extract)) {
-            stopExtract.abort();
-          }
-          return summary;
-        },
-        (err: unknown) => {
-          stopExtract.abort();
-          throw err;
-        },
+        { expectedStatuses: [404] },
       );
-      const extractPromise = this.actionGet<ActionExtractsRaw>(
-        language,
-        {
-          action: 'query',
-          titles: title,
-          prop: 'extracts',
-          exintro: 'true',
-          redirects: 'true',
-          variant,
-        },
-        { ...ctx, signal: extractSignal },
-      );
+      return { raw: summaryRaw };
+    };
 
-      const [restResult, extractResult] = await Promise.allSettled([restPromise, extractPromise]);
-      if (ctx.signal?.aborted) {
-        if (restResult.status === 'rejected') throw restResult.reason;
-        if (extractResult.status === 'rejected') throw extractResult.reason;
-        throw ctx.signal.reason ?? new DOMException('Aborted', 'AbortError');
-      }
-      if (restResult.status === 'rejected') throw remapRestError(restResult.reason);
-      raw = restResult.value;
-      const needsConvertedExtract =
-        raw.type !== 'no-extract' && Boolean(raw.extract_html || raw.extract);
-      if (needsConvertedExtract) {
-        if (extractResult.status === 'rejected') throw extractResult.reason;
-        extractRaw = extractResult.value;
-        if (extractRaw.error) throw actionApiError(extractRaw.error, language, title);
-      }
-    } else {
+    let matchedTitle: string | undefined;
+    let raw: RestSummaryRaw;
+    let extractRaw: ActionExtractsRaw | undefined;
+    try {
+      ({ raw, extractRaw } = await fetchSummary(title));
+    } catch (err: unknown) {
+      if (ctx.signal?.aborted || !isNotFound(err)) throw err;
+      const matched = await this.nearMatchTitle(title, language, ctx);
+      if (!matched) throw articleNotFoundError(title, language);
+      matchedTitle = matched;
       try {
-        // A 404 is an outcome here, not a failure — remapped below to a friendly notFound. Listing
-        // it drops the framework's error-level log line for every article miss to debug.
-        raw = await this.restGet<RestSummaryRaw>(language, `/page/summary/${encodedTitle}`, ctx, {
-          expectedStatuses: [404],
-        });
-      } catch (err: unknown) {
-        throw remapRestError(err);
+        ({ raw, extractRaw } = await fetchSummary(matched));
+      } catch (retryErr: unknown) {
+        if (!ctx.signal?.aborted && isNotFound(retryErr)) {
+          throw articleNotFoundError(title, language);
+        }
+        throw retryErr;
       }
     }
 
+    const lookupTitle = matchedTitle ?? title;
     const hasRestExtract = raw.type !== 'no-extract' && Boolean(raw.extract_html || raw.extract);
     let extract: string;
     if (!hasRestExtract) {
       extract = '';
     } else if (extractRaw) {
-      const page = nameablePageEntry(title, extractRaw.query);
-      if (
-        !page ||
-        (page.missing !== undefined && page.missing !== false) ||
-        typeof page.extract !== 'string'
-      ) {
+      const page = nameablePageEntry(lookupTitle, extractRaw.query);
+      if (!page || isPageMissing(page) || typeof page.extract !== 'string') {
         throw serviceUnavailable(
           'Wikipedia Action API response did not include an extract for the requested variant.',
-          { title, language, variant },
+          { title: lookupTitle, language, variant },
         );
       }
       const rendered = htmlSectionToPlainText(page.extract);
@@ -3579,12 +3979,13 @@ export class WikipediaService {
     const pageUrl = raw.content_urls?.desktop?.page;
     const url = pageUrl && (this.composeArticleUrl(origin, raw.title) ?? pageUrl);
     const redirect: SummaryRedirect =
-      raw.title === undefined || resolvesWithoutRedirect(title, raw.title)
+      raw.title === undefined || resolvesWithoutRedirect(lookupTitle, raw.title)
         ? { kind: 'none' }
-        : await this.summaryRedirect(title, raw.title, language, ctx, variant);
+        : await this.summaryRedirect(lookupTitle, raw.title, language, ctx, variant);
 
     return {
-      title: raw.title ?? title,
+      title: raw.title ?? lookupTitle,
+      ...(matchedTitle && { matchedTitle }),
       pageType: raw.type ?? 'article',
       pageid: raw.pageid,
       wikidataQid: raw.wikibase_item,
@@ -3862,7 +4263,7 @@ export class WikipediaService {
     language: string,
     ctx: ServiceContext,
     toc?: ActionSectionsRaw['parse'],
-  ): Promise<{ redirect?: RedirectInfo; redirects?: ActionRedirectRaw[] }> {
+  ): Promise<{ redirect?: RedirectInfo; redirects?: ActionRedirectRaw[]; matchedTitle?: string }> {
     if (parse.title !== undefined && resolvesWithoutRedirect(requestedTitle, parse.title)) {
       return {};
     }
@@ -3877,35 +4278,8 @@ export class WikipediaService {
         },
       );
     }
-    const resolved = await this.actionGet<ActionTitleResolveRaw>(
-      language,
-      {
-        action: 'query',
-        titles: requestedTitle,
-        redirects: 'true',
-      },
-      ctx,
-    );
-    if (resolved.error) throw actionApiError(resolved.error, language, requestedTitle);
-    if (!resolved.query) {
-      throw serviceUnavailable(
-        'Unexpected response shape from Wikipedia query API while verifying revision ownership.',
-        {
-          reason: 'revision_unavailable',
-          retryable: true,
-          revisionId,
-          recovery: { hint: EXPLICIT_REVISION_RETRY_HINT },
-        },
-      );
-    }
-    const page = nameablePageEntry(requestedTitle, resolved.query);
-    if (
-      !page ||
-      (page.missing !== undefined && page.missing !== false) ||
-      page.pageid === undefined ||
-      page.pageid !== parse.pageid
-    ) {
-      throw validationError(`Revision ${revisionId} does not belong to "${requestedTitle}".`, {
+    const mismatchError = () =>
+      validationError(`Revision ${revisionId} does not belong to "${requestedTitle}".`, {
         title: requestedTitle,
         revisionId,
         reason: 'revision_mismatch',
@@ -3913,8 +4287,59 @@ export class WikipediaService {
           hint: 'Call wikipedia_get_revisions for this article to find valid revision_id values, or omit revision_id to read the current revision.',
         },
       });
+    const resolveTitle = async (lookupTitle: string) => {
+      const res = await this.actionGet<ActionTitleResolveRaw>(
+        language,
+        { action: 'query', titles: lookupTitle, redirects: 'true' },
+        ctx,
+      );
+      if (res.error) throw actionApiError(res.error, language, requestedTitle);
+      if (!res.query) {
+        throw serviceUnavailable(
+          'Unexpected response shape from Wikipedia query API while verifying revision ownership.',
+          {
+            reason: 'revision_unavailable',
+            retryable: true,
+            revisionId,
+            recovery: { hint: EXPLICIT_REVISION_RETRY_HINT },
+          },
+        );
+      }
+      return res.query;
+    };
+    const resolvedQuery = await resolveTitle(requestedTitle);
+    const page = nameablePageEntry(requestedTitle, resolvedQuery);
+    if (!page || isPageMissing(page)) {
+      const matchedTitle = await this.nearMatchTitle(
+        requestedTitle,
+        language,
+        ctx,
+        triedQueryTitles(resolvedQuery),
+      );
+      if (!matchedTitle) throw mismatchError();
+      if (parse.title !== undefined && resolvesWithoutRedirect(matchedTitle, parse.title)) {
+        return { matchedTitle };
+      }
+      const retryQuery = await resolveTitle(matchedTitle);
+      const retryPage = nameablePageEntry(matchedTitle, retryQuery);
+      if (
+        !retryPage ||
+        isPageMissing(retryPage) ||
+        retryPage.pageid === undefined ||
+        retryPage.pageid !== parse.pageid
+      ) {
+        throw mismatchError();
+      }
+      const redirects = retryQuery.redirects;
+      return {
+        matchedTitle,
+        ...(redirects?.length && { redirect: redirectInfo(redirects, toc), redirects }),
+      };
     }
-    const redirects = resolved.query.redirects;
+    if (page.pageid === undefined || page.pageid !== parse.pageid) {
+      throw mismatchError();
+    }
+    const redirects = resolvedQuery.redirects;
     return redirects?.length ? { redirect: redirectInfo(redirects, toc), redirects } : {};
   }
 
@@ -3937,6 +4362,7 @@ export class WikipediaService {
     revisionId?: number,
   ): Promise<{
     title: string;
+    matchedTitle?: string;
     pageid: number | undefined;
     content: string;
     revisionId: string | undefined;
@@ -3983,6 +4409,7 @@ export class WikipediaService {
       const resolvedTitle = raw.parse.title;
       return {
         title: resolvedTitle ?? title,
+        ...(ownership.matchedTitle && { matchedTitle: ownership.matchedTitle }),
         pageid: raw.parse.pageid,
         content,
         revisionId: String(raw.parse.revid),
@@ -3996,31 +4423,41 @@ export class WikipediaService {
       };
     }
 
-    const raw = await this.actionGet<ActionExtractsRaw>(
-      language,
-      {
-        action: 'query',
-        titles: title,
-        prop: 'extracts|info|revisions|pageprops',
-        inprop: 'url',
-        rvprop: 'ids|timestamp',
-        ppprop: 'disambiguation',
-        // Resolve redirects server-side so aliases (e.g. "NYC" → "New York City") return the
-        // target's content, pageid, revision, and URL, matching getSummary's REST behavior.
-        redirects: 'true',
-        // TextExtracts converts the extract and its headings; `fullurl` and the title stay stored.
-        ...(variant && { variant }),
-      },
-      ctx,
-    );
+    const queryParams = (lookupTitle: string): Record<string, string> => ({
+      action: 'query',
+      titles: lookupTitle,
+      prop: 'extracts|info|revisions|pageprops',
+      inprop: 'url',
+      rvprop: 'ids|timestamp',
+      ppprop: 'disambiguation',
+      // Resolve redirects server-side so aliases (e.g. "NYC" → "New York City") return the
+      // target's content, pageid, revision, and URL, matching getSummary's REST behavior.
+      redirects: 'true',
+      // TextExtracts converts the extract and its headings; `fullurl` and the title stay stored.
+      ...(variant && { variant }),
+    });
 
+    let raw = await this.actionGet<ActionExtractsRaw>(language, queryParams(title), ctx);
     if (raw.error) throw actionApiError(raw.error, language, title);
 
     // Refused before `missing` is read, or the entry falls through into "exists but has no
     // readable content". No entry at all is a title the API could not look up rather than a
     // valid (but missing) article — mapped to not_found, the same user-visible outcome.
-    const page = nameablePageEntry(title, raw.query);
-    if (!page || page.missing !== undefined) throw articleNotFoundError(title, language);
+    let page = nameablePageEntry(title, raw.query);
+    let matchedTitle: string | undefined;
+    if (!page || isPageMissing(page)) {
+      const matched = await this.nearMatchTitle(title, language, ctx, triedQueryTitles(raw.query));
+      if (!matched) throw articleNotFoundError(title, language);
+      const retryRaw = await this.actionGet<ActionExtractsRaw>(language, queryParams(matched), ctx);
+      if (retryRaw.error) throw actionApiError(retryRaw.error, language, title);
+      const retryPage = nameablePageEntry(matched, retryRaw.query);
+      if (!retryPage || isPageMissing(retryPage)) {
+        throw articleNotFoundError(title, language);
+      }
+      raw = retryRaw;
+      page = retryPage;
+      matchedTitle = matched;
+    }
 
     // An extract of only empty paragraphs renders to nothing, which is no more readable than none.
     const content = htmlSectionToPlainText(page.extract ?? '');
@@ -4030,7 +4467,8 @@ export class WikipediaService {
 
     const revision = page.revisions?.[0];
     return {
-      title: page.title ?? title,
+      title: page.title ?? matchedTitle ?? title,
+      ...(matchedTitle && { matchedTitle }),
       pageid: page.pageid,
       content,
       revisionId: revision?.revid?.toString(),
@@ -4079,6 +4517,7 @@ export class WikipediaService {
     revisionId?: number,
   ): Promise<{
     title: string;
+    matchedTitle?: string;
     pageid: number | undefined;
     sectionTitle: string;
     content: string;
@@ -4096,54 +4535,68 @@ export class WikipediaService {
     const oldid = revisionId ?? tableRead?.continuation?.revisionId;
     const origin = await this.resolveBaseUrl(language, ctx);
 
+    const parseParams = (lookupTitle: string): Record<string, string> => ({
+      action: 'parse',
+      // Resolve redirects on page reads so an alias (e.g. "NYC") targets the resolved article;
+      // omit redirects on oldid reads so MediaWiki does not redirect an earlier redirect
+      // revision to the target's current revision.
+      ...(oldid !== undefined
+        ? { oldid: String(oldid) }
+        : { page: lookupTitle, redirects: 'true' }),
+      prop: 'text|revid',
+      section: String(sectionIndex),
+      // Suppress the edit links, table of contents, and parser report — page furniture that
+      // would only be stripped again on the way to plain text.
+      disableeditsection: 'true',
+      disabletoc: 'true',
+      disablelimitreport: 'true',
+      ...(variant && { variant }),
+    });
+
+    const mapParseError = (error: ActionApiErrorRaw, errorTitle: string): never => {
+      if (isCursorOnly && tableRead?.continuation) {
+        throw pinnedRevisionError('table', tableRead.continuation.revisionId, error);
+      }
+      if (error.code === 'nosuchsection') {
+        const atRevision = isExplicitRevision ? ` at revision ${revisionId}` : '';
+        const withRevision = isExplicitRevision ? ` with revision_id ${revisionId}` : '';
+        throw validationError(
+          `Section index ${sectionIndex} does not exist in "${errorTitle}"${atRevision}. Call wikipedia_get_sections${withRevision} to get valid index values.`,
+          {
+            title: errorTitle,
+            sectionIndex,
+            ...(isExplicitRevision && { revisionId }),
+            reason: 'invalid_section',
+            recovery: {
+              hint: `Call wikipedia_get_sections${withRevision} to obtain valid section_index values${isExplicitRevision ? ' for this revision' : ''}.`,
+            },
+          },
+        );
+      }
+      if (isExplicitRevision) {
+        throw explicitRevisionError(revisionId, error, hasCursor);
+      }
+      if (error.code === 'missingtitle') throw articleNotFoundError(title, language);
+      throw actionApiError(error, language, errorTitle);
+    };
+
     const stopLookup = new AbortController();
     let raw: ActionParseTextRaw;
     let disambiguation: boolean | undefined;
+    let matchedTitle: string | undefined;
     try {
-      const parsePromise = this.actionGet<ActionParseTextRaw>(
-        language,
-        {
-          action: 'parse',
-          // Resolve redirects on page reads so an alias (e.g. "NYC") targets the resolved article;
-          // omit redirects on oldid reads so MediaWiki does not redirect an earlier redirect
-          // revision to the target's current revision.
-          ...(oldid !== undefined ? { oldid: String(oldid) } : { page: title, redirects: 'true' }),
-          prop: 'text|revid',
-          section: String(sectionIndex),
-          // Suppress the edit links, table of contents, and parser report — page furniture that
-          // would only be stripped again on the way to plain text.
-          disableeditsection: 'true',
-          disabletoc: 'true',
-          disablelimitreport: 'true',
-          ...(variant && { variant }),
-        },
-        ctx,
-      ).then((body) => {
+      const parsePromise = (async () => {
+        const body = await this.actionGet<ActionParseTextRaw>(language, parseParams(title), ctx);
         if (!body.error) return body;
-        if (isCursorOnly && tableRead?.continuation) {
-          throw pinnedRevisionError('table', tableRead.continuation.revisionId, body.error);
+        if (oldid === undefined && body.error.code === 'missingtitle') {
+          stopLookup.abort();
+          const retry = await this.retryParseWithNearMatch(body, title, language, parseParams, ctx);
+          matchedTitle = retry.matchedTitle;
+          if (!retry.raw.error) return retry.raw;
+          return mapParseError(retry.raw.error, retry.matchedTitle);
         }
-        if (body.error.code === 'nosuchsection') {
-          const atRevision = isExplicitRevision ? ` at revision ${revisionId}` : '';
-          const withRevision = isExplicitRevision ? ` with revision_id ${revisionId}` : '';
-          throw validationError(
-            `Section index ${sectionIndex} does not exist in "${title}"${atRevision}. Call wikipedia_get_sections${withRevision} to get valid index values.`,
-            {
-              title,
-              sectionIndex,
-              ...(isExplicitRevision && { revisionId }),
-              reason: 'invalid_section',
-              recovery: {
-                hint: `Call wikipedia_get_sections${withRevision} to obtain valid section_index values${isExplicitRevision ? ' for this revision' : ''}.`,
-              },
-            },
-          );
-        }
-        if (isExplicitRevision) {
-          throw explicitRevisionError(revisionId, body.error, hasCursor);
-        }
-        throw actionApiError(body.error, language, title);
-      });
+        return mapParseError(body.error, title);
+      })();
 
       [raw, disambiguation] = await Promise.all([
         parsePromise,
@@ -4151,6 +4604,10 @@ export class WikipediaService {
       ]);
     } finally {
       stopLookup.abort();
+    }
+
+    if (oldid === undefined && matchedTitle !== undefined && disambiguation === undefined) {
+      disambiguation = await this.lookupDisambiguation(matchedTitle, language, ctx);
     }
 
     if (isExplicitRevision) {
@@ -4172,7 +4629,7 @@ export class WikipediaService {
         },
       );
     }
-    const redirect = await this.readRedirect(
+    const { redirect, matchedTitle: ownershipMatchedTitle } = await this.readRedirect(
       raw.parse,
       tableRead?.continuation,
       title,
@@ -4180,6 +4637,7 @@ export class WikipediaService {
       ctx,
       revisionId,
     );
+    matchedTitle ??= ownershipMatchedTitle;
     let selected: { kind: 'grid' | 'infobox'; body: string } | undefined;
     let tableCount = 0;
     const sectionContent = tableRead
@@ -4235,7 +4693,8 @@ export class WikipediaService {
 
     const resolvedTitle = raw.parse?.title;
     return {
-      title: resolvedTitle ?? title,
+      title: resolvedTitle ?? matchedTitle ?? title,
+      ...(matchedTitle && { matchedTitle }),
       pageid: raw.parse?.pageid,
       sectionTitle,
       content,
@@ -4265,7 +4724,7 @@ export class WikipediaService {
     title: string,
     language: string,
     ctx: ServiceContext,
-    stop: AbortSignal,
+    stop?: AbortSignal,
     oldid?: number,
   ): Promise<boolean | undefined> {
     const degrade = (detail: string): undefined => {
@@ -4289,12 +4748,12 @@ export class WikipediaService {
               ppprop: 'disambiguation',
               redirects: 'true',
             },
-        { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, stop]) : stop },
+        stop ? { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, stop]) : stop } : ctx,
         { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
       );
     } catch (err) {
       if (ctx.signal?.aborted) throw err;
-      if (stop.aborted) return;
+      if (stop?.aborted) return;
       // apiGet reports every upstream failure, a body that is not JSON included, as an McpError.
       if (err instanceof McpError) return degrade(err.message);
       throw err;
@@ -4338,6 +4797,7 @@ export class WikipediaService {
     revisionId?: number,
   ): Promise<{
     title: string;
+    matchedTitle?: string;
     pageid: number | undefined;
     revisionId: number;
     revisionUrl?: string;
@@ -4352,27 +4812,44 @@ export class WikipediaService {
     const oldid = revisionId ?? continuation?.revisionId;
     const origin = await this.resolveBaseUrl(language, ctx);
 
-    const raw = await this.actionGet<ActionParseTextRaw>(
-      language,
-      {
-        action: 'parse',
-        ...(oldid !== undefined ? { oldid: String(oldid) } : { page: title, redirects: 'true' }),
-        prop: 'text|revid',
-        disableeditsection: 'true',
-        disabletoc: 'true',
-        disablelimitreport: 'true',
-        ...(variant && { variant }),
-      },
-      ctx,
-      { timeoutMs: REFERENCES_PARSE_TIMEOUT_MS },
-    );
+    const parseParams = (lookupTitle: string): Record<string, string> => ({
+      action: 'parse',
+      ...(oldid !== undefined
+        ? { oldid: String(oldid) }
+        : { page: lookupTitle, redirects: 'true' }),
+      prop: 'text|revid',
+      disableeditsection: 'true',
+      disabletoc: 'true',
+      disablelimitreport: 'true',
+      ...(variant && { variant }),
+    });
+
+    let matchedTitle: string | undefined;
+    let raw = await this.actionGet<ActionParseTextRaw>(language, parseParams(title), ctx, {
+      timeoutMs: REFERENCES_PARSE_TIMEOUT_MS,
+    });
 
     if (raw.error) {
       if (isCursorOnly && continuation) {
         throw pinnedRevisionError('references', continuation.revisionId, raw.error);
       }
       if (isExplicitRevision) throw explicitRevisionError(revisionId, raw.error, hasCursor);
-      throw actionApiError(raw.error, language, title);
+      if (raw.error.code === 'missingtitle') {
+        ({ raw, matchedTitle } = await this.retryParseWithNearMatch(
+          raw,
+          title,
+          language,
+          parseParams,
+          ctx,
+          { timeoutMs: REFERENCES_PARSE_TIMEOUT_MS },
+        ));
+        if (raw.error) {
+          if (raw.error.code === 'missingtitle') throw articleNotFoundError(title, language);
+          throw actionApiError(raw.error, language, matchedTitle);
+        }
+      } else {
+        throw actionApiError(raw.error, language, title);
+      }
     }
 
     const resolvedRevId = raw.parse?.revid;
@@ -4395,7 +4872,7 @@ export class WikipediaService {
       );
     }
 
-    const redirect = await this.readRedirect(
+    const { redirect, matchedTitle: ownershipMatchedTitle } = await this.readRedirect(
       raw.parse,
       continuation,
       title,
@@ -4403,6 +4880,7 @@ export class WikipediaService {
       ctx,
       revisionId,
     );
+    matchedTitle ??= ownershipMatchedTitle;
     const { references, works } = extractReferences(html);
     if (continuation && continuation.offset >= references.length) {
       throw validationError(
@@ -4413,7 +4891,8 @@ export class WikipediaService {
 
     const resolvedTitle = raw.parse?.title;
     return {
-      title: resolvedTitle ?? title,
+      title: resolvedTitle ?? matchedTitle ?? title,
+      ...(matchedTitle && { matchedTitle }),
       pageid: raw.parse?.pageid,
       revisionId: resolvedRevId,
       ...this.revisionLink(origin, resolvedRevId),
@@ -4436,13 +4915,16 @@ export class WikipediaService {
     language: string,
     ctx: ServiceContext,
     revisionId?: number,
-  ): Promise<RedirectInfo | undefined> {
-    if (continuation) return continuation.redirect ?? undefined;
+  ): Promise<{ redirect?: RedirectInfo; matchedTitle?: string }> {
+    if (continuation) return continuation.redirect ? { redirect: continuation.redirect } : {};
     if (revisionId !== undefined && parse) {
       const ownership = await this.verifyRevisionOwnership(parse, title, revisionId, language, ctx);
-      if (ownership.redirect) return ownership.redirect;
+      return {
+        ...(ownership.redirect && { redirect: ownership.redirect }),
+        ...(ownership.matchedTitle && { matchedTitle: ownership.matchedTitle }),
+      };
     }
-    return parse?.redirects?.length ? redirectInfo(parse.redirects) : undefined;
+    return parse?.redirects?.length ? { redirect: redirectInfo(parse.redirects) } : {};
   }
 
   /**
@@ -4528,6 +5010,7 @@ export class WikipediaService {
     revisionId?: number,
   ): Promise<{
     title: string;
+    matchedTitle?: string;
     pageid: number | undefined;
     revisionId: string | undefined;
     revisionUrl?: string;
@@ -4538,26 +5021,39 @@ export class WikipediaService {
     redirect?: RedirectInfo;
   }> {
     const origin = await this.resolveBaseUrl(language, ctx);
-    const raw = await this.actionGet<ActionSectionsRaw>(
-      language,
-      // prop=tocdata replaces the deprecated prop=sections (same data, renamed/renested fields).
-      // redirects resolves aliases (e.g. "NYC" → "New York City") on current reads.
-      {
-        action: 'parse',
-        ...(revisionId !== undefined ? { oldid: String(revisionId) } : { page: title }),
-        prop: 'tocdata|categories|properties|revid',
-        ...(revisionId === undefined && { redirects: 'true' }),
-        ...(variant && { variant }),
-      },
-      ctx,
-    );
+    // prop=tocdata replaces the deprecated prop=sections (same data, renamed/renested fields).
+    // redirects resolves aliases (e.g. "NYC" → "New York City") on current reads.
+    const parseParams = (lookupTitle: string): Record<string, string> => ({
+      action: 'parse',
+      ...(revisionId !== undefined ? { oldid: String(revisionId) } : { page: lookupTitle }),
+      prop: 'tocdata|categories|properties|revid',
+      ...(revisionId === undefined && { redirects: 'true' }),
+      ...(variant && { variant }),
+    });
+
+    let matchedTitle: string | undefined;
+    let raw = await this.actionGet<ActionSectionsRaw>(language, parseParams(title), ctx);
 
     if (raw.error) {
       if (revisionId !== undefined) throw explicitRevisionError(revisionId, raw.error);
-      throw actionApiError(raw.error, language, title);
+      if (raw.error.code === 'missingtitle') {
+        ({ raw, matchedTitle } = await this.retryParseWithNearMatch(
+          raw,
+          title,
+          language,
+          parseParams,
+          ctx,
+        ));
+        if (raw.error) {
+          if (raw.error.code === 'missingtitle') throw articleNotFoundError(title, language);
+          throw actionApiError(raw.error, language, matchedTitle);
+        }
+      } else {
+        throw actionApiError(raw.error, language, title);
+      }
     }
 
-    let ownership: { redirect?: RedirectInfo } | undefined;
+    let ownership: { redirect?: RedirectInfo; matchedTitle?: string } | undefined;
     if (revisionId !== undefined) {
       if (!raw.parse || raw.parse.revid !== revisionId) {
         throw explicitRevisionUnverifiedError(revisionId);
@@ -4570,9 +5066,10 @@ export class WikipediaService {
         ctx,
         raw.parse,
       );
+      matchedTitle ??= ownership.matchedTitle;
     }
 
-    const resolvedTitle = raw.parse?.title ?? title;
+    const resolvedTitle = raw.parse?.title ?? matchedTitle ?? title;
     const resolvedRevisionId = raw.parse?.revid !== undefined ? String(raw.parse.revid) : undefined;
     const rawSections = raw.parse?.tocdata?.sections ?? [];
     const pageFacts = {
@@ -4592,6 +5089,7 @@ export class WikipediaService {
       if (revisionId !== undefined) {
         return {
           title: resolvedTitle,
+          ...(matchedTitle && { matchedTitle }),
           pageid: raw.parse?.pageid,
           revisionId: resolvedRevisionId,
           ...this.revisionLink(origin, resolvedRevisionId),
@@ -4601,7 +5099,7 @@ export class WikipediaService {
           ...(redirect && { redirect }),
         };
       }
-      const fullArticle = await this.getArticleFull(title, language, ctx, variant);
+      const fullArticle = await this.getArticleFull(matchedTitle ?? title, language, ctx, variant);
       let idx = 0;
       const fallbackSections = [...fullArticle.content.matchAll(HEADING_LINE)].flatMap((m) => {
         const level = m[1]?.length;
@@ -4613,6 +5111,7 @@ export class WikipediaService {
       const reportedId = resolvedRevisionId ?? fullArticle.revisionId;
       return {
         title: fullArticle.title,
+        ...(matchedTitle && { matchedTitle }),
         pageid: fullArticle.pageid,
         revisionId: reportedId,
         ...this.revisionLink(origin, reportedId),
@@ -4640,6 +5139,7 @@ export class WikipediaService {
 
     return {
       title: resolvedTitle,
+      ...(matchedTitle && { matchedTitle }),
       pageid: raw.parse?.pageid,
       revisionId: resolvedRevisionId,
       ...this.revisionLink(origin, resolvedRevisionId),
@@ -4668,6 +5168,7 @@ export class WikipediaService {
     ctx: ServiceContext,
   ): Promise<{
     title: string;
+    matchedTitle?: string;
     languages: Array<{
       languageCode: string;
       editionCode?: string;
@@ -4675,28 +5176,48 @@ export class WikipediaService {
       url?: string;
     }>;
   }> {
-    const raw = await this.actionGet<ActionLangLinksRaw>(
-      sourceLanguage,
-      {
-        action: 'query',
-        titles: title,
-        prop: 'langlinks',
-        lllimit: '500',
-        llprop: 'url',
-        redirects: 'true',
-      },
-      ctx,
-    );
+    const queryParams = (lookupTitle: string): Record<string, string> => ({
+      action: 'query',
+      titles: lookupTitle,
+      prop: 'langlinks',
+      lllimit: '500',
+      llprop: 'url',
+      redirects: 'true',
+    });
 
+    const raw = await this.actionGet<ActionLangLinksRaw>(sourceLanguage, queryParams(title), ctx);
     if (raw.error) throw actionApiError(raw.error, sourceLanguage, title);
 
     // Refused before the shape check, since an interwiki title carries no `pages`, and before
     // `missing`, or the entry falls through into "has no other language editions".
-    const page = nameablePageEntry(title, raw.query);
+    let page = nameablePageEntry(title, raw.query);
     if (!raw.query?.pages) {
       throw serviceUnavailable('Unexpected response shape from Wikipedia langlinks API.');
     }
-    if (!page || page.missing !== undefined) throw articleNotFoundError(title, sourceLanguage);
+    let matchedTitle: string | undefined;
+    if (!page || isPageMissing(page)) {
+      const matched = await this.nearMatchTitle(
+        title,
+        sourceLanguage,
+        ctx,
+        triedQueryTitles(raw.query),
+      );
+      if (!matched) throw articleNotFoundError(title, sourceLanguage);
+      const retryRaw = await this.actionGet<ActionLangLinksRaw>(
+        sourceLanguage,
+        queryParams(matched),
+        ctx,
+      );
+      if (retryRaw.error) throw actionApiError(retryRaw.error, sourceLanguage, title);
+      page = nameablePageEntry(matched, retryRaw.query);
+      if (!retryRaw.query?.pages) {
+        throw serviceUnavailable('Unexpected response shape from Wikipedia langlinks API.');
+      }
+      if (!page || isPageMissing(page)) {
+        throw articleNotFoundError(title, sourceLanguage);
+      }
+      matchedTitle = matched;
+    }
 
     const langlinks = page.langlinks ?? [];
     // llprop=url normally populates every url, so the registry is consulted only on the rare miss.
@@ -4721,7 +5242,11 @@ export class WikipediaService {
       };
     });
 
-    return { title: page.title ?? title, languages };
+    return {
+      title: page.title ?? matchedTitle ?? title,
+      ...(matchedTitle && { matchedTitle }),
+      languages,
+    };
   }
 
   /**
@@ -4832,12 +5357,14 @@ export class WikipediaService {
   /**
    * Fetch daily or monthly per-article pageview counts from the Wikimedia Analytics Pageviews API.
    *
-   * Pre-validates host eligibility, language, title, and date range, then resolves the canonical
-   * article title and any redirect via the Action API (`action=query&titles=…&redirects=true`)
-   * before hitting `wikimedia.org`. That pre-flight separates missing/unnameable titles from an
-   * Analytics 404 on an existing article (zero recorded views in the requested window, returned as
-   * `items: []`, `total: 0`, `noViews: true`) and routes redirects (`USA` → `United States`) to the
-   * canonical article whose views Analytics tracks.
+   * Pre-validates host eligibility, language, title, and date range, then queries the Action API
+   * (`action=query&titles=…`, with `redirects=true` when `followRedirects` is true) before hitting
+   * `wikimedia.org`. When `followRedirects` is true (default), missing pages fail `not_found`,
+   * redirects route to the canonical article whose views Analytics tracks, and a followed redirect
+   * runs a concurrent best-effort move-log check (`list=logevents&letype=move`) to flag pre-move
+   * views left under `redirectedFrom`. When `followRedirects` is false, MediaWiki normalization
+   * and script conversion still apply, redirects are not followed, and a missing page (`missing:
+   * true`) still queries Analytics and sets `titleMissing: true`.
    */
   async getPageviews(query: PageviewsQuery, ctx: ServiceContext): Promise<PageviewsResult> {
     if (this.baseUrl && !isWikimediaWikipediaHost(this.baseUrl)) {
@@ -4848,6 +5375,7 @@ export class WikipediaService {
     }
 
     const { title, language, start, end, granularity, access, agent } = query;
+    const followRedirects = query.followRedirects ?? true;
     this.assertTitleAndLanguage(title, language);
 
     const dateCheck = validatePageviewDateRange(start, end, granularity);
@@ -4871,7 +5399,7 @@ export class WikipediaService {
 
     const resolved = await this.actionGet<ActionTitleResolveRaw>(
       language,
-      { action: 'query', titles: title, redirects: 'true' },
+      { action: 'query', titles: title, ...(followRedirects && { redirects: 'true' }) },
       ctx,
     );
     if (resolved.error) throw actionApiError(resolved.error, language, title);
@@ -4879,17 +5407,82 @@ export class WikipediaService {
       throw serviceUnavailable('Unexpected response shape from Wikipedia query API.');
     }
 
-    const page = nameablePageEntry(title, resolved.query);
-    if (!page || (page.missing !== undefined && page.missing !== false)) {
-      throw articleNotFoundError(title, language);
+    let resolvedQuery = resolved.query;
+    let page = nameablePageEntry(title, resolvedQuery);
+    let pageMissing = isPageMissing(page);
+    let matchedTitle: string | undefined;
+    if (!followRedirects) {
+      if (!page) throw articleNotFoundError(title, language);
+    } else if (!page || pageMissing) {
+      const matched = await this.nearMatchTitle(
+        title,
+        language,
+        ctx,
+        triedQueryTitles(resolvedQuery),
+      );
+      if (!matched) throw articleNotFoundError(title, language);
+      const retryResolved = await this.actionGet<ActionTitleResolveRaw>(
+        language,
+        { action: 'query', titles: matched, redirects: 'true' },
+        ctx,
+      );
+      if (retryResolved.error) throw actionApiError(retryResolved.error, language, title);
+      if (!retryResolved.query) {
+        throw serviceUnavailable('Unexpected response shape from Wikipedia query API.');
+      }
+      page = nameablePageEntry(matched, retryResolved.query);
+      pageMissing = isPageMissing(page);
+      if (!page || pageMissing) throw articleNotFoundError(title, language);
+      resolvedQuery = retryResolved.query;
+      matchedTitle = matched;
     }
 
-    const resolvedTitle = page.title ?? (title.split('#', 1)[0] ?? title).trim();
-    const redirectedFrom = redirectInfo(resolved.query.redirects).redirected_from;
+    const resolvedTitle = page.title ?? ((matchedTitle ?? title).split('#', 1)[0] ?? title).trim();
+    const redirectedFrom = followRedirects
+      ? redirectInfo(resolvedQuery.redirects).redirected_from
+      : undefined;
     const encodedArticle = encodePageviewsArticle(resolvedTitle);
     const analyticsUrl = `${ANALYTICS_PAGEVIEWS_BASE}/${project}/${access}/${agent}/${encodedArticle}/${granularity}/${dateCheck.startCompact}/${dateCheck.endCompact}`;
+
+    const stopMoveLookup = new AbortController();
+    let analytics: AnalyticsPageviewsRaw | 'not_found';
+    let movedOn: string | undefined;
+    try {
+      // Analytics returns 404 when an existing article has no recorded views for the window; list
+      // 404 as expected so the transport logs it at debug instead of error.
+      const analyticsPromise = this.apiGet<AnalyticsPageviewsRaw>(
+        analyticsUrl,
+        'WikipediaService.getPageviews',
+        'Analytics Pageviews API',
+        ctx,
+        { expectedStatuses: [404] },
+      ).catch((err: unknown) => {
+        if (ctx.signal?.aborted) throw err;
+        if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+          return 'not_found' as const;
+        }
+        throw err;
+      });
+
+      const movePromise = redirectedFrom
+        ? this.lookupRecentMove(
+            redirectedFrom,
+            resolvedTitle,
+            language,
+            start,
+            ctx,
+            stopMoveLookup.signal,
+          )
+        : Promise.resolve(undefined);
+
+      [analytics, movedOn] = await Promise.all([analyticsPromise, movePromise]);
+    } finally {
+      stopMoveLookup.abort();
+    }
+
     const baseResult = {
       title: resolvedTitle,
+      ...(matchedTitle && { matchedTitle }),
       ...(redirectedFrom && { redirectedFrom }),
       language,
       project,
@@ -4899,32 +5492,19 @@ export class WikipediaService {
       start,
       end,
       partialMonthlyEdges: dateCheck.partialMonthlyEdges,
+      ...(movedOn && { movedOn }),
+      ...(pageMissing && { titleMissing: true }),
     };
 
-    let raw: AnalyticsPageviewsRaw;
-    try {
-      // Analytics returns 404 when an existing article has no recorded views for the window; list
-      // 404 as expected so the transport logs it at debug instead of error.
-      raw = await this.apiGet<AnalyticsPageviewsRaw>(
-        analyticsUrl,
-        'WikipediaService.getPageviews',
-        'Analytics Pageviews API',
-        ctx,
-        { expectedStatuses: [404] },
-      );
-    } catch (err: unknown) {
-      if (ctx.signal?.aborted) throw err;
-      if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        return { ...baseResult, total: 0, items: [], noViews: true };
-      }
-      throw err;
+    if (analytics === 'not_found') {
+      return { ...baseResult, total: 0, items: [], noViews: true };
     }
 
-    if (!Array.isArray(raw.items)) {
+    if (!Array.isArray(analytics.items)) {
       throw serviceUnavailable('Unexpected response shape from Wikimedia Analytics Pageviews API.');
     }
 
-    const normalized = normalizePageviewsItems(raw.items);
+    const normalized = normalizePageviewsItems(analytics.items);
     return {
       ...baseResult,
       total: normalized.total,
@@ -4932,6 +5512,58 @@ export class WikipediaService {
       items: normalized.items,
       noViews: normalized.items.length === 0,
     };
+  }
+
+  /**
+   * Best-effort lookup of whether `redirectedFrom` was moved to `resolvedTitle` on or after
+   * `start`. One `list=logevents&letype=move` attempt under {@link PAGE_META_TIMEOUT_MS} and no
+   * retries; any upstream or shape failure degrades to `undefined`, while caller cancellation
+   * propagates and `stop` cancels an in-flight lookup if the Analytics request fails first.
+   */
+  private async lookupRecentMove(
+    redirectedFrom: string,
+    resolvedTitle: string,
+    language: string,
+    start: string,
+    ctx: ServiceContext,
+    stop: AbortSignal,
+  ): Promise<string | undefined> {
+    const degrade = (detail: string): undefined => {
+      logger.warning(
+        'Wikipedia move-log lookup failed; returning pageviews without move notice.',
+        withExtra(ctx, { error: detail }),
+      );
+      return;
+    };
+
+    let body: ActionMoveLogRaw;
+    try {
+      body = await this.actionGet<ActionMoveLogRaw>(
+        language,
+        {
+          action: 'query',
+          list: 'logevents',
+          letype: 'move',
+          letitle: redirectedFrom,
+          leend: `${start}T00:00:00Z`,
+          lelimit: '50',
+        },
+        { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, stop]) : stop },
+        { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
+      );
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      if (stop.aborted) return;
+      if (err instanceof McpError) return degrade(err.message);
+      throw err;
+    }
+
+    if (body.error) return degrade(body.error.info ?? body.error.code ?? 'unknown API error');
+    const events = body.query?.logevents;
+    if (!Array.isArray(events)) {
+      return degrade('The move-log lookup response had an unexpected shape.');
+    }
+    return findRecentMoveDate(events, resolvedTitle, start);
   }
 
   /**
@@ -4987,33 +5619,55 @@ export class WikipediaService {
       }),
     };
 
-    const raw = await this.actionGet<ActionRevisionsRaw>(language, params, ctx);
-    if (raw.error) {
-      if (raw.error.code === 'badcontinue') {
+    const checkRevisionsError = (rawBody: ActionRevisionsRaw) => {
+      if (!rawBody.error) return;
+      if (rawBody.error.code === 'badcontinue') {
         throw validationError(
-          `Wikipedia rejected the revisions cursor: ${raw.error.info ?? raw.error.code}`,
-          { reason: 'invalid_cursor', upstreamCode: raw.error.code },
+          `Wikipedia rejected the revisions cursor: ${rawBody.error.info ?? rawBody.error.code}`,
+          { reason: 'invalid_cursor', upstreamCode: rawBody.error.code },
         );
       }
-      if (raw.error.code === 'badtimestamp') {
+      if (rawBody.error.code === 'badtimestamp') {
         throw validationError(
-          `Wikipedia rejected the date range timestamp: ${raw.error.info ?? raw.error.code}`,
-          { reason: 'invalid_date_range', upstreamCode: raw.error.code },
+          `Wikipedia rejected the date range timestamp: ${rawBody.error.info ?? rawBody.error.code}`,
+          { reason: 'invalid_date_range', upstreamCode: rawBody.error.code },
         );
       }
-      throw actionApiError(raw.error, language, title);
-    }
+      throw actionApiError(rawBody.error, language, title);
+    };
+
+    let raw = await this.actionGet<ActionRevisionsRaw>(language, params, ctx);
+    checkRevisionsError(raw);
     if (!raw.query) {
       throw serviceUnavailable('Unexpected response shape from Wikipedia revisions API.');
     }
 
-    const page = nameablePageEntry(title, raw.query);
-    if (!page || (page.missing !== undefined && page.missing !== false)) {
-      throw articleNotFoundError(title, language);
+    let rawQuery = raw.query;
+    let page = nameablePageEntry(title, rawQuery);
+    let matchedTitle: string | undefined;
+    if (!page || isPageMissing(page)) {
+      const matched = await this.nearMatchTitle(title, language, ctx, triedQueryTitles(rawQuery));
+      if (!matched) throw articleNotFoundError(title, language);
+      const retryRaw = await this.actionGet<ActionRevisionsRaw>(
+        language,
+        { ...params, titles: matched },
+        ctx,
+      );
+      checkRevisionsError(retryRaw);
+      if (!retryRaw.query) {
+        throw serviceUnavailable('Unexpected response shape from Wikipedia revisions API.');
+      }
+      page = nameablePageEntry(matched, retryRaw.query);
+      if (!page || isPageMissing(page)) {
+        throw articleNotFoundError(title, language);
+      }
+      raw = retryRaw;
+      rawQuery = retryRaw.query;
+      matchedTitle = matched;
     }
 
-    const resolvedTitle = page.title ?? (title.split('#', 1)[0] ?? title).trim();
-    const redirect = redirectInfo(raw.query.redirects);
+    const resolvedTitle = page.title ?? ((matchedTitle ?? title).split('#', 1)[0] ?? title).trim();
+    const redirect = redirectInfo(rawQuery.redirects);
     const revisions = normalizeRevisionEntries(page.revisions ?? []);
     const nextRvContinue = raw.continue?.rvcontinue;
     const nextCursor = nextRvContinue
@@ -5031,6 +5685,7 @@ export class WikipediaService {
 
     return {
       title: resolvedTitle,
+      ...(matchedTitle && { matchedTitle }),
       ...(page.pageid !== undefined && { pageid: page.pageid }),
       ...(page.fullurl && { url: page.fullurl }),
       ...(redirect.redirected_from && { redirectedFrom: redirect.redirected_from }),

@@ -1306,6 +1306,63 @@ it('shares the TOC lookup between overflowing content and redirect guidance', as
   expect(request).toHaveBeenCalledTimes(2);
 });
 
+it('bypasses outlining and skips the TOC lookup when full_text is true without a redirect fragment (#120)', async () => {
+  const request = vi.spyOn(getWikipediaService(), 'actionGet');
+  request.mockResolvedValueOnce({
+    query: {
+      pages: [
+        {
+          title: 'Target',
+          fullurl: 'https://en.wikipedia.org/wiki/Target',
+          extract: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
+        },
+      ],
+    },
+  });
+  const result = await runToolContract(wikipediaGetArticle, { title: 'Target', full_text: true });
+  expect(result.isError).toBeFalsy();
+  const parsed = wikipediaGetArticle.output.parse(result.structuredContent);
+  expect(parsed.truncated).toBe(false);
+  expect(parsed.original_length).toBeUndefined();
+  expect(parsed.sections_suggested).toBeUndefined();
+  expect(parsed.content).toContain('== Parent ==\n\nBody.');
+  expect(text(result)).toContain('== Parent ==');
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the TOC lookup for redirect fragment guidance when full_text is true (#120)', async () => {
+  const request = vi.spyOn(getWikipediaService(), 'actionGet');
+  request.mockResolvedValueOnce({
+    query: {
+      redirects: [{ from: 'Alias', to: 'Target', tofragment: 'A_&_B' }],
+      pages: [
+        {
+          title: 'Target',
+          fullurl: 'https://en.wikipedia.org/wiki/Target',
+          extract: `<p>${'Lead '.repeat(20000)}</p><h2>A &amp; B</h2><p>Body.</p>`,
+        },
+      ],
+    },
+  });
+  request.mockResolvedValueOnce({
+    parse: {
+      title: 'Target',
+      tocdata: { sections: [{ line: '<i>A</i> &amp; B', anchor: 'A_&_B', index: '9' }] },
+    },
+  });
+  const result = await runToolContract(wikipediaGetArticle, { title: 'Alias', full_text: true });
+  expect(result.isError).toBeFalsy();
+  expect(result.structuredContent).toMatchObject({
+    truncated: false,
+    redirected_from: 'Alias',
+    redirect_section: 'A & B',
+    notice: expect.stringContaining('section_index: 9'),
+  });
+  expect(result.structuredContent).not.toHaveProperty('original_length');
+  expect(result.structuredContent).not.toHaveProperty('sections_suggested');
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
 it('leaves duplicate and template headings unindexed while preserving outline sizes and ordering', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
   request.mockResolvedValueOnce({

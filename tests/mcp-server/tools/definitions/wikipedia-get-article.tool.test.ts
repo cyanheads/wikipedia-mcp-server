@@ -2921,3 +2921,541 @@ describe('wikipediaGetArticle — revision_id wiring (issue #100)', () => {
     expect(getArticleSectionFn).not.toHaveBeenCalled();
   });
 });
+
+/** Live-captured TextExtracts HTML of `2024 Wimbledon Championships – Men's singles` (rev 1380368735). */
+const WIMBLEDON_2024_EXTRACT = `<p class="mw-empty-elt">
+
+</p>
+
+<p>Defending champion Carlos Alcaraz defeated Novak Djokovic in a rematch of the previous year's final, 6–2, 6–2, 7–6<sup>(7–4)</sup> to win the gentlemen's singles tennis title at the 2024 Wimbledon Championships.
+</p>
+
+<h2 data-mw-anchor="Seeds" data-mw-wikitext="">Seeds</h2>
+<p><i>Click on the seed number of a player to go to their draw section.</i></p>
+<h2 data-mw-anchor="Draw" data-mw-wikitext="">Draw</h2>
+<p><b>Key</b></p>
+<h3 data-mw-anchor="Finals" data-mw-wikitext="">Finals</h3>
+<h3 data-mw-anchor="Top_half" data-mw-wikitext="">Top half</h3>
+<h4 data-mw-anchor="Section_1" data-mw-wikitext="">Section 1</h4>
+<h4 data-mw-anchor="Section_2" data-mw-wikitext="">Section 2</h4>
+<h4 data-mw-anchor="Section_3" data-mw-wikitext="">Section 3</h4>
+<h4 data-mw-anchor="Section_4" data-mw-wikitext="">Section 4</h4>
+<h3 data-mw-anchor="Bottom_half" data-mw-wikitext="">Bottom half</h3>
+<h4 data-mw-anchor="Section_5" data-mw-wikitext="">Section 5</h4>
+<h4 data-mw-anchor="Section_6" data-mw-wikitext="">Section 6</h4>
+<h4 data-mw-anchor="Section_7" data-mw-wikitext="">Section 7</h4>
+<h4 data-mw-anchor="Section_8" data-mw-wikitext="">Section 8</h4>
+<h2 data-mw-anchor="Final_match_statistics" data-mw-wikitext="">Final match statistics</h2>
+<p>Source:</p>
+<h2 data-mw-anchor="Seeded_players" data-mw-wikitext="">Seeded players</h2>
+<p>The following are the seeded players.</p>
+<h3 data-mw-anchor="Withdrawn_players" data-mw-wikitext="">Withdrawn players</h3>
+<p>The following players would have been seeded, but withdrew before the tournament began.</p>
+<h2 data-mw-anchor="Other_entry_information" data-mw-wikitext="">Other entry information</h2>
+<h3 data-mw-anchor="Wildcards" data-mw-wikitext="">Wildcards</h3>
+<h3 data-mw-anchor="Protected_ranking" data-mw-wikitext="">Protected ranking</h3>
+<h3 data-mw-anchor="Qualifiers" data-mw-wikitext="">Qualifiers</h3>
+<h3 data-mw-anchor="Lucky_losers" data-mw-wikitext="">Lucky losers</h3>
+<h3 data-mw-anchor="Withdrawals" data-mw-wikitext="">Withdrawals</h3>
+<p>The entry list was released based on the ATP rankings.</p>
+<h2 data-mw-anchor="References" data-mw-wikitext="">References</h2>
+<h2 data-mw-anchor="External_links" data-mw-wikitext="">External links</h2>
+<ul><li>Entry list</li><li>Draw</li></ul>`;
+
+describe('wikipediaGetArticle — empty-section notice on current full reads (issue #119)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'test', 'https://en.wikipedia.org');
+  });
+
+  const actionIs = (action: string) => (request: Request) =>
+    new URL(request.url).searchParams.get('action') === action;
+  const trailer = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.at(-1)?.text ?? '';
+
+  function mockExtract(
+    extract: string,
+    opts: {
+      title?: string;
+      redirects?: Array<{ from: string; to: string; tofragment?: string }>;
+      pageprops?: Record<string, string>;
+      toc?: Response;
+    } = {},
+  ) {
+    const http = createFetchMock([
+      {
+        match: actionIs('query'),
+        respond: () =>
+          Response.json({
+            query: {
+              ...(opts.redirects && { redirects: opts.redirects }),
+              pages: [
+                {
+                  pageid: 76706983,
+                  title: opts.title ?? 'Sample',
+                  extract,
+                  ...(opts.pageprops && { pageprops: opts.pageprops }),
+                  revisions: [{ revid: 1380368735, timestamp: '2026-10-15T09:16:08Z' }],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: actionIs('parse'),
+        respond: () => opts.toc ?? Response.json({ parse: { tocdata: { sections: [] } } }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    return http;
+  }
+
+  it('names all 14 empty leaf headings on 2024 Wimbledon Championships – Men’s singles and excludes the 3 empty parents', async () => {
+    const http = mockExtract(WIMBLEDON_2024_EXTRACT, {
+      title: "2024 Wimbledon Championships – Men's singles",
+    });
+    const result = await runToolContract(wikipediaGetArticle, {
+      title: "2024 Wimbledon Championships – Men's singles",
+    });
+    const expectedNotice =
+      '14 sections have no text in a full read, which omits tables, charts and reference lists (Finals, Section 1, Section 2, Section 3, Section 4, Section 5, Section 6, Section 7, Section 8, Wildcards, Protected ranking, Qualifiers, Lucky losers, References); read one by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.';
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      truncated: false,
+      notice: expectedNotice,
+    });
+    expect(readBackText(trailer(result))).toBe(expectedNotice);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('uses singular grammar when exactly 1 empty leaf heading exists (Great Seattle Fire shape)', async () => {
+    mockExtract(
+      '<p>The fire burned downtown Seattle in 1889.</p><h2>Aftermath</h2><p>Rebuilt in brick.</p><h2>References</h2><h2>External links</h2><ul><li>Archive</li></ul>',
+      { title: 'Great Seattle Fire' },
+    );
+    const result = await runToolContract(wikipediaGetArticle, { title: 'Great Seattle Fire' });
+    const expectedNotice =
+      '1 section has no text in a full read, which omits tables, charts and reference lists (References); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.';
+    expect(result.structuredContent).toMatchObject({
+      truncated: false,
+      notice: expectedNotice,
+    });
+    expect(readBackText(trailer(result))).toBe(expectedNotice);
+  });
+
+  it('preserves document order and duplicate empty-leaf names without synthetic suffixes (Doctor Who shape)', async () => {
+    mockExtract(
+      [
+        '<p>Doctor Who is a British television programme.</p>',
+        '<h2>Series overview</h2><p>Revived in 2005.</p>',
+        '<h3>Regular seasons</h3>',
+        '<h3>Specials</h3>',
+        '<h3>Notes</h3>',
+        '<h2>References</h2>',
+        '<h3>Notes</h3>',
+        '<h3>Citations</h3>',
+      ].join(''),
+      { title: 'List of Doctor Who episodes (2005–2025)' },
+    );
+    const result = await runToolContract(wikipediaGetArticle, {
+      title: 'List of Doctor Who episodes (2005–2025)',
+    });
+    const expectedNotice =
+      '5 sections have no text in a full read, which omits tables, charts and reference lists (Regular seasons, Specials, Notes, Notes, Citations); read one by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.';
+    expect(result.structuredContent).toMatchObject({ notice: expectedNotice });
+    expect(readBackText(trailer(result))).toBe(expectedNotice);
+  });
+
+  it.each([
+    {
+      label: 'zero empty leaves (populated sections only)',
+      extract: '<p>Lead.</p><h2>Alpha</h2><p>Body A.</p><h2>Beta</h2><p>Body B.</p>',
+      expected: undefined,
+    },
+    {
+      label: 'lead-only article with no headings',
+      extract: '<p>Just a lead paragraph.</p>',
+      expected: undefined,
+    },
+    {
+      label: 'empty parent with populated child names neither',
+      extract: '<p>Lead.</p><h2>Route to the final</h2><h3>Spain</h3><p>Won all matches.</p>',
+      expected: undefined,
+    },
+    {
+      label: 'parent with prose and empty child names only the child',
+      extract: '<p>Lead.</p><h2>Series overview</h2><p>Prose.</p><h3>Regular seasons</h3>',
+      expected:
+        '1 section has no text in a full read, which omits tables, charts and reference lists (Regular seasons); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.',
+    },
+    {
+      label: 'skipped heading levels (h2 -> h4) exclude the empty h2 parent when h4 is empty',
+      extract: '<p>Lead.</p><h2>Empty L2</h2><h4>Empty L4</h4><h2>Next</h2><p>Body.</p>',
+      expected:
+        '1 section has no text in a full read, which omits tables, charts and reference lists (Empty L4); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.',
+    },
+    {
+      label: 'skipped heading levels (h2 -> h4) exclude both when h4 is populated',
+      extract: '<p>Lead.</p><h2>Empty L2</h2><h4>Populated L4</h4><p>Text.</p>',
+      expected: undefined,
+    },
+    {
+      label: 'deep empty chain (h2 -> h3 -> h4 -> h5 -> h6) names only the h6 leaf',
+      extract: '<h2>L2</h2><h3>L3</h3><h4>L4</h4><h5>L5</h5><h6>L6 Leaf</h6>',
+      expected:
+        '1 section has no text in a full read, which omits tables, charts and reference lists (L6 Leaf); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.',
+    },
+    {
+      label: 'empty final heading is named',
+      extract: '<p>Lead.</p><h2>Body</h2><p>Text.</p><h2>Trailing</h2>',
+      expected:
+        '1 section has no text in a full read, which omits tables, charts and reference lists (Trailing); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.',
+    },
+    {
+      label: 'real empty h2 Introduction is named, while synthetic lead is never named',
+      extract: '<p>Lead text.</p><h2>Introduction</h2><h2>Next</h2><p>Body.</p>',
+      expected:
+        '1 section has no text in a full read, which omits tables, charts and reference lists (Introduction); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.',
+    },
+  ])('leaf detection boundary — $label', async ({ extract, expected }) => {
+    mockExtract(extract);
+    const result = await runToolContract(wikipediaGetArticle, { title: 'Sample' });
+    expect(result.isError).toBeFalsy();
+    if (expected === undefined) {
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    } else {
+      expect(result.structuredContent).toMatchObject({ notice: expected });
+      expect(readBackText(trailer(result))).toBe(expected);
+    }
+  });
+
+  it('omits empty-section notice on outlined reads, section reads, and historical reads', async () => {
+    // 1. Outlined read with empty leaf headings
+    mockExtract(`<p>${'Lead '.repeat(20000)}</p><h2>Notes</h2><h2>Sources</h2>`);
+    const outlined = await runToolContract(wikipediaGetArticle, { title: 'Sample' });
+    expect(outlined.structuredContent).toMatchObject({ truncated: true });
+    expect(outlined.structuredContent).not.toHaveProperty('notice');
+
+    // 2. Section read returning a bare empty heading
+    const sectionHttp = createFetchMock([
+      {
+        match: (request) => new URL(request.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: { title: 'Sample', pageid: 1, revid: 42, text: '<h3>Finals</h3>' },
+          }),
+      },
+      {
+        match: (request) => new URL(request.url).searchParams.get('action') === 'query',
+        respond: () => Response.json({ query: { pages: [{ pageid: 1, title: 'Sample' }] } }),
+      },
+    ]);
+    sectionHttp.install();
+    onTestFinished(() => sectionHttp.restore());
+    const section = await runToolContract(wikipediaGetArticle, {
+      title: 'Sample',
+      section_index: 3,
+    });
+    expect(section.isError).toBeFalsy();
+    expect(section.structuredContent).not.toHaveProperty('notice');
+
+    // 3. Historical full read (within budget) with empty leaf headings
+    const histHttp = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Sample',
+              pageid: 1,
+              revid: 42,
+              text: '<p>Historical.</p><h2>Notes</h2><h2>References</h2>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+    ]);
+    histHttp.install();
+    onTestFinished(() => histHttp.restore());
+    const hist = await runToolContract(wikipediaGetArticle, { title: 'Sample', revision_id: 42 });
+    expect(hist.isError).toBeFalsy();
+    expect(hist.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('joins empty-section notice with disambiguation, TOC-unavailable, and redirect notices, and round-trips markdown-active headings through quotedNotice', async () => {
+    mockExtract(
+      '<p>Lead.</p><h2>*Stats* &amp; _Notes_</h2><h2>[1](x) &lt;b&gt;Refs&lt;/b&gt;</h2><h2>`Code`</h2>',
+      {
+        title: 'Target',
+        pageprops: { disambiguation: '' },
+        redirects: [{ from: 'Alias', to: 'Target', tofragment: 'Missing' }],
+        toc: new Response('Service Unavailable', { status: 503 }),
+      },
+    );
+    const result = await runToolContract(wikipediaGetArticle, { title: 'Alias' });
+    expect(result.isError).toBeFalsy();
+    const expectedEmpty =
+      '3 sections have no text in a full read, which omits tables, charts and reference lists (*Stats* & _Notes_, [1](x) <b>Refs</b>, `Code`); read one by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.';
+    const out = result.structuredContent as { notice?: string };
+    expect(out.notice).toContain('This is a disambiguation page:');
+    expect(out.notice).toContain('optional table of contents lookup was unavailable');
+    expect(out.notice).toContain('The alias targets "Missing".');
+    expect(out.notice).toContain(expectedEmpty);
+    // Raw in structuredContent, escaped and CommonMark round-trip identical in content[].
+    expect(trailer(result)).toContain('\\*Stats\\*');
+    expect(trailer(result)).toContain('\\_Notes\\_');
+    expect(trailer(result)).toContain('\\[1\\](x)');
+    expect(trailer(result)).toContain('\\<b>Refs\\</b>');
+    expect(trailer(result)).toContain('\\`Code\\`');
+    expect(readBackText(trailer(result))).toBe(out.notice);
+  });
+});
+
+describe('wikipediaGetArticle — full_text budget bypass (issue #120)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'test', 'https://en.wikipedia.org');
+  });
+
+  const actionIs = (action: string) => (request: Request) =>
+    new URL(request.url).searchParams.get('action') === action;
+  const contentText = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.map((block) => block.text ?? '').join('\n');
+  const trailer = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.at(-1)?.text ?? '';
+
+  const BIG_EXTRACT = `<p>${'World War II was a global conflict. '.repeat(2_500)}</p><h2>Course of the war</h2><p>Major theaters.</p><h2>Notes</h2><h2>Sources</h2>`;
+
+  it('still outlines over-budget reads when full_text is omitted or false, and names full_text: true in the outline notice', async () => {
+    for (const extra of [{}, { full_text: false }]) {
+      const http = createFetchMock([
+        {
+          match: actionIs('query'),
+          respond: () =>
+            Response.json({
+              query: {
+                pages: [
+                  {
+                    pageid: 32927,
+                    title: 'World War II',
+                    extract: BIG_EXTRACT,
+                    revisions: [{ revid: 1392914230, timestamp: '2026-12-21T00:00:00Z' }],
+                  },
+                ],
+              },
+            }),
+        },
+        {
+          match: actionIs('parse'),
+          respond: () =>
+            Response.json({
+              parse: {
+                title: 'World War II',
+                tocdata: { sections: [{ line: 'Course of the war', index: '1' }] },
+              },
+            }),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+
+      const result = await runToolContract(wikipediaGetArticle, {
+        title: 'World War II',
+        ...extra,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        truncated: true,
+        sections_suggested: true,
+        content: expect.stringContaining('full_text: true'),
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(contentText(result)).toContain('full\\_text: true');
+      expect(http.calls).toHaveLength(2);
+    }
+  });
+
+  it('returns full rendered text on both surfaces in 1 upstream request and emits #119 empty-section notice when full_text is true', async () => {
+    const http = createFetchMock([
+      {
+        match: actionIs('query'),
+        respond: () =>
+          Response.json({
+            query: {
+              pages: [
+                {
+                  pageid: 32927,
+                  title: 'World War II',
+                  fullurl: 'https://en.wikipedia.org/wiki/World_War_II',
+                  extract: BIG_EXTRACT,
+                  revisions: [{ revid: 1392914230, timestamp: '2026-12-21T00:00:00Z' }],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: actionIs('parse'),
+        respond: () => new Response('unexpected TOC request', { status: 500 }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await runToolContract(wikipediaGetArticle, {
+      title: 'World War II',
+      full_text: true,
+    });
+    const expectedNotice =
+      '2 sections have no text in a full read, which omits tables, charts and reference lists (Notes, Sources); read one by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.';
+    expect(result.isError).toBeFalsy();
+    const out = result.structuredContent as {
+      truncated: boolean;
+      original_length?: number;
+      sections_suggested?: boolean;
+      content: string;
+      notice?: string;
+    };
+    expect(out.truncated).toBe(false);
+    expect(out.original_length).toBeUndefined();
+    expect(out.sections_suggested).toBeUndefined();
+    expect(out.content).toContain('== Course of the war ==\n\nMajor theaters.');
+    expect(out.notice).toBe(expectedNotice);
+    expect(contentText(result)).toContain('== Course of the war ==');
+    expect(readBackText(trailer(result))).toBe(expectedNotice);
+    // 1 upstream request only — no getArticleToc call.
+    expect(http.calls).toHaveLength(1);
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('action')).toBe('query');
+  });
+
+  it('treats full_text: true as a no-op on section reads and table reads, while keeping invalid_table pre-fetch rejection without section_index', async () => {
+    const http = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Sample',
+              pageid: 1,
+              revid: 42,
+              text: '<h2>Data</h2><table class="wikitable"><tr><th>Col</th></tr><tr><td>Val</td></tr></table>',
+            },
+          }),
+      },
+      {
+        match: actionIs('query'),
+        respond: () => Response.json({ query: { pages: [{ pageid: 1, title: 'Sample' }] } }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    // table_index / cursor / limit without section_index still fail invalid_table with 0 upstream requests
+    for (const invalid of [
+      { title: 'Sample', full_text: true, table_index: 1 },
+      { title: 'Sample', full_text: true, limit: 10 },
+      { title: 'Sample', full_text: true, cursor: 'abc' },
+    ]) {
+      const err = await runToolContract(wikipediaGetArticle, invalid);
+      expect(err.isError).toBe(true);
+      expect(err.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_table' } },
+      });
+    }
+    expect(http.calls).toHaveLength(0);
+
+    // section_index + full_text: true succeeds as a normal section read
+    const section = await runToolContract(wikipediaGetArticle, {
+      title: 'Sample',
+      section_index: 1,
+      full_text: true,
+    });
+    expect(section.isError).toBeFalsy();
+    expect(section.structuredContent).toMatchObject({
+      content_type: 'section',
+      truncated: false,
+      section_title: 'Data',
+    });
+
+    // section_index + table_index + full_text: true succeeds as a normal table read
+    const table = await runToolContract(wikipediaGetArticle, {
+      title: 'Sample',
+      section_index: 1,
+      table_index: 1,
+      limit: 5,
+      full_text: true,
+    });
+    expect(table.isError).toBeFalsy();
+    expect(table.structuredContent).toMatchObject({
+      content_type: 'section',
+      truncated: false,
+      table_index: 1,
+      table_rows: 2,
+    });
+  });
+
+  it('preserves language and variant on an over-budget full_text: true read without fetching tocdata', async () => {
+    const http = createFetchMock([
+      {
+        match: (request) => new URL(request.url).searchParams.get('meta') === 'siteinfo',
+        respond: () =>
+          Response.json({
+            query: { general: { variants: ZH_VARIANTS.map((code) => ({ code })) } },
+          }),
+      },
+      {
+        match: actionIs('query'),
+        respond: () =>
+          Response.json({
+            query: {
+              pages: [
+                {
+                  pageid: 690,
+                  title: '臺灣',
+                  extract: `<p>${'福尔摩沙。'.repeat(20_000)}</p><h2>名称由来</h2><p>台湾。</p>`,
+                  revisions: [{ revid: 95743377, timestamp: '2026-11-27T00:00:00Z' }],
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: actionIs('parse'),
+        respond: () => new Response('unexpected tocdata request', { status: 500 }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await runToolContract(wikipediaGetArticle, {
+      title: '臺灣',
+      language: 'zh',
+      variant: 'zh-cn',
+      full_text: true,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      title: '臺灣',
+      language: 'zh',
+      variant: 'zh-cn',
+      truncated: false,
+      content: expect.stringContaining('== 名称由来 ==\n\n台湾。'),
+    });
+    expect(result.structuredContent).not.toHaveProperty('original_length');
+    expect(result.structuredContent).not.toHaveProperty('sections_suggested');
+    expect(contentText(result)).toContain('**Variant:** zh-cn');
+    expect(http.calls).toHaveLength(2);
+    expect(
+      http.calls.map((c) => new URL(c.request.url).searchParams.get('variant') ?? 'siteinfo'),
+    ).toEqual(['siteinfo', 'zh-cn']);
+  });
+
+  it('rejects non-boolean full_text at schema parse time and documents full_text in tool description', () => {
+    expect(
+      wikipediaGetArticle.input.safeParse({ title: 'World War II', full_text: 'yes' }).success,
+    ).toBe(false);
+    expect(wikipediaGetArticle.input.shape.full_text.description).toContain('section_index');
+  });
+});

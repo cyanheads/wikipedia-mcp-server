@@ -9,6 +9,7 @@ import { markdownImage } from '@cyanheads/mcp-ts-core/utils';
 import {
   escapeMarkdown,
   escapeMarkdownOutsideBlocks,
+  quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
@@ -24,6 +25,7 @@ import {
   isBlankTitle,
   isInvalidTitle,
   isMalformedLanguage,
+  matchedTitleNotice,
 } from '@/services/wikipedia/wikipedia-service.js';
 
 const NO_EXTRACT_NOTICE =
@@ -44,7 +46,7 @@ function redirectSectionNotice(index: number | undefined): string {
 export const wikipediaGetSummary = tool('wikipedia_get_summary', {
   title: 'Get Wikipedia Summary',
   description:
-    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the reported revision and its revision_url when available, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". For the lead section in full, call wikipedia_get_article with section_index 0. Wikipedia\'s summary service removes formulas from the extract, leaving gaps ("is the equality where"); that section_index 0 read carries them. With variant, extract converts on every edition with a language converter; description converts only where Wikidata carries a variant-specific entry (such as zh). Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
+    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the reported revision and its revision_url when available, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". For the lead section in full, call wikipedia_get_article with section_index 0. Wikipedia\'s summary service removes formulas from the extract, leaving gaps ("is the equality where"); that section_index 0 read carries them. With variant, extract converts on every edition with a language converter; description converts only where Wikidata carries a variant-specific entry (such as zh). Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -131,8 +133,12 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       .string()
       .optional()
       .describe(
-        'Guidance when the page has no summary extract, when the title redirects into a section (naming its section_index once the table of contents confirms it), or when the redirect could not be checked.',
+        'Near-match title resolution (naming requested and matched titles), guidance when the page has no summary extract, when the title redirects into a section (naming its section_index once the table of contents confirms it), or when the redirect could not be checked.',
       ),
+  },
+  enrichmentTrailer: {
+    // Near-match notices quote caller and matched title text.
+    notice: { render: quotedNotice },
   },
 
   errors: [
@@ -229,8 +235,8 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
     }
 
     // `notice` is last-wins, so every condition that has something to say contributes a segment.
-    // None embeds upstream text: the section an alias targets rides redirect_section, escaped there.
     const notices: string[] = [];
+    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
     if (!result.extract) notices.push(NO_EXTRACT_NOTICE);
     const redirect = result.redirect.kind === 'followed' ? result.redirect.info : undefined;
     if (result.redirect.kind === 'unchecked') notices.push(REDIRECT_UNCHECKED_NOTICE);
