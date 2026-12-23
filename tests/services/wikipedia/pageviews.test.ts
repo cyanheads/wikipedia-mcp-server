@@ -394,7 +394,9 @@ describe('WikipediaService.getPageviews', () => {
       partialMonthlyEdges: false,
     });
     expect(http.calls).toHaveLength(3);
-    const analyticsCall = http.calls.find((c) => c.request.url.includes('wikimedia.org'));
+    const analyticsCall = http.calls.find(
+      (c) => new URL(c.request.url).hostname === 'wikimedia.org',
+    );
     expect(analyticsCall?.request.headers.get('User-Agent')).toBe(TEST_USER_AGENT);
   });
 
@@ -687,7 +689,7 @@ describe('WikipediaService.getPageviews', () => {
 
     // MissingPage makes query + nearmatch (2); #OnlyFragment makes query only (1); 0 Analytics calls.
     expect(http.calls).toHaveLength(3);
-    expect(http.calls.some((c) => c.request.url.includes('wikimedia.org'))).toBe(false);
+    expect(http.calls.some((c) => new URL(c.request.url).hostname === 'wikimedia.org')).toBe(false);
   });
 
   it('fails invalid_title for Special: and interwiki titles without hitting Analytics', async () => {
@@ -1353,7 +1355,7 @@ describe('WikipediaService.getPageviews', () => {
     }
     // Only the 5 network-checked titles made Action API calls; Analytics was never called.
     expect(http.calls).toHaveLength(5);
-    expect(http.calls.some((c) => c.request.url.includes('wikimedia.org'))).toBe(false);
+    expect(http.calls.some((c) => new URL(c.request.url).hostname === 'wikimedia.org')).toBe(false);
   });
 
   it('reports movedOn even when end precedes the move date and Analytics returns 404 for the target title', async () => {
