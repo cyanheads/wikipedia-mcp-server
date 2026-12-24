@@ -165,18 +165,20 @@ function elementBounds(
 }
 
 /**
- * Strip every `<...>` construct from `html` to a fixed point, bounded by the last `>` so an unclosed
- * trailing `<` never forces extra scanning.
+ * Strip every `<...>` construct from `html` in one linear pass. Stopping at the first `<` with no
+ * closing `>` leaves an unclosed trailing `<` intact without scanning past it, and jumping from
+ * each `<` to the next `>` removes nested `<...<...>` prefixes in a single pass.
  */
 function stripTags(html: string): string {
-  let text = html;
-  let previous: string;
-  do {
-    previous = text;
-    const end = text.lastIndexOf('>') + 1;
-    text = text.slice(0, end).replace(/<[^>]*>/g, '') + text.slice(end);
-  } while (text !== previous);
-  return text;
+  let kept = '';
+  let cursor = 0;
+  for (let open = html.indexOf('<'); open >= 0; open = html.indexOf('<', cursor)) {
+    const close = html.indexOf('>', open + 1);
+    if (close < 0) break;
+    kept += html.slice(cursor, open);
+    cursor = close + 1;
+  }
+  return cursor === 0 ? html : kept + html.slice(cursor);
 }
 
 /**
