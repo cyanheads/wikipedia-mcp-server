@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 06:06:23
+Generated on: 2026-12-24 03:01:25
 
 ```text
 wikipedia-mcp-server/
@@ -167,12 +167,15 @@ wikipedia-mcp-server/
 │   │           ├── escape-markdown.ts
 │   │           ├── language-input.ts
 │   │           ├── revision-id.ts
-│   │           └── script-variant.ts
+│   │           ├── script-variant.ts
+│   │           └── title-url.ts
 │   ├── services/
 │   │   └── wikipedia/
+│   │       ├── content-warnings.ts
 │   │       ├── mathml.ts
 │   │       ├── pageviews.ts
 │   │       ├── revisions.ts
+│   │       ├── search-query.ts
 │   │       ├── text-blocks.ts
 │   │       ├── text-characters.ts
 │   │       ├── types.ts
@@ -228,18 +231,21 @@ wikipedia-mcp-server/
 │   │       │   └── wikipedia-search-nearby.tool.test.ts
 │   │       └── utils/
 │   │           ├── escape-markdown.test.ts
-│   │           └── script-variant.test.ts
+│   │           ├── script-variant.test.ts
+│   │           └── title-url.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
 │   │   └── agent-doc-entry.test.ts
 │   ├── services/
 │   │   └── wikipedia/
+│   │       ├── content-warnings.test.ts
 │   │       ├── historical-revisions.test.ts
 │   │       ├── mathml.test.ts
 │   │       ├── near-match-title.test.ts
 │   │       ├── pageviews.test.ts
 │   │       ├── revisions.test.ts
+│   │       ├── search-query.test.ts
 │   │       ├── text-blocks.test.ts
 │   │       ├── text-characters.test.ts
 │   │       ├── title-conversion.test.ts
