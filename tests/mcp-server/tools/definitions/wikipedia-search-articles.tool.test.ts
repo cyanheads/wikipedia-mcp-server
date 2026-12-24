@@ -1322,3 +1322,101 @@ describe('wikipediaSearchArticles — 500-result pages through the service (issu
     expect(lookups).toBe(4);
   });
 });
+
+describe('wikipediaSearchArticles — typographic quote normalization and operator guidance (#125, #130)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockWikipediaService();
+  });
+
+  it('straightens paired curly quotes before calling the service and echoes effectiveQuery on both surfaces', async () => {
+    const searchFn = vi.fn().mockResolvedValue({
+      results: [
+        {
+          title: 'Peace of Westphalia',
+          pageid: 23781,
+          snippet: 'Series of peace treaties.',
+          wordcount: 6000,
+        },
+      ],
+      totalResults: 6,
+    });
+    mockWikipediaService({ search: searchFn });
+
+    const result = await runToolContract(wikipediaSearchArticles, {
+      query: 'incategory:“1648 treaties”',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(searchFn).toHaveBeenCalledWith(
+      'incategory:"1648 treaties"',
+      10,
+      'en',
+      expect.anything(),
+      0,
+      'relevance',
+    );
+    expect(result.structuredContent).toMatchObject({
+      effectiveQuery: 'incategory:"1648 treaties"',
+      totalCount: 6,
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).toContain('incategory:"1648 treaties"');
+  });
+
+  it.each([
+    {
+      label: 'zero-hit first page',
+      offset: 0,
+      totalResults: 0,
+      expectedNotice:
+        'No Wikipedia articles found for "incategory:"1648 treaties"" in language "en". Try different keywords or a broader query.',
+    },
+    {
+      label: 'past-end page',
+      offset: 20,
+      totalResults: 6,
+      expectedNotice:
+        'No results at offset 20 for "incategory:"1648 treaties"" in language "en" (total matches: 6). The end of the result set was reached — lower the offset to page back.',
+    },
+  ])(
+    'reports the normalized query in the $label notice on both surfaces',
+    async ({ offset, totalResults, expectedNotice }) => {
+      mockWikipediaService({
+        search: vi.fn().mockResolvedValue({ results: [], totalResults }),
+      });
+
+      const result = await runToolContract(wikipediaSearchArticles, {
+        query: 'incategory:“1648 treaties”',
+        offset,
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: 'incategory:"1648 treaties"',
+        notice: expectedNotice,
+      });
+      expect(renderedNotice(result)).toBe(expectedNotice);
+    },
+  );
+
+  it.each(['27” monitor', 'insource:/“test”/'])(
+    'forwards exempted query %s verbatim to the service and effectiveQuery',
+    async (query) => {
+      const searchFn = vi.fn().mockResolvedValue({ results: [], totalResults: 0 });
+      mockWikipediaService({ search: searchFn });
+
+      const result = await runToolContract(wikipediaSearchArticles, { query });
+
+      expect(searchFn).toHaveBeenCalledWith(query, 10, 'en', expect.anything(), 0, 'relevance');
+      expect(result.structuredContent).toMatchObject({ effectiveQuery: query });
+    },
+  );
+
+  it('advertises nearcoord: and linksto: in query description and quote normalization in effectiveQuery', () => {
+    expect(wikipediaSearchArticles.input.shape.query.description).toContain(
+      'nearcoord:500m,47.6017,-122.3319',
+    );
+    expect(wikipediaSearchArticles.input.shape.query.description).toContain('linksto:"Title"');
+    expect(wikipediaSearchArticles.enrichment?.effectiveQuery.description).toContain('typographic');
+  });
+});

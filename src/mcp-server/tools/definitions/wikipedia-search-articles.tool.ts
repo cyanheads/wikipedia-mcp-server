@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown, quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { normalizeSearchQuery } from '@/services/wikipedia/search-query.js';
 import {
   getWikipediaService,
   isMalformedLanguage,
@@ -27,7 +28,7 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
     query: z
       .string()
       .describe(
-        'Search query. CirrusSearch operators include incategory:"1648 treaties", morelike:Peace of Westphalia, intitle:Python, hastemplate:Infobox, and insource:Python; support depends on the selected installation. wikipedia_get_sections returns an article\'s category names for incategory:. Must not be empty.',
+        'Search query. CirrusSearch operators include incategory:"1648 treaties", morelike:Peace of Westphalia, intitle:Python, hastemplate:Infobox, insource:Python, linksto:"Title", and nearcoord:500m,47.6017,-122.3319; support depends on the selected installation. wikipedia_get_sections returns an article\'s category names for incategory:. Must not be empty.',
       ),
     sort: z
       .enum(SEARCH_SORTS)
@@ -97,7 +98,11 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
       .int()
       .optional()
       .describe('Applied page size, present only when clamped.'),
-    effectiveQuery: z.string().describe('The query sent to Wikipedia.'),
+    effectiveQuery: z
+      .string()
+      .describe(
+        'The query sent to Wikipedia (paired typographic double quotes are straightened to ASCII ").',
+      ),
     totalCount: z.number().describe('Total matching results in Wikipedia.'),
     offset: z
       .number()
@@ -217,17 +222,19 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
       );
     }
 
+    const effectiveQuery = normalizeSearchQuery(input.query);
+
     ctx.log.info('Searching Wikipedia', {
-      query: input.query,
+      query: effectiveQuery,
       limit,
       offset: input.offset,
       language,
     });
 
     const { results, totalResults, nextOffset, suggestion, metaUnavailableCount, searchWarning } =
-      await svc.search(input.query, limit, language, ctx, input.offset, input.sort);
+      await svc.search(effectiveQuery, limit, language, ctx, input.offset, input.sort);
 
-    ctx.enrich.echo(input.query);
+    ctx.enrich.echo(effectiveQuery);
     ctx.enrich.total(totalResults);
     ctx.enrich({
       sort: input.sort,
@@ -248,8 +255,8 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
     if (results.length === 0) {
       notices.push(
         input.offset > 0
-          ? `No results at offset ${input.offset} for "${input.query}" in language "${language}"${totalResults ? ` (total matches: ${totalResults})` : ''}. The end of the result set was reached — lower the offset to page back.`
-          : `No Wikipedia articles found for "${input.query}" in language "${language}". Try different keywords or a broader query.${suggestion ? ` Did you mean "${suggestion}"? Re-run with that query.` : ''}`,
+          ? `No results at offset ${input.offset} for "${effectiveQuery}" in language "${language}"${totalResults ? ` (total matches: ${totalResults})` : ''}. The end of the result set was reached — lower the offset to page back.`
+          : `No Wikipedia articles found for "${effectiveQuery}" in language "${language}". Try different keywords or a broader query.${suggestion ? ` Did you mean "${suggestion}"? Re-run with that query.` : ''}`,
       );
     }
     if (metaUnavailableCount > 0) {

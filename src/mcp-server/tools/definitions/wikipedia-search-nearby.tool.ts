@@ -13,25 +13,39 @@ import {
   GEOSEARCH_MIN_RADIUS_METERS,
   getWikipediaService,
   isMalformedLanguage,
+  SEARCH_RESULT_WINDOW,
 } from '@/services/wikipedia/wikipedia-service.js';
+
+/** {@link SEARCH_RESULT_WINDOW} as every caller-facing string spells it. */
+const SEARCH_WINDOW = SEARCH_RESULT_WINDOW.toLocaleString('en-US');
 
 /**
  * Truncation guidance for a list with no pagination behind it. MediaWiki's geosearch module has no
- * `offset` or `continue`, and this tool has no filter parameters, so the only routes to the omitted
- * articles are a higher `limit` or several narrower searches — and at the ceiling, only the latter.
- * `truncated` itself is reported the same either way: at the ceiling there is no room to probe past
- * the cap, so a full page is reported as capped.
+ * `offset` or `continue`, and this tool has no filter parameters, so callers needing more than 500
+ * matches or keyword filtering can switch to `wikipedia_search_articles` with CirrusSearch's
+ * `nearcoord:` operator (relevance-ordered, without distances, up to {@link SEARCH_RESULT_WINDOW})
+ * or sweep narrower radii for distance-ordered coverage. `truncated` itself is reported the same
+ * either way: at the ceiling there is no room to probe past the cap, so a full page is reported as
+ * capped.
  */
-function truncationGuidance(limit: number): string {
+function truncationGuidance(
+  limit: number,
+  radiusMeters: number,
+  latitude: number,
+  longitude: number,
+  language: string,
+): string {
+  const nearcoord = `nearcoord:${radiusMeters}m,${latitude},${longitude}`;
+  const langNote = language !== 'en' ? ` (with language "${language}")` : '';
   return limit >= GEOSEARCH_MAX_LIMIT
-    ? `Results were capped at Wikipedia's ${GEOSEARCH_MAX_LIMIT}-result ceiling; more matches may exist. Reduce radius_meters and sweep adjacent sub-areas for exhaustive coverage — geosearch offers no pagination past the limit.`
-    : `Results were capped. Raise limit (max ${GEOSEARCH_MAX_LIMIT}) to retrieve more, or reduce radius_meters and sweep adjacent sub-areas for exhaustive coverage — geosearch offers no pagination past the limit.`;
+    ? `Results were capped at Wikipedia's ${GEOSEARCH_MAX_LIMIT}-result ceiling; more matches may exist. To page past ${GEOSEARCH_MAX_LIMIT} or combine with keywords, call wikipedia_search_articles with query "${nearcoord}"${langNote} — results return by relevance without distances, up to Wikipedia's ${SEARCH_WINDOW}-result search window. Reduce radius_meters and sweep adjacent sub-areas when you need distance sorting or coverage past ${SEARCH_WINDOW} results.`
+    : `Results were capped. Raise limit (max ${GEOSEARCH_MAX_LIMIT}) for more distance-ordered results, or call wikipedia_search_articles with query "${nearcoord}"${langNote} to filter with keywords or page past ${GEOSEARCH_MAX_LIMIT} (relevance-ordered, without distances). Reduce radius_meters and sweep adjacent sub-areas for exhaustive distance-ordered coverage.`;
 }
 
 export const wikipediaSearchNearby = tool('wikipedia_search_nearby', {
   title: 'Search Wikipedia Nearby',
   description:
-    'Find Wikipedia articles about places near a geographic coordinate. Returns articles sorted by distance from the query point, with titles, short descriptions, Wikidata QIDs, page IDs, coordinates, and distance in meters. Useful for "what is notable near X?" research workflows. Only articles carrying their own coordinate tag (GeoData, set on the article itself — not the Wikidata item\'s coordinate) are returned, and that tag is what places and measures each result; not all articles about locations are geotagged, and an article whose tag is wrong appears where the tag puts it, which its description usually makes plain.',
+    'Find Wikipedia articles about places near a geographic coordinate. Returns articles sorted by distance from the query point, with titles, short descriptions, Wikidata QIDs, page IDs, coordinates, and distance in meters. Useful for "what is notable near X?" research workflows. Only articles carrying their own coordinate tag (GeoData, set on the article itself — not the Wikidata item\'s coordinate) are returned, and that tag is what places and measures each result; not all articles about locations are geotagged, and an article whose tag is wrong appears where the tag puts it, which its description usually makes plain. To combine a location with search terms or page past the 500-result ceiling, use wikipedia_search_articles with nearcoord:<radius>m,<lat>,<lon>.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     latitude: z
@@ -58,7 +72,7 @@ export const wikipediaSearchNearby = tool('wikipedia_search_nearby', {
       .min(1)
       .default(10)
       .describe(
-        `Maximum number of results to return (default 10). Positive integers above ${GEOSEARCH_MAX_LIMIT} are clamped with a notice. Geosearch has no pagination; use narrower radii at the ceiling.`,
+        `Maximum number of results to return (default 10). Positive integers above ${GEOSEARCH_MAX_LIMIT} are clamped with a notice. Geosearch has no pagination; at the ceiling, use wikipedia_search_articles with nearcoord: to page past ${GEOSEARCH_MAX_LIMIT} or combine with search terms, or sweep narrower radii for distance-ordered coverage.`,
       ),
     language: languageInput,
   }),
@@ -133,7 +147,7 @@ export const wikipediaSearchNearby = tool('wikipedia_search_nearby', {
       .string()
       .optional()
       .describe(
-        `Guidance when radius_meters or limit was clamped, when results were capped (raise limit, or — at the ${GEOSEARCH_MAX_LIMIT} ceiling — sweep narrower radii), or when no geotagged articles were found (increase radius_meters, or — at the ${GEOSEARCH_MAX_RADIUS_METERS} m ceiling — search from another point or the local-language edition). Absent when none applies.`,
+        `Guidance when radius_meters or limit was clamped, when results were capped (raise limit, use wikipedia_search_articles with nearcoord: to filter with keywords or page past ${GEOSEARCH_MAX_LIMIT}, or sweep narrower radii), or when no geotagged articles were found (increase radius_meters, or — at the ${GEOSEARCH_MAX_RADIUS_METERS} m ceiling — search from another point or the local-language edition). Absent when none applies.`,
       ),
   },
 
@@ -212,7 +226,10 @@ export const wikipediaSearchNearby = tool('wikipedia_search_nearby', {
       notices.push(
         `Requested limit ${input.limit} was clamped to ${limit}. Reduce radius_meters for coverage beyond the ceiling.`,
       );
-    if (truncated) notices.push(truncationGuidance(limit));
+    if (truncated)
+      notices.push(
+        truncationGuidance(limit, radiusMeters, input.latitude, input.longitude, language),
+      );
     if (results.length === 0) {
       notices.push(
         radiusMeters === GEOSEARCH_MAX_RADIUS_METERS

@@ -252,10 +252,12 @@ describe('wikipediaSearchNearby', () => {
     const enrichment = getEnrichment(ctx);
     expect(enrichment.truncated).toBe(true);
     expect(enrichment.cap).toBe(1);
-    // The tool has no filter parameters, so the notice must not advise narrowing with filters.
+    // Geosearch itself has no pagination or filter parameters; guidance points to raising limit,
+    // switching to wikipedia_search_articles with nearcoord:, or sweeping narrower radii.
     expect(enrichment.notice).toContain('radius_meters');
     expect(enrichment.notice).toContain('500');
-    expect(enrichment.notice).not.toMatch(/filter/i);
+    expect(enrichment.notice).toContain('wikipedia_search_articles');
+    expect(enrichment.notice).toContain('nearcoord:1000m,0,0');
   });
 
   it('reports truncated false for a full page that is not an overflow (issue #29)', async () => {
@@ -476,7 +478,7 @@ describe('wikipediaSearchNearby — cap notice at the 500 ceiling (issue #54)', 
     expect(structured.notice).toContain('radius_meters');
   });
 
-  it('keeps the existing raise-limit notice for a below-ceiling truncation (characterization)', async () => {
+  it('keeps raise-limit advice first and adds nearcoord: guidance for a below-ceiling truncation', async () => {
     mockWikipediaService({
       searchNearby: vi.fn().mockResolvedValue({ truncated: true, results: places(50) }),
     });
@@ -491,7 +493,7 @@ describe('wikipediaSearchNearby — cap notice at the 500 ceiling (issue #54)', 
     const structured = result.structuredContent as Record<string, unknown>;
     expect(structured.truncated).toBe(true);
     expect(structured.notice).toBe(
-      'Results were capped. Raise limit (max 500) to retrieve more, or reduce radius_meters and sweep adjacent sub-areas for exhaustive coverage — geosearch offers no pagination past the limit.',
+      'Results were capped. Raise limit (max 500) for more distance-ordered results, or call wikipedia_search_articles with query "nearcoord:10000m,47.6,-122.3" to filter with keywords or page past 500 (relevance-ordered, without distances). Reduce radius_meters and sweep adjacent sub-areas for exhaustive distance-ordered coverage.',
     );
   });
 
@@ -619,7 +621,7 @@ describe('wikipediaSearchNearby — the radius clamp and the ceiling (issue #82)
       limit: 600,
     });
 
-    const notice = `${RADIUS_CLAMP} Requested limit 600 was clamped to 500. Reduce radius_meters for coverage beyond the ceiling. Results were capped at Wikipedia's 500-result ceiling; more matches may exist. Reduce radius_meters and sweep adjacent sub-areas for exhaustive coverage — geosearch offers no pagination past the limit.`;
+    const notice = `${RADIUS_CLAMP} Requested limit 600 was clamped to 500. Reduce radius_meters for coverage beyond the ceiling. Results were capped at Wikipedia's 500-result ceiling; more matches may exist. To page past 500 or combine with keywords, call wikipedia_search_articles with query "nearcoord:10000m,47.6,-122.3" — results return by relevance without distances, up to Wikipedia's 10,000-result search window. Reduce radius_meters and sweep adjacent sub-areas when you need distance sorting or coverage past 10,000 results.`;
     expect(result.structuredContent).toMatchObject({
       requestedRadiusMeters: 50_000,
       radiusMetersUsed: 10_000,
@@ -702,5 +704,111 @@ describe('wikipediaSearchNearby — description and Wikidata QID (issue #52)', (
     expect(text).toContain('**Wikidata QID:** Q243');
     expect(text).toContain('**Wikidata QID:** Q1468897');
     expect(text).not.toContain('undefined');
+  });
+});
+
+describe('wikipediaSearchNearby — nearcoord: guidance past the ceiling (issue #130)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockWikipediaService();
+  });
+
+  it('points to a ready-to-run nearcoord: query at the 500 ceiling on both surfaces', async () => {
+    mockWikipediaService({
+      searchNearby: vi.fn().mockResolvedValue({ truncated: true, results: places(500) }),
+    });
+
+    const result = await runToolContract(wikipediaSearchNearby, {
+      latitude: 48.8566,
+      longitude: 2.3522,
+      radius_meters: 10_000,
+      limit: 500,
+    });
+
+    const expected =
+      'Results were capped at Wikipedia\'s 500-result ceiling; more matches may exist. To page past 500 or combine with keywords, call wikipedia_search_articles with query "nearcoord:10000m,48.8566,2.3522" — results return by relevance without distances, up to Wikipedia\'s 10,000-result search window. Reduce radius_meters and sweep adjacent sub-areas when you need distance sorting or coverage past 10,000 results.';
+    expect(result.structuredContent).toMatchObject({ truncated: true, notice: expected });
+    expect(contentText(result)).toContain(`> ${expected}`);
+    expect(expected).not.toContain('with language');
+  });
+
+  it('names the non-default language beside nearcoord: in both capped branches', async () => {
+    mockWikipediaService({
+      searchNearby: vi.fn().mockResolvedValue({ truncated: true, results: places(500) }),
+    });
+
+    const atCeiling = await runToolContract(wikipediaSearchNearby, {
+      latitude: 48.8566,
+      longitude: 2.3522,
+      radius_meters: 10_000,
+      limit: 500,
+      language: 'fr',
+    });
+    const atCeilingNotice = (atCeiling.structuredContent as { notice?: string }).notice;
+    expect(atCeilingNotice).toContain(
+      'call wikipedia_search_articles with query "nearcoord:10000m,48.8566,2.3522" (with language "fr")',
+    );
+    expect(contentText(atCeiling)).toContain(
+      'call wikipedia_search_articles with query "nearcoord:10000m,48.8566,2.3522" (with language "fr")',
+    );
+
+    mockWikipediaService({
+      searchNearby: vi.fn().mockResolvedValue({ truncated: true, results: places(25) }),
+    });
+
+    const belowCeiling = await runToolContract(wikipediaSearchNearby, {
+      latitude: 52.52,
+      longitude: 13.405,
+      radius_meters: 500,
+      limit: 25,
+      language: 'de',
+    });
+    const belowCeilingNotice = (belowCeiling.structuredContent as { notice?: string }).notice;
+    expect(belowCeilingNotice).toContain(
+      'call wikipedia_search_articles with query "nearcoord:500m,52.52,13.405" (with language "de")',
+    );
+    expect(contentText(belowCeiling)).toContain(
+      'call wikipedia_search_articles with query "nearcoord:500m,52.52,13.405" (with language "de")',
+    );
+  });
+
+  it('uses the applied clamped radius_meters in nearcoord: when radius exceeds 10000m', async () => {
+    mockWikipediaService({
+      searchNearby: vi.fn().mockResolvedValue({ truncated: true, results: places(10) }),
+    });
+
+    const result = await runToolContract(wikipediaSearchNearby, {
+      latitude: 47.6017,
+      longitude: -122.3319,
+      radius_meters: 25_000,
+      limit: 10,
+    });
+
+    const notice = (result.structuredContent as { notice?: string }).notice;
+    expect(notice).toContain('nearcoord:10000m,47.6017,-122.3319');
+    expect(notice).not.toContain('nearcoord:25000m');
+  });
+
+  it('omits nearcoord: guidance when the result is not truncated', async () => {
+    mockWikipediaService({
+      searchNearby: vi.fn().mockResolvedValue({ truncated: false, results: places(3) }),
+    });
+
+    const result = await runToolContract(wikipediaSearchNearby, {
+      latitude: 48.8566,
+      longitude: 2.3522,
+      radius_meters: 500,
+      limit: 10,
+    });
+
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).not.toContain('nearcoord:');
+  });
+
+  it('documents nearcoord: in tool, limit, and enrichment.notice descriptions', () => {
+    expect(wikipediaSearchNearby.description).toContain('nearcoord:');
+    expect(wikipediaSearchNearby.description).toContain('wikipedia_search_articles');
+    expect(wikipediaSearchNearby.input.shape.limit.description).toContain('nearcoord:');
+    expect(wikipediaSearchNearby.enrichment?.notice.description).toContain('nearcoord:');
   });
 });
