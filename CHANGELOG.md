@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.3](changelog/0.5.x/0.5.3.md) — 2026-12-23
+
+Unified action=parse full reads, content warnings, article URL inputs, Cite sub-references, and revision tags
+
 ## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-22
 
 Unclassed tables, inline icons, near-match, and full-text reads
