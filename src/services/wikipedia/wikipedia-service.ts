@@ -25,6 +25,7 @@ import {
   withExtra,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
+import { type ContentWarning, extractContentWarnings } from './content-warnings.js';
 import { linearizeMathml } from './mathml.js';
 import {
   ANALYTICS_PAGEVIEWS_BASE,
@@ -42,6 +43,7 @@ import {
   normalizeRevisionEntries,
   parseRevisionDateRange,
 } from './revisions.js';
+import { normalizeSearchQuery } from './search-query.js';
 import { fenceCodeBlock, listLine, tableDelimiterRow, tableRow } from './text-blocks.js';
 import {
   BLOCK_MARK,
@@ -134,6 +136,12 @@ const CLASS_ATTRIBUTE = /(?<=\s)class\s*=\s*"([^"]*)"/i;
 /** Phylogenetic trees carry article content, independently of selectable data tables. */
 const isClade = hasClass('clade');
 
+/** Ancestry charts list numbered ancestors once in ascending numeric order, unindexed. */
+const isAhnentafel = hasClass('ahnentafel');
+
+/** Family tree charts list each box once in document order with a connector-omission notice, unindexed. */
+const isTreeChart = hasClass('tree-chart');
+
 /**
  * How a table holding data is rendered: `grid` for a `wikitable`, as pipe rows; `infobox` as one
  * `label: value` line per row. Tested on whole class tokens, so `infobox-subbox` and the other
@@ -153,19 +161,15 @@ function dataTableKind(openTag: string): 'grid' | 'infobox' | undefined {
 /** The parser's marker for an element that points elsewhere rather than carrying prose. */
 const NAVIGATION_ROLE = /(?<=\s)role\s*=\s*"navigation"/i;
 
+/** Sister-project boxes (Commons, Wikiquote, Wikinews, etc.) are furniture on any tag. */
+const isSisterSiteBox = hasClass('sistersitebox');
+
 /**
- * Container families whose entire body is furniture, on whatever tag they are emitted.
- *
- * `side-box` is the `{{Side box}}` family — `{{Library resources box}}`, `{{Sister project links}}`,
- * `{{Portal}}` — a `<div>` the `<table>` rule never reaches. `ambox` is the maintenance-banner
- * family, which several editions emit as a `<div>` where English Wikipedia emits a
- * `role="presentation"` table the existing rule already drops.
- *
- * Both are read only together with {@link NOT_CONTENT}, which is what keeps `{{Listen}}` — a side box
- * without the marker — whose captions describe the recording in the article's own voice and are
- * prose, not chrome.
+ * Container families whose entire body is furniture when paired with {@link NOT_CONTENT} on tags
+ * outside `table`/`div` (those two tags drop `ambox`, `mbox`, `fmbox`, and non-`listen` `side-box`
+ * unconditionally in {@link DROP_RULES}).
  */
-const FURNITURE_BOX = /(?<=\s)class\s*=\s*"[^"]*\b(?:side-box|ambox)\b/i;
+const FURNITURE_BOX = hasClass('side-box', 'ambox', 'mbox', 'fmbox');
 
 /**
  * Whether an element is page furniture, judged from its open tag whatever its tag name.
@@ -177,14 +181,15 @@ const FURNITURE_BOX = /(?<=\s)class\s*=\s*"[^"]*\b(?:side-box|ambox)\b/i;
  * maintenance banners of the same `bandeau-container … metadata` shape, so dropping every element
  * carrying the marker deletes several times more content there than furniture.
  *
- * What the furniture has in common is that the marker sits on a self-contained box or bar rather than
- * on an inline pointer: one of the {@link FURNITURE_BOX} families, or an element the page marks
- * `role="navigation"` (`{{Portal bar}}`, `{{Sister bar}}`, the sister-project boxes). A hatnote is
- * `role="note"` and keeps its text either way.
+ * `sistersitebox` is always furniture on any tag (`div` and `table`). Elsewhere, {@link NOT_CONTENT}
+ * must pair with one of the {@link FURNITURE_BOX} families or `role="navigation"` (`{{Portal bar}}`,
+ * `{{Sister bar}}`). A hatnote is `role="note"` (or `role="navigation"` without `metadata`, as on
+ * German `div.hauptartikel`/`div.sieheauch`) and keeps its text either way.
  */
 function isFurniture(openTag: string): boolean {
   return (
-    NOT_CONTENT.test(openTag) && (FURNITURE_BOX.test(openTag) || NAVIGATION_ROLE.test(openTag))
+    isSisterSiteBox(openTag) ||
+    (NOT_CONTENT.test(openTag) && (FURNITURE_BOX(openTag) || NAVIGATION_ROLE.test(openTag)))
   );
 }
 
@@ -232,12 +237,55 @@ function isWikidataEditAnchor(openTag: string): boolean {
  */
 const isEditLinks = hasClass('navbar', 'wikidata-link', 'wikidata-linkback');
 
-/** Module:Chart positions bars and pie slices visually. The legend and axes alone lose their meaning. */
-const isChart = hasClass('chart');
+/**
+ * Module:Chart (`div.chart`) and EasyTimeline (`div.timeline-wrapper`) draw bars, pie slices, or
+ * timelines visually. Axes and legends alone lose their meaning, and timeline images disappear.
+ */
+const isChartDiv = hasClass('chart', 'timeline-wrapper');
+
+/** Whether an element is a visual chart replaced by `[chart omitted]` when visible. */
+function isChartElement(openTag: string, tagName: string): boolean {
+  return tagName === 'wiki-chart' || (tagName === 'div' && isChartDiv(openTag));
+}
 
 /** Match a declaration, not a property such as backface-visibility. */
 const HIDDEN_VISIBILITY =
   /(?<=\s)style\s*=\s*"(?:[^"]*;)?\s*visibility\s*:\s*hidden\s*(?:!important\s*)?[;"]/i;
+
+const isNoprint = hasClass('noprint');
+const isSideBox = hasClass('side-box');
+const isListen = hasClass('listen');
+const isDroppedTableClass = hasClass(
+  'navbox',
+  'navbox-inner',
+  'navbox-subgroup',
+  'vertical-navbox',
+  'navigatie-tabel',
+  'navbox2',
+  'navbox2-inner',
+  'navbox2-subgroup',
+  'CdA',
+  'sidebar',
+  'metadata',
+  'ambox',
+  'mbox',
+  'fmbox',
+);
+const isDroppedDivClass = hasClass(
+  'spoken-wikipedia',
+  'infobox-caption',
+  'preview-warning',
+  'navbox',
+  'navbox-container',
+  'navigatie',
+  'navbox2',
+  'navileiste',
+  'barbox',
+  'bandeau-icone',
+  'ambox',
+  'mbox',
+  'fmbox',
+);
 
 /**
  * Elements dropped whole from parser HTML, keyed by tag name. Each value tests the element's own
@@ -245,21 +293,26 @@ const HIDDEN_VISIBILITY =
  *
  * `figure` goes because the plain-text conventions of the full-article extract path drop it too.
  * Named table and div furniture goes explicitly: navboxes (`div.navbox`, `div.navbox-container`,
- * `table.navbox`, `table.navbox-inner`, `table.navbox-subgroup`, `table.vertical-navbox`),
- * sidebars (`table.sidebar`), `metadata` tables (whole-token on `<table>` only, leaving French
- * `div.bandeau-container.metadata` hatnotes intact), and `div.barbox` bar charts. Any other table
- * survives for {@link renderDataTables} — as a data table, a clade tree, a layout wrapper when it
- * holds nested tables, or a leaf pipe-row table. `div.spoken-wikipedia` is `{{Spoken Wikipedia}}`,
- * whose body is a duration, the revision date the recording was read from, and a disclaimer that
- * later edits are not reflected — claims about the article rather than any of its content, and the
- * audio itself is not reachable from plain text. It carries neither the `metadata` marker nor
- * `side-box`, so {@link isFurniture} does not reach it. `div.infobox-caption` is an infobox
- * image's or map's caption, which a rendered infobox would otherwise print as a stray line between
- * the title and the first field — dropped for the same reason `figure` is: it describes a picture
- * the text cannot carry. `span.cs1-maint` and `span.cs1-hidden-error` are Citation Style 1's
- * editor-facing messages ("{{cite book}}: CS1 maint: ignored ISBN errors"), which the page hides
- * through TemplateStyles CSS rather than an inline style, so {@link HIDDEN_BY_STYLE} never sees
- * them. `span.cs1-visible-error` stays: readers see it.
+ * `div.navigatie`, `div.navbox2`, `div.navileiste`, `table.navbox`, `table.navbox-inner`,
+ * `table.navbox-subgroup`, `table.vertical-navbox`, `table.navigatie-tabel`, `table.navbox2`,
+ * `table.navbox2-inner`, `table.navbox2-subgroup`, `table.CdA`), sidebars (`table.sidebar`),
+ * message boxes (`ambox`, `mbox`, `fmbox` on `table` and `div` without requiring `metadata`),
+ * `metadata` tables (whole-token on `<table>` only, leaving French `div.bandeau-container.metadata`
+ * hatnotes intact), non-`listen` `div.side-box` panels (keeping `{{Listen}}` audio prose),
+ * non-layout/non-data `table.noprint` stub boxes (keeping `role="presentation"` succession boxes
+ * and `wikitable`/`infobox` tables), `tr.noprint` infobox template/sister rows, and `div.barbox`
+ * bar charts. Any other table survives for {@link renderDataTables} — as a data table, a clade
+ * tree, an ancestry/tree chart, a layout wrapper when it holds nested tables, or a leaf pipe-row
+ * table. `div.spoken-wikipedia` is `{{Spoken Wikipedia}}`, whose body is a duration, the revision
+ * date the recording was read from, and a disclaimer that later edits are not reflected — claims
+ * about the article rather than any of its content, and the audio itself is not reachable from
+ * plain text. `div.infobox-caption` is an infobox image's or map's caption, which a rendered
+ * infobox would otherwise print as a stray line between the title and the first field — dropped for
+ * the same reason `figure` is: it describes a picture the text cannot carry. `span.cs1-maint` and
+ * `span.cs1-hidden-error` are Citation Style 1's editor-facing messages ("{{cite book}}: CS1 maint:
+ * ignored ISBN errors"), which the page hides through TemplateStyles CSS rather than an inline
+ * style, so {@link HIDDEN_BY_STYLE} never sees them. `span.cs1-visible-error` stays: readers see
+ * it.
  *
  * The rest are artifacts of asking the parser for one section in isolation: for a section that cites
  * something, `sup.reference` is the `[1]` footnote marker whose target is not in the payload,
@@ -279,20 +332,12 @@ const DROP_RULES: ReadonlyMap<string, (openTag: string) => boolean> = new Map<
   ['figure', () => true],
   [
     'table',
-    hasClass('navbox', 'navbox-inner', 'navbox-subgroup', 'vertical-navbox', 'sidebar', 'metadata'),
+    (openTag) =>
+      isDroppedTableClass(openTag) ||
+      (isNoprint(openTag) && !isLayoutTable(openTag) && !dataTableKind(openTag)),
   ],
-  [
-    'div',
-    hasClass(
-      'spoken-wikipedia',
-      'infobox-caption',
-      'preview-warning',
-      'navbox',
-      'navbox-container',
-      'barbox',
-      'bandeau-icone',
-    ),
-  ],
+  ['div', (openTag) => isDroppedDivClass(openTag) || (isSideBox(openTag) && !isListen(openTag))],
+  ['tr', isNoprint],
   ['a', isWikidataEditAnchor],
   ['sup', hasClass('reference')],
   ['ol', hasClass('references')],
@@ -321,10 +366,11 @@ const VOID_TAGS = new Set([
 ]);
 
 /**
- * Any element's open tag; group 1 is the tag name. Held without the global flag and cloned per scan,
- * so no `lastIndex` from one document's walk can bleed into the next.
+ * Any element's open tag; group 1 is the tag name (hyphenated custom elements such as
+ * `<wiki-chart>` match whole). Held without the global flag and cloned per scan, so no
+ * `lastIndex` from one document's walk can bleed into the next.
  */
-const OPEN_TAG = /<([a-z][a-z0-9]*)\b[^>]*>/i;
+const OPEN_TAG = /<([a-z][a-z0-9-]*)(?=[\s/>])[^>]*>/i;
 
 /**
  * Any `<img>` tag, scanned in one linear pass before {@link dropElements}. The tag's own text stops
@@ -494,15 +540,20 @@ const DISPLAY_FORMULA = /\bmwe-math-fallback-image-display\b|(?<=\s)display\s*=\
  * Wikipedia tables, where a non-greedy match would stop at an inner `</table>` and spill the outer
  * table's remaining cells into the text as prose. An unclosed element runs to the end of `html`.
  */
-function elementEnd(html: string, tagName: string, from: number): number {
-  const boundary = new RegExp(`<${tagName}\\b[^>]*>|</${tagName}\\s*>`, 'gi');
+function elementEnd(
+  html: string,
+  tagName: string,
+  from: number,
+  unclosedEnd = html.length,
+): number {
+  const boundary = new RegExp(`<${tagName}(?=[\\s/>])[^>]*>|</${tagName}\\s*>`, 'gi');
   boundary.lastIndex = from;
   let depth = 1;
   for (let next = boundary.exec(html); next; next = boundary.exec(html)) {
     depth += next[0].startsWith('</') ? -1 : 1;
     if (depth === 0) return next.index + next[0].length;
   }
-  return html.length;
+  return unclosedEnd;
 }
 
 /**
@@ -540,15 +591,15 @@ function dropElements(html: string, hiddenUntil = 0): string {
 
     // Suppress chart markers without dropping structural tags that existing table cursors count.
     if (open.index >= hiddenUntil && HIDDEN_VISIBILITY.test(open[0])) {
-      hiddenUntil = elementEnd(html, tagName, bodyStart);
+      hiddenUntil = elementEnd(tagged, tagName, bodyStart, html.length);
     }
     if (isDropped(open[0], tagName)) {
       kept += html.slice(cursor, open.index);
-      cursor = elementEnd(html, tagName, bodyStart);
-    } else if (tagName === 'div' && isChart(open[0])) {
+      cursor = elementEnd(tagged, tagName, bodyStart, html.length);
+    } else if (isChartElement(open[0], tagName)) {
       kept += html.slice(cursor, open.index);
       if (open.index >= hiddenUntil) kept += '<div>[chart omitted]</div>';
-      cursor = elementEnd(html, tagName, bodyStart);
+      cursor = elementEnd(tagged, tagName, bodyStart, html.length);
     } else {
       continue;
     }
@@ -1156,6 +1207,8 @@ type TableNode = {
   end: number;
   kind: 'grid' | 'infobox' | undefined;
   clade: boolean;
+  ahnentafel: boolean;
+  treeChart: boolean;
   layout: boolean;
   children: TableNode[];
 };
@@ -1184,6 +1237,8 @@ function parseTableTree(html: string): TableNode[] {
         end: html.length,
         kind: dataTableKind(openTag),
         clade: isClade(openTag),
+        ahnentafel: isAhnentafel(openTag),
+        treeChart: isTreeChart(openTag),
         layout: isLayoutTable(openTag),
         children: [],
       };
@@ -1196,16 +1251,102 @@ function parseTableTree(html: string): TableNode[] {
   return roots;
 }
 
+/** An Ahnentafel entry: positive integer ancestor number followed by `. ` and a name. */
+const AHNENTAFEL_ENTRY = /^([1-9]\d*)\.\s+\S/;
+
 /**
- * Render data tables, clade trees, and leaf unclassed tables in `html` and park the result, so the
- * prose passes that follow cannot re-decode their text or strip a `<tag>` their cells quote.
+ * Render a classed `table.ahnentafel`: read each HTML cell once from {@link parseTable} (before
+ * `tableGrid` expands `rowspan`), sort numbered entries in ascending numeric order while preserving
+ * missing-ancestor gaps, and keep any caption and unnumbered non-empty cells.
+ */
+function renderAhnentafel(body: string): string {
+  const { caption, rows } = parseTable(body);
+  const captionText = cellText(caption, ' ');
+  const leading: string[] = [];
+  const numbered: Array<{ num: number; order: number; text: string }> = [];
+  const trailing: string[] = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      const text = cellText(cell.html, ' ');
+      if (!text) continue;
+      const match = AHNENTAFEL_ENTRY.exec(text);
+      const num = match ? Number(match[1]) : Number.NaN;
+      if (match && Number.isSafeInteger(num)) {
+        numbered.push({ num, order: numbered.length, text });
+      } else if (numbered.length === 0) {
+        leading.push(text);
+      } else {
+        trailing.push(text);
+      }
+    }
+  }
+  numbered.sort((a, b) => a.num - b.num || a.order - b.order);
+  const lines = [...leading, ...numbered.map((entry) => entry.text), ...trailing];
+  return [captionText, ...lines].filter(Boolean).join('\n');
+}
+
+/**
+ * Render an unclassed leaf ancestry chart (French/Spanish style) when it has at least 3 non-empty
+ * cells, every non-empty cell matches `N. <name>` with distinct positive integers `N`, and at least
+ * one non-empty cell carries `rowspan > 1`. Returns `undefined` otherwise so the caller falls back
+ * to pipe-row rendering.
+ */
+function renderUnclassedAhnentafel(body: string): string | undefined {
+  const { caption, rows } = parseTable(body);
+  const seen = new Set<number>();
+  const entries: Array<{ num: number; text: string }> = [];
+  let hasRowspan = false;
+  for (const row of rows) {
+    for (const cell of row) {
+      const text = cellText(cell.html, ' ');
+      if (!text) continue;
+      const match = AHNENTAFEL_ENTRY.exec(text);
+      if (!match) return;
+      const num = Number(match[1]);
+      if (!Number.isSafeInteger(num) || seen.has(num)) return;
+      seen.add(num);
+      if (cell.rowspan > 1) hasRowspan = true;
+      entries.push({ num, text });
+    }
+  }
+  if (entries.length < 3 || !hasRowspan) return;
+  entries.sort((a, b) => a.num - b.num);
+  const captionText = cellText(caption, ' ');
+  return [captionText, ...entries.map((entry) => entry.text)].filter(Boolean).join('\n');
+}
+
+/**
+ * Render a classed `table.tree-chart`: read each non-empty HTML cell once from {@link parseTable}
+ * in document order without deduplicating by text (distinct people in the same tree can share a
+ * label), joining `<br>` wraps with spaces under a connector-omission notice.
+ */
+function renderTreeChart(body: string): string {
+  const { caption, rows } = parseTable(body);
+  const captionText = cellText(caption, ' ');
+  const entries: string[] = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      const text = cellText(cell.html, ' ');
+      if (text) entries.push(`- ${text}`);
+    }
+  }
+  if (entries.length === 0) return captionText;
+  return [captionText, '[tree chart: connecting lines omitted]', ...entries]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Render data tables, clade trees, ancestry/tree charts, and leaf unclassed tables in `html` and
+ * park the result, so the prose passes that follow cannot re-decode their text or strip a `<tag>`
+ * their cells quote.
  *
  * A data table nested in a cell of another is flattened into that cell rather than rendered on its
- * own. A non-`wikitable`, non-`infobox`, non-`clade`, non-`role="presentation"` table holding a
- * nested `<table>` is read through as layout; its descendants (including nested `wikitable` and
- * `infobox` tables) and every leaf unclassed table render whole with no `table_index` and no
- * omission marker. A `wikitable` or `infobox` directly inside `role="presentation"` keeps its
- * `table_index`.
+ * own. A non-`wikitable`, non-`infobox`, non-`clade`, non-`ahnentafel`, non-`tree-chart`,
+ * non-`role="presentation"` table holding a nested `<table>` is read through as layout; its
+ * descendants (including nested `wikitable` and `infobox` tables) and every leaf unclassed table
+ * render whole with no `table_index` and no omission marker. A `wikitable` or `infobox` directly
+ * inside `role="presentation"` keeps its `table_index`.
  */
 function renderDataTables(html: string, parked: ParkedBlocks, render: TableRenderer): string {
   const roots = parseTableTree(html);
@@ -1221,30 +1362,28 @@ function renderDataTables(html: string, parked: ParkedBlocks, render: TableRende
 
   for (let task = pending.pop(); task; task = pending.pop()) {
     const { node, unindexed } = task;
+    let block: string;
     if (node.clade) {
-      rendered +=
-        html.slice(cursor, node.openStart) +
-        parked.park(renderClade(html.slice(node.bodyStart, node.end)));
-      cursor = node.end;
+      block = renderClade(html.slice(node.bodyStart, node.end));
+    } else if (node.ahnentafel) {
+      block = renderAhnentafel(html.slice(node.bodyStart, node.end));
+    } else if (node.treeChart) {
+      block = renderTreeChart(html.slice(node.bodyStart, node.end));
     } else if (node.kind) {
       const body = html.slice(node.bodyStart, node.end);
-      rendered +=
-        html.slice(cursor, node.openStart) +
-        parked.park(
-          unindexed ? renderUnindexedTable(node.kind, body) : render(node.kind, body, ++index),
-        );
-      cursor = node.end;
+      block = unindexed ? renderUnindexedTable(node.kind, body) : render(node.kind, body, ++index);
     } else if (node.layout || node.children.length > 0) {
       const childUnindexed = unindexed || !node.layout;
       for (let i = node.children.length - 1; i >= 0; i--) {
         pending.push({ node: node.children[i] as TableNode, unindexed: childUnindexed });
       }
+      continue;
     } else {
-      rendered +=
-        html.slice(cursor, node.openStart) +
-        parked.park(renderUnindexedTable('grid', html.slice(node.bodyStart, node.end)));
-      cursor = node.end;
+      const body = html.slice(node.bodyStart, node.end);
+      block = renderUnclassedAhnentafel(body) ?? renderUnindexedTable('grid', body);
     }
+    rendered += html.slice(cursor, node.openStart) + parked.park(block);
+    cursor = node.end;
   }
   return rendered + html.slice(cursor);
 }
@@ -1774,6 +1913,16 @@ function listText(root: ListFrame, parked: ParkedBlocks): string {
 // Reference lists
 // ---------------------------------------------------------------------------
 
+/** The enclosing parent citation of a Cite sub-reference (`<ref details="…">`). */
+export interface ReferenceParent {
+  dois?: string[];
+  id?: string;
+  label?: string;
+  text: string;
+  urls?: string[];
+  work_ids?: string[];
+}
+
 /** One footnote of an article's reference lists, in the shape `wikipedia_get_references` returns. */
 export type ReferenceEntry = {
   id: string;
@@ -1783,6 +1932,7 @@ export type ReferenceEntry = {
   urls?: string[];
   dois?: string[];
   work_ids?: string[];
+  parent?: ReferenceParent;
 };
 
 /** A full citation a short citation (`{{sfn}}`) links to through its `CITEREF…` anchor. */
@@ -1793,6 +1943,9 @@ const isFootnoteMarker = hasClass('reference');
 
 /** A rendered reference list, `<references/>` or `{{reflist}}`. */
 const isReferenceList = hasClass('references');
+
+/** A nested Cite sub-reference list (`<ref details="…">`) inside a parent reference `<li>`. */
+const isSubReferenceList = hasClass('mw-subreference-list');
 
 /** A list entry's citation body, without the backlinks beside it. */
 const isReferenceText = hasClass('reference-text');
@@ -1920,16 +2073,45 @@ function firstElementBody(
 }
 
 /**
+ * Split a reference `<li>` body into the parent HTML (with every nested `ol.mw-subreference-list`
+ * removed) and the inner bodies of each `ol.mw-subreference-list` in document order. Ordinary
+ * nested `<ol>`/`<ul>` lists inside `span.reference-text` stay in `parentHtml` untouched.
+ */
+function splitSubReferenceLists(item: string): { parentHtml: string; subLists: string[] } {
+  const tagged = taggedPrefix(item);
+  const olTag = /<ol\b[^>]*>/gi;
+  const subLists: string[] = [];
+  let parentHtml = '';
+  let cursor = 0;
+  for (let open = olTag.exec(tagged); open; open = olTag.exec(tagged)) {
+    if (!isSubReferenceList(open[0])) continue;
+    const bodyStart = open.index + open[0].length;
+    const end = elementEnd(tagged, 'ol', bodyStart);
+    parentHtml += item.slice(cursor, open.index);
+    subLists.push(tagged.slice(bodyStart, end));
+    cursor = end;
+    olTag.lastIndex = end;
+  }
+  return {
+    parentHtml: subLists.length ? parentHtml + item.slice(cursor) : item,
+    subLists,
+  };
+}
+
+/**
  * Every footnote in a page's parser HTML (`action=parse&prop=text` for the whole page), in document
- * order across its reference lists, plus the full citations its short citations link to.
+ * order across its reference lists and nested `ol.mw-subreference-list` sub-reference lists, plus
+ * the full citations its short citations link to.
  *
  * One walk over the open tags collects the three things a footnote is assembled from: each
  * `ol.references` list with its `data-mw-group`; the first in-text marker naming each footnote,
  * whose text is the footnote's label; and each element whose `id` is a `CITEREF…` anchor. List
  * entries are then read in order — the `id` decoded from the parser's entity-escaped form
  * (`cite&#95;note-sandre-2`), the citation body from `span.reference-text`, rendered through
- * {@link htmlSectionToPlainText} with any marker inside it kept as text. Only a work some entry links
- * to is rendered.
+ * {@link htmlSectionToPlainText} with any marker inside it kept as text. Nested Cite sub-references
+ * inherit their enclosing list's `group` and carry their parent's citation fields in `parent`; a
+ * parent `<li>` without an `id` is omitted as a standalone entry and carried on its sub-references.
+ * Only a work some emitted entry (or its parent) links to is rendered.
  *
  * Every scan jumps past the element it consumed and every tag scan stops at the last `>`, so the work
  * stays linear in the payload — up to 1.6 MB for the largest articles — whatever the nesting.
@@ -1995,21 +2177,70 @@ export function extractReferences(html: string): {
       const end = elementEnd(list.body, 'li', bodyStart);
       itemTag.lastIndex = end;
       const rawId = ID_ATTRIBUTE.exec(open[0])?.[1];
-      if (rawId === undefined) continue;
-      const id = decodeEntities(rawId);
       const item = list.body.slice(bodyStart, end);
-      const parts = citationParts(firstElementBody(item, 'span', isReferenceText) ?? item);
-      for (const workId of parts.workIds) linked.add(workId);
-      const label = labels.get(id);
-      references.push({
-        id,
-        ...(list.group && { group: list.group }),
-        ...(label && { label }),
-        text: parts.text,
-        ...(parts.urls.length && { urls: parts.urls }),
-        ...(parts.dois.length && { dois: parts.dois }),
-        ...(parts.workIds.length && { work_ids: parts.workIds }),
-      });
+      const { parentHtml, subLists } = splitSubReferenceLists(item);
+      if (rawId === undefined && subLists.length === 0) continue;
+
+      const id = rawId === undefined ? undefined : decodeEntities(rawId);
+      const label = id === undefined ? undefined : labels.get(id);
+      const parts = citationParts(
+        firstElementBody(parentHtml, 'span', isReferenceText) ?? parentHtml,
+      );
+
+      if (id !== undefined) {
+        for (const workId of parts.workIds) linked.add(workId);
+        references.push({
+          id,
+          ...(list.group && { group: list.group }),
+          ...(label && { label }),
+          text: parts.text,
+          ...(parts.urls.length && { urls: parts.urls }),
+          ...(parts.dois.length && { dois: parts.dois }),
+          ...(parts.workIds.length && { work_ids: parts.workIds }),
+        });
+      }
+
+      if (subLists.length === 0) continue;
+
+      let emittedSubRef = false;
+      for (const subList of subLists) {
+        const subItemTag = /<li\b[^>]*>/gi;
+        for (let subOpen = subItemTag.exec(subList); subOpen; subOpen = subItemTag.exec(subList)) {
+          const subStart = subOpen.index + subOpen[0].length;
+          const subEnd = elementEnd(subList, 'li', subStart);
+          subItemTag.lastIndex = subEnd;
+          const subRawId = ID_ATTRIBUTE.exec(subOpen[0])?.[1];
+          if (subRawId === undefined) continue;
+          const subId = decodeEntities(subRawId);
+          const subItem = subList.slice(subStart, subEnd);
+          const subParts = citationParts(
+            firstElementBody(subItem, 'span', isReferenceText) ?? subItem,
+          );
+          for (const workId of subParts.workIds) linked.add(workId);
+          const subLabel = labels.get(subId);
+          references.push({
+            id: subId,
+            ...(list.group && { group: list.group }),
+            ...(subLabel && { label: subLabel }),
+            text: subParts.text,
+            ...(subParts.urls.length && { urls: subParts.urls }),
+            ...(subParts.dois.length && { dois: subParts.dois }),
+            ...(subParts.workIds.length && { work_ids: subParts.workIds }),
+            parent: {
+              ...(id !== undefined && { id }),
+              ...(label && { label }),
+              text: parts.text,
+              ...(parts.urls.length && { urls: [...parts.urls] }),
+              ...(parts.dois.length && { dois: [...parts.dois] }),
+              ...(parts.workIds.length && { work_ids: [...parts.workIds] }),
+            },
+          });
+          emittedSubRef = true;
+        }
+      }
+      if (id === undefined && emittedSubRef) {
+        for (const workId of parts.workIds) linked.add(workId);
+      }
     }
   }
 
@@ -2412,6 +2643,14 @@ const FALLBACK_EDITION_HOSTS: ReadonlyMap<string, string> = new Map(
     ),
   ),
 );
+
+/**
+ * Canonical origin for `code` from the offline fallback map (including {@link LEGACY_EDITION_CODES}),
+ * matched case-insensitively. Used when the live edition registry is unavailable.
+ */
+export function fallbackEditionHost(code: string): string | undefined {
+  return FALLBACK_EDITION_HOSTS.get(code.toLowerCase());
+}
 
 /**
  * Every Wikipedia edition indexed by each code a caller may legitimately pass: the edition's
@@ -3082,6 +3321,36 @@ const RevisionPropsLookupSchema = z.object({
     revid: z.number().int().positive(),
     properties: z.object({ disambiguation: z.string().optional() }),
   }),
+});
+
+/**
+ * Pinned `revids` metadata response for current full reads (`prop=revisions|info`), parsed rather
+ * than cast so a missing, malformed, or mismatched body degrades cleanly without fabricating a
+ * timestamp or URL.
+ */
+const RevisionMetaLookupSchema = z.object({
+  error: z.object({ code: z.string().optional(), info: z.string().optional() }).optional(),
+  query: z
+    .object({
+      pages: z
+        .array(
+          z.object({
+            missing: z.boolean().optional(),
+            invalid: z.boolean().optional(),
+            fullurl: z.string().optional(),
+            revisions: z
+              .array(
+                z.object({
+                  revid: z.number().int().positive().optional(),
+                  timestamp: z.string().optional(),
+                }),
+              )
+              .optional(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
 });
 
 /**
@@ -4106,7 +4375,7 @@ export class WikipediaService {
       {
         action: 'query',
         list: 'search',
-        srsearch: query,
+        srsearch: normalizeSearchQuery(query),
         srsort: sort,
         srlimit: String(Math.min(limit, SEARCH_MAX_LIMIT)),
         sroffset: String(offset),
@@ -4344,15 +4613,77 @@ export class WikipediaService {
   }
 
   /**
+   * Best-effort revision metadata for a current full read: fetches the exact `revid`'s timestamp
+   * and canonical `fullurl` (`prop=revisions|info&rvprop=ids|timestamp&inprop=url`) in one attempt
+   * under {@link PAGE_META_TIMEOUT_MS} and no retries.
+   *
+   * Accepts `timestamp` and `fullurl` only when `revisions[0].revid === revid`; any upstream
+   * failure, malformed body, missing page, or `revid` mismatch logs a warning and returns `{}` so
+   * the full read degrades cleanly (omitting `lastModified` and falling back to
+   * {@link composeArticleUrl}). Caller cancellation propagates untouched.
+   */
+  private async lookupRevisionMeta(
+    revid: number,
+    language: string,
+    ctx: ServiceContext,
+  ): Promise<{ lastModified?: string; url?: string }> {
+    const degrade = (detail: string): { lastModified?: string; url?: string } => {
+      logger.warning(
+        'Wikipedia revision metadata lookup failed; returning full article without last_modified.',
+        withExtra(ctx, { revid, error: detail }),
+      );
+      return {};
+    };
+
+    let body: unknown;
+    try {
+      body = await this.actionGet<unknown>(
+        language,
+        {
+          action: 'query',
+          revids: String(revid),
+          prop: 'revisions|info',
+          rvprop: 'ids|timestamp',
+          inprop: 'url',
+        },
+        ctx,
+        { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
+      );
+    } catch (err) {
+      if (ctx.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+      if (err instanceof McpError) return degrade(err.message);
+      throw err;
+    }
+
+    const parsed = RevisionMetaLookupSchema.safeParse(body);
+    if (!parsed.success) return degrade('The lookup response had an unexpected shape.');
+    const { error, query } = parsed.data;
+    if (error) return degrade(error.info ?? error.code ?? 'unknown API error');
+    const page = query?.pages?.[0];
+    if (!page || page.missing || page.invalid) return degrade('The lookup returned no page.');
+    const revision = page.revisions?.[0];
+    if (revision?.revid !== revid) {
+      return degrade(`The lookup did not match revision ${revid}.`);
+    }
+    return {
+      ...(revision.timestamp && { lastModified: revision.timestamp }),
+      ...(page.fullurl && { url: page.fullurl }),
+    };
+  }
+
+  /**
    * Fetch full article content as plain text with `== Section ==` headings preserved.
    *
-   * Current reads use TextExtracts' HTML mode (`prop=extracts` without `explaintext`), rendered
-   * through {@link htmlSectionToPlainText}; `lastModified` is the revision's own timestamp
-   * (`revisions[0]`, never `prop=info`'s `touched`), and `disambiguation` rides the same request
-   * via `prop=pageprops&ppprop=disambiguation`. Historical reads (`revisionId` set) route through
-   * `action=parse&oldid=<id>&prop=text|revid|tocdata|properties` because `prop=extracts` ignores
-   * historical `revids`; `lastModified` is omitted because `action=parse` carries no timestamp, and
-   * `toc` carries the revision's own `tocdata` for overflow outlining without an extra request.
+   * Both current and historical (`revisionId` set) reads route through
+   * `action=parse&prop=text|revid|tocdata|properties` rendered via
+   * {@link htmlSectionToPlainText} with `{ omitTableOrdinal: true }`, so poems, highlighted code,
+   * multi-column lists, infoboxes, data tables, clade trees, ancestry/tree charts, inline icons,
+   * and `[chart omitted]` markers match section reads, while `toc` and `disambiguation` ride the
+   * same response without an extra `getArticleToc` request.
+   *
+   * Current reads additionally run a best-effort pinned {@link lookupRevisionMeta} for
+   * `lastModified` and `fullurl` (unless `options.includeMetadata` is `false`, as in
+   * {@link getSections}'s zero-TOC fallback); historical reads omit `lastModified`.
    */
   async getArticleFull(
     title: string,
@@ -4360,6 +4691,7 @@ export class WikipediaService {
     ctx: ServiceContext,
     variant?: ScriptVariant,
     revisionId?: number,
+    options: { includeMetadata?: boolean } = {},
   ): Promise<{
     title: string;
     matchedTitle?: string;
@@ -4373,6 +4705,7 @@ export class WikipediaService {
     redirect?: RedirectInfo;
     redirects?: ActionRedirectRaw[];
     toc?: ActionSectionsRaw['parse'];
+    warnings?: ContentWarning[];
   }> {
     const origin = await this.resolveBaseUrl(language, ctx);
     if (revisionId !== undefined) {
@@ -4405,6 +4738,7 @@ export class WikipediaService {
         ctx,
         parseToc,
       );
+      const warnings = extractContentWarnings(raw.parse.text);
       const content = htmlSectionToPlainText(raw.parse.text, { omitTableOrdinal: true });
       const resolvedTitle = raw.parse.title;
       return {
@@ -4420,66 +4754,84 @@ export class WikipediaService {
         ...(ownership.redirect && { redirect: ownership.redirect }),
         ...(ownership.redirects && { redirects: ownership.redirects }),
         toc: parseToc,
+        ...(warnings.length > 0 && { warnings }),
       };
     }
 
-    const queryParams = (lookupTitle: string): Record<string, string> => ({
-      action: 'query',
-      titles: lookupTitle,
-      prop: 'extracts|info|revisions|pageprops',
-      inprop: 'url',
-      rvprop: 'ids|timestamp',
-      ppprop: 'disambiguation',
+    const parseParams = (lookupTitle: string): Record<string, string> => ({
+      action: 'parse',
+      page: lookupTitle,
+      prop: 'text|revid|tocdata|properties',
       // Resolve redirects server-side so aliases (e.g. "NYC" → "New York City") return the
-      // target's content, pageid, revision, and URL, matching getSummary's REST behavior.
+      // target's content, pageid, revision, TOC, and properties in one parse.
       redirects: 'true',
-      // TextExtracts converts the extract and its headings; `fullurl` and the title stay stored.
+      disableeditsection: 'true',
+      disabletoc: 'true',
+      disablelimitreport: 'true',
       ...(variant && { variant }),
     });
 
-    let raw = await this.actionGet<ActionExtractsRaw>(language, queryParams(title), ctx);
-    if (raw.error) throw actionApiError(raw.error, language, title);
-
-    // Refused before `missing` is read, or the entry falls through into "exists but has no
-    // readable content". No entry at all is a title the API could not look up rather than a
-    // valid (but missing) article — mapped to not_found, the same user-visible outcome.
-    let page = nameablePageEntry(title, raw.query);
     let matchedTitle: string | undefined;
-    if (!page || isPageMissing(page)) {
-      const matched = await this.nearMatchTitle(title, language, ctx, triedQueryTitles(raw.query));
-      if (!matched) throw articleNotFoundError(title, language);
-      const retryRaw = await this.actionGet<ActionExtractsRaw>(language, queryParams(matched), ctx);
-      if (retryRaw.error) throw actionApiError(retryRaw.error, language, title);
-      const retryPage = nameablePageEntry(matched, retryRaw.query);
-      if (!retryPage || isPageMissing(retryPage)) {
-        throw articleNotFoundError(title, language);
+    let raw = await this.actionGet<ActionParseTextRaw>(language, parseParams(title), ctx, {
+      timeoutMs: REFERENCES_PARSE_TIMEOUT_MS,
+    });
+
+    if (raw.error) {
+      if (raw.error.code === 'missingtitle') {
+        ({ raw, matchedTitle } = await this.retryParseWithNearMatch(
+          raw,
+          title,
+          language,
+          parseParams,
+          ctx,
+          { timeoutMs: REFERENCES_PARSE_TIMEOUT_MS },
+        ));
+        if (raw.error) {
+          if (raw.error.code === 'missingtitle') throw articleNotFoundError(title, language);
+          throw actionApiError(raw.error, language, matchedTitle);
+        }
+      } else {
+        throw actionApiError(raw.error, language, title);
       }
-      raw = retryRaw;
-      page = retryPage;
-      matchedTitle = matched;
     }
 
-    // An extract of only empty paragraphs renders to nothing, which is no more readable than none.
-    const content = htmlSectionToPlainText(page.extract ?? '');
+    if (!raw.parse) {
+      throw articleNotFoundError(title, language);
+    }
+
+    // A page whose rendered HTML reduces to nothing is no more readable than none.
+    const rawHtml = raw.parse.text ?? '';
+    const content = htmlSectionToPlainText(rawHtml, { omitTableOrdinal: true });
     if (!content) {
       throw notFound(`Article "${title}" exists but has no readable content.`, { title, language });
     }
+    const warnings = extractContentWarnings(rawHtml);
 
-    const revision = page.revisions?.[0];
+    const parseToc = raw.parse.tocdata ? raw.parse : undefined;
+    const resolvedTitle = raw.parse.title;
+    const revid = raw.parse.revid;
+    const includeMetadata = options.includeMetadata ?? true;
+    const meta =
+      includeMetadata && typeof revid === 'number' && Number.isInteger(revid) && revid > 0
+        ? await this.lookupRevisionMeta(revid, language, ctx)
+        : {};
+    const redirects = raw.parse.redirects;
     return {
-      title: page.title ?? matchedTitle ?? title,
+      title: resolvedTitle ?? matchedTitle ?? title,
       ...(matchedTitle && { matchedTitle }),
-      pageid: page.pageid,
+      pageid: raw.parse.pageid,
       content,
-      revisionId: revision?.revid?.toString(),
-      ...this.revisionLink(origin, revision?.revid),
-      lastModified: revision?.timestamp,
-      url: page.fullurl,
-      disambiguation: page.pageprops?.disambiguation !== undefined,
-      ...(raw.query?.redirects?.length && {
-        redirect: redirectInfo(raw.query.redirects),
-        redirects: raw.query.redirects,
+      revisionId: revid?.toString(),
+      ...this.revisionLink(origin, revid),
+      lastModified: meta.lastModified,
+      url: meta.url ?? this.composeArticleUrl(origin, resolvedTitle),
+      disambiguation: raw.parse.properties?.disambiguation !== undefined,
+      ...(redirects?.length && {
+        redirect: redirectInfo(redirects, parseToc),
+        redirects,
       }),
+      ...(parseToc && { toc: parseToc }),
+      ...(warnings.length > 0 && { warnings }),
     };
   }
 
@@ -4528,6 +4880,7 @@ export class WikipediaService {
     tablePage?: TablePage;
     /** Whether the page is a disambiguation page, or `undefined` when unavailable. */
     disambiguation: boolean | undefined;
+    warnings?: ContentWarning[];
   }> {
     const isExplicitRevision = revisionId !== undefined;
     const hasCursor = tableRead?.continuation !== undefined;
@@ -4640,13 +4993,15 @@ export class WikipediaService {
     matchedTitle ??= ownershipMatchedTitle;
     let selected: { kind: 'grid' | 'infobox'; body: string } | undefined;
     let tableCount = 0;
+    const rawHtml = raw.parse?.text ?? '';
+    const warnings = extractContentWarnings(rawHtml);
     const sectionContent = tableRead
-      ? renderSectionHtml(raw.parse?.text ?? '', (kind, body, index) => {
+      ? renderSectionHtml(rawHtml, (kind, body, index) => {
           tableCount = index;
           if (index === tableRead.index) selected = { kind, body };
           return '';
         })
-      : htmlSectionToPlainText(raw.parse?.text ?? '');
+      : htmlSectionToPlainText(rawHtml);
     let content = sectionContent;
     let tablePage: TablePage | undefined;
     if (tableRead) {
@@ -4705,6 +5060,7 @@ export class WikipediaService {
       // Only the title MediaWiki resolved names the article's URL — the caller's input may be an alias.
       url: this.composeArticleUrl(origin, resolvedTitle),
       disambiguation,
+      ...(warnings.length > 0 && { warnings }),
     };
   }
 
@@ -4928,8 +5284,8 @@ export class WikipediaService {
   }
 
   /**
-   * An article's table of contents and redirect chain from one `prop=tocdata` parse, for the reads
-   * it only enriches: a full read's outline indices and redirect section, a summary's redirect.
+   * An article's table of contents and redirect chain from one `prop=tocdata` parse, for
+   * enriching a summary's redirect lookup.
    *
    * Optional by contract, without the section-list fallback: one {@link PAGE_META_TIMEOUT_MS}
    * budget including title conversion, no retries. Every upstream failure — any status, a timeout,
@@ -4938,7 +5294,7 @@ export class WikipediaService {
    * a failure of this server's own.
    *
    * Under a {@link ScriptVariant} the `line`s convert and `index`, `number`, `anchor`, and `title`
-   * stay stored, so a full read in that variant matches its converted headings to verified indices.
+   * stay stored.
    */
   async getArticleToc(
     title: string,
@@ -5099,7 +5455,14 @@ export class WikipediaService {
           ...(redirect && { redirect }),
         };
       }
-      const fullArticle = await this.getArticleFull(matchedTitle ?? title, language, ctx, variant);
+      const fullArticle = await this.getArticleFull(
+        matchedTitle ?? title,
+        language,
+        ctx,
+        variant,
+        undefined,
+        { includeMetadata: false },
+      );
       let idx = 0;
       const fallbackSections = [...fullArticle.content.matchAll(HEADING_LINE)].flatMap((m) => {
         const level = m[1]?.length;
@@ -5611,7 +5974,7 @@ export class WikipediaService {
       inprop: 'url',
       redirects: 'true',
       ...(!range.empty && {
-        rvprop: 'ids|timestamp|user|comment|size|flags',
+        rvprop: 'ids|timestamp|user|comment|size|flags|tags',
         rvdir: direction,
         rvlimit: String(appliedLimit),
         ...mapRevisionBounds(direction, range.start, range.end),

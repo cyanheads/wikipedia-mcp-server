@@ -32,7 +32,7 @@ export const revisionIdInputField = z
   ])
   .optional()
   .describe(
-    'Historical revision ID to read instead of the current revision (from wikipedia_get_revisions or a prior read).',
+    'Historical revision ID to read instead of the current revision (from wikipedia_get_revisions or a prior read). When title is a Wikipedia URL with ?oldid=…, revision_id defaults to that revision and must match if supplied.',
   );
 
 /**

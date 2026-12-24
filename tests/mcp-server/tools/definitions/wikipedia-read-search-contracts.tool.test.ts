@@ -65,12 +65,29 @@ function expectPagePropLookup(calls: readonly { request: Request }[], title: str
   expect(params.get('ppprop')).toBe('disambiguation');
 }
 
-it.each(allToolDefinitions)('$name defaults an omitted or empty language to English', (tool) => {
-  const field = tool.input.shape.language;
-  expect(field.parse(undefined)).toBe('en');
-  expect(field.parse('fr')).toBe('fr');
-  expect(field.parse('')).toBe('en');
-});
+it.each(allToolDefinitions)(
+  '$name advertises default "en" in inputSchema and accepts omitted or empty language',
+  (tool) => {
+    const schema = z.toJSONSchema(tool.input, { io: 'input' }) as {
+      properties: Record<string, Record<string, unknown>>;
+      required?: string[];
+    };
+    expect(schema.properties.language).toMatchObject({ type: 'string', default: 'en' });
+    expect(schema.required ?? []).not.toContain('language');
+
+    const field = tool.input.shape.language;
+    expect(field.parse('fr')).toBe('fr');
+    // Search tools default in Zod; the seven read tools defer defaulting to the handler so
+    // explicit language: "en" can be distinguished from omitted/"" when title is a non-en URL.
+    if (tool.name.startsWith('wikipedia_search_')) {
+      expect(field.parse(undefined)).toBe('en');
+      expect(field.parse('')).toBe('en');
+    } else {
+      expect(field.parse(undefined)).toBeUndefined();
+      expect(field.parse('')).toBe('');
+    }
+  },
+);
 
 const tableRequest = { title: 'Tables', language: 'en', section_index: 1, table_index: 1 };
 
@@ -127,7 +144,7 @@ it.each(['fixed host', 'missing revision'])('omits permalinks for a %s', async (
     expect(read.structuredContent).not.toHaveProperty('revision_url');
     expect(text(read)).not.toContain('oldid=');
   }
-  expect(http.calls).toHaveLength(fixed ? 6 : 5);
+  expect(http.calls).toHaveLength(fixed ? 7 : 5);
 });
 
 const tableCursor = {
@@ -1024,16 +1041,14 @@ it('passes an unrelated section ValidationError through without inventing a reas
   ).rejects.toBe(error);
 });
 
-it('characterizes full reads and lead/child structure without a TOC lookup', async () => {
+it('characterizes full reads and lead/child structure without an extra TOC lookup', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet').mockResolvedValue({
-    query: {
-      pages: [
-        {
-          title: 'Target',
-          pageid: 1,
-          extract: '<p>Lead.</p><h2>Parent</h2><p>Body.</p><h3>Child</h3><p>Nested.</p>',
-        },
-      ],
+    parse: {
+      title: 'Target',
+      pageid: 1,
+      text: '<p>Lead.</p><h2>Parent</h2><p>Body.</p><h3>Child</h3><p>Nested.</p>',
+      tocdata: { sections: [] },
+      properties: {},
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Target' });
@@ -1111,19 +1126,14 @@ it('preserves a multihop section redirect and resolves its anchor to a real inde
   expect(text(result)).toContain('**Redirect section index:** 7');
 });
 
-it('adds verified indices to overflow outlines with one optional TOC request', async () => {
+it('adds verified indices to overflow outlines directly from parse.tocdata without an extra TOC request', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
-  request.mockResolvedValueOnce({
-    query: {
-      pages: [
-        { title: 'Target', extract: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>` },
-      ],
-    },
-  });
   request.mockResolvedValueOnce({
     parse: {
       title: 'Target',
+      text: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
       tocdata: { sections: [{ line: 'Parent', index: '7', anchor: 'Parent' }] },
+      properties: {},
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Target' });
@@ -1136,7 +1146,7 @@ it('adds verified indices to overflow outlines with one optional TOC request', a
     expect.stringContaining('section_index: 7'),
   );
   expect(text(result)).toContain('section\\_index: 7');
-  expect(request).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
   vi.unstubAllEnvs();
 });
 
@@ -1226,9 +1236,12 @@ it.each([undefined, 'Alias'])(
   'keeps ordinary reads and aliases free of section metadata (%s)',
   async (alias) => {
     const request = vi.spyOn(getWikipediaService(), 'actionGet').mockResolvedValue({
-      query: {
+      parse: {
+        title: 'Target',
         redirects: alias ? [{ from: alias, to: 'Target' }] : [],
-        pages: [{ title: 'Target', extract: '<p>Full content.</p>' }],
+        text: '<p>Full content.</p>',
+        tocdata: { sections: [] },
+        properties: {},
       },
     });
     const result = await runToolContract(wikipediaGetArticle, { title: alias ?? 'Target' });
@@ -1274,24 +1287,28 @@ it.each([0, 3])(
   },
 );
 
-it('shares the TOC lookup between overflowing content and redirect guidance', async () => {
+it('shares parse.tocdata between overflowing content and redirect guidance without an extra TOC request', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
   request.mockResolvedValueOnce({
-    query: {
+    parse: {
+      title: 'Target',
+      revid: 42,
       redirects: [{ from: 'Alias', to: 'Target', tofragment: 'A_&_B' }],
+      text: `<p>${'Lead '.repeat(20000)}</p><h2>A &amp; B</h2><p>Body.</p>`,
+      tocdata: { sections: [{ line: '<i>A</i> &amp; B', anchor: 'A_&_B', index: '9' }] },
+      properties: {},
+    },
+  });
+  request.mockResolvedValueOnce({
+    batchcomplete: true,
+    query: {
       pages: [
         {
           title: 'Target',
           fullurl: 'https://en.wikipedia.org/wiki/Target',
-          extract: `<p>${'Lead '.repeat(20000)}</p><h2>A &amp; B</h2><p>Body.</p>`,
+          revisions: [{ revid: 42, timestamp: '2026-12-20T00:00:00Z' }],
         },
       ],
-    },
-  });
-  request.mockResolvedValueOnce({
-    parse: {
-      title: 'Target',
-      tocdata: { sections: [{ line: '<i>A</i> &amp; B', anchor: 'A_&_B', index: '9' }] },
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Alias' });
@@ -1300,23 +1317,26 @@ it('shares the TOC lookup between overflowing content and redirect guidance', as
     redirect_section: 'A & B',
     notice: expect.stringContaining('section_index: 9'),
     url: 'https://en.wikipedia.org/wiki/Target',
+    last_modified: '2026-12-20T00:00:00Z',
     content: expect.stringContaining('section_index: 9'),
   });
   expect(text(result)).toContain('Redirect section:** A \\& B');
   expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[0]?.[1]).toMatchObject({
+    action: 'parse',
+    prop: 'text|revid|tocdata|properties',
+  });
+  expect(request.mock.calls[1]?.[1]).toMatchObject({ action: 'query', revids: '42' });
 });
 
-it('bypasses outlining and skips the TOC lookup when full_text is true without a redirect fragment (#120)', async () => {
+it('bypasses outlining without extra TOC lookup when full_text is true (#120)', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
   request.mockResolvedValueOnce({
-    query: {
-      pages: [
-        {
-          title: 'Target',
-          fullurl: 'https://en.wikipedia.org/wiki/Target',
-          extract: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
-        },
-      ],
+    parse: {
+      title: 'Target',
+      text: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
+      tocdata: { sections: [{ line: 'Parent', anchor: 'Parent', index: '1' }] },
+      properties: {},
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Target', full_text: true });
@@ -1330,24 +1350,15 @@ it('bypasses outlining and skips the TOC lookup when full_text is true without a
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-it('keeps the TOC lookup for redirect fragment guidance when full_text is true (#120)', async () => {
+it('resolves redirect fragment guidance from parse.tocdata when full_text is true (#120)', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
-  request.mockResolvedValueOnce({
-    query: {
-      redirects: [{ from: 'Alias', to: 'Target', tofragment: 'A_&_B' }],
-      pages: [
-        {
-          title: 'Target',
-          fullurl: 'https://en.wikipedia.org/wiki/Target',
-          extract: `<p>${'Lead '.repeat(20000)}</p><h2>A &amp; B</h2><p>Body.</p>`,
-        },
-      ],
-    },
-  });
   request.mockResolvedValueOnce({
     parse: {
       title: 'Target',
+      redirects: [{ from: 'Alias', to: 'Target', tofragment: 'A_&_B' }],
+      text: `<p>${'Lead '.repeat(20000)}</p><h2>A &amp; B</h2><p>Body.</p>`,
       tocdata: { sections: [{ line: '<i>A</i> &amp; B', anchor: 'A_&_B', index: '9' }] },
+      properties: {},
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Alias', full_text: true });
@@ -1360,23 +1371,15 @@ it('keeps the TOC lookup for redirect fragment guidance when full_text is true (
   });
   expect(result.structuredContent).not.toHaveProperty('original_length');
   expect(result.structuredContent).not.toHaveProperty('sections_suggested');
-  expect(request).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
 });
 
 it('leaves duplicate and template headings unindexed while preserving outline sizes and ordering', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
   request.mockResolvedValueOnce({
-    query: {
-      pages: [
-        {
-          title: 'Target',
-          extract: `<p>${'Lead '.repeat(20000)}</p><h2>Repeated</h2><p>First.</p><h2>Repeated</h2><p>Second.</p><h2>Template</h2><p>Third.</p><h2>Missing</h2><p>Fourth.</p>`,
-        },
-      ],
-    },
-  });
-  request.mockResolvedValueOnce({
     parse: {
+      title: 'Target',
+      text: `<p>${'Lead '.repeat(20000)}</p><h2>Repeated</h2><p>First.</p><h2>Repeated</h2><p>Second.</p><h2>Template</h2><p>Third.</p><h2>Missing</h2><p>Fourth.</p>`,
       tocdata: {
         sections: [
           { line: 'Repeated', index: '3' },
@@ -1384,6 +1387,7 @@ it('leaves duplicate and template headings unindexed while preserving outline si
           { line: 'Template' },
         ],
       },
+      properties: {},
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Target' });
@@ -1396,24 +1400,19 @@ it('leaves duplicate and template headings unindexed while preserving outline si
   expect(content.indexOf('Repeated (2)')).toBeLessThan(content.indexOf('- Repeated —'));
 });
 
-it('discloses optional TOC failure after one HTTP attempt without retrying', async () => {
+it('discloses TOC unavailability when parse omits tocdata without making an extra TOC request', async () => {
   vi.useFakeTimers();
   const http = createFetchMock([
     {
       match: () => true,
-      respond: (request) =>
-        new URL(request.url).searchParams.get('action') === 'query'
-          ? Response.json({
-              query: {
-                pages: [
-                  {
-                    title: 'Target',
-                    extract: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
-                  },
-                ],
-              },
-            })
-          : Response.json({ error: { code: 'ratelimited', info: 'Temporarily unavailable' } }),
+      respond: () =>
+        Response.json({
+          parse: {
+            title: 'Target',
+            text: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
+            properties: {},
+          },
+        }),
     },
   ]);
   http.install();
@@ -1427,7 +1426,7 @@ it('discloses optional TOC failure after one HTTP attempt without retrying', asy
       notice: expect.stringContaining('unavailable'),
     });
     expect(text(result)).toContain('unavailable');
-    expect(http.calls).toHaveLength(2);
+    expect(http.calls).toHaveLength(1);
   } finally {
     http.restore();
   }
@@ -1450,22 +1449,21 @@ it('propagates cancellation during optional TOC acquisition', async () => {
   expect(request).toHaveBeenCalledTimes(1);
 });
 
-it('returns cancellation on both surfaces without optional guidance after a TOC body abort', async () => {
+it('returns cancellation on both surfaces without degraded content after a revids metadata body abort', async () => {
   vi.useFakeTimers();
   const caller = new AbortController();
   const http = createFetchMock([
     {
       match: () => true,
       respond: (request) => {
-        if (new URL(request.url).searchParams.get('action') === 'query')
+        if (new URL(request.url).searchParams.get('action') === 'parse')
           return Response.json({
-            query: {
-              pages: [
-                {
-                  title: 'Target',
-                  extract: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
-                },
-              ],
+            parse: {
+              title: 'Target',
+              revid: 42,
+              text: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
+              tocdata: { sections: [{ line: 'Parent', index: '1', anchor: 'Parent' }] },
+              properties: {},
             },
           });
         return new Response(
@@ -1576,7 +1574,7 @@ it.each(['network', 'json', 'http'])(
   },
 );
 
-it('bounds a delayed main body and stalled optional TOC body within the combined deadline', async () => {
+it('bounds a delayed main parse body and stalled optional revids metadata body within the combined deadline', async () => {
   vi.useFakeTimers();
   const startedAt = Date.now();
   let mainAttempts = 0;
@@ -1584,7 +1582,7 @@ it('bounds a delayed main body and stalled optional TOC body within the combined
     {
       match: () => true,
       respond: (request) => {
-        const main = new URL(request.url).searchParams.get('action') === 'query';
+        const main = new URL(request.url).searchParams.get('action') === 'parse';
         if (main && ++mainAttempts === 1)
           return new Response('Unavailable', { status: 503, headers: { 'Retry-After': '14' } });
         return new Response(
@@ -1602,13 +1600,12 @@ it('bounds a delayed main body and stalled optional TOC body within the combined
                   controller.enqueue(
                     new TextEncoder().encode(
                       JSON.stringify({
-                        query: {
-                          pages: [
-                            {
-                              title: 'Target',
-                              extract: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
-                            },
-                          ],
+                        parse: {
+                          title: 'Target',
+                          revid: 42,
+                          text: `<p>${'Lead '.repeat(20000)}</p><h2>Parent</h2><p>Body.</p>`,
+                          tocdata: { sections: [{ line: 'Parent', index: '1', anchor: 'Parent' }] },
+                          properties: {},
                         },
                       }),
                     ),
@@ -1630,9 +1627,9 @@ it('bounds a delayed main body and stalled optional TOC body within the combined
     expect(result.structuredContent).toMatchObject({
       title: 'Target',
       truncated: true,
-      notice: expect.stringContaining('optional table of contents lookup was unavailable'),
+      revision_id: '42',
     });
-    expect(text(result)).toContain('optional table of contents lookup was unavailable');
+    expect(result.structuredContent).not.toHaveProperty('last_modified');
     expect(http.calls).toHaveLength(3);
     expect(mainAttempts).toBe(2);
     expect(Date.now() - startedAt).toBe(33_000);
@@ -1846,17 +1843,9 @@ it('uses the applied nearby ceiling for probing, cap, and composed guidance', as
 it('retains real suffixed headings beside duplicate headings in an overflow outline', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
   request.mockResolvedValueOnce({
-    query: {
-      pages: [
-        {
-          title: 'Target',
-          extract: `<p>${'Lead '.repeat(20000)}</p><h2>Foo</h2><p>One.</p><h2>Foo</h2><p>Two.</p><h2>Foo (2)</h2><p>Three.</p>`,
-        },
-      ],
-    },
-  });
-  request.mockResolvedValueOnce({
     parse: {
+      title: 'Target',
+      text: `<p>${'Lead '.repeat(20000)}</p><h2>Foo</h2><p>One.</p><h2>Foo</h2><p>Two.</p><h2>Foo (2)</h2><p>Three.</p>`,
       tocdata: {
         sections: [
           { line: 'Foo', index: '1' },
@@ -1864,6 +1853,7 @@ it('retains real suffixed headings beside duplicate headings in an overflow outl
           { line: 'Foo (2)', index: '3' },
         ],
       },
+      properties: {},
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Target' });
@@ -1877,23 +1867,16 @@ it('retains real suffixed headings beside duplicate headings in an overflow outl
 it('matches whitespace-normalized rendered headings without changing their visible text', async () => {
   const request = vi.spyOn(getWikipediaService(), 'actionGet');
   request.mockResolvedValueOnce({
-    query: {
-      pages: [
-        {
-          title: 'Target',
-          extract: `<p>${'Lead '.repeat(20000)}</p><h2>A\t &amp;\u00a0 B</h2><p>Body.</p><h2>Literal &lt;element&gt;</h2><p>Other.</p>`,
-        },
-      ],
-    },
-  });
-  request.mockResolvedValueOnce({
     parse: {
+      title: 'Target',
+      text: `<p>${'Lead '.repeat(20000)}</p><h2>A\t &amp;\u00a0 B</h2><p>Body.</p><h2>Literal &lt;element&gt;</h2><p>Other.</p>`,
       tocdata: {
         sections: [
           { line: '<i>A</i> &amp;\u00a0 B', index: '7' },
           { line: 'Literal &lt;element&gt;', index: '8' },
         ],
       },
+      properties: {},
     },
   });
   const result = await runToolContract(wikipediaGetArticle, { title: 'Target' });

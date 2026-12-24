@@ -7,7 +7,8 @@ import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { escapeMarkdown, quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { OLDID_CURRENT_PAGE_NOTICE, resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
 import {
   getWikipediaService,
   isBlankTitle,
@@ -128,10 +129,10 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
     title: z
       .string()
       .describe(
-        'Article title in the source language edition. A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
+        'Article title in the source language edition or a Wikipedia article URL (/wiki/<title>, /<variant>/<title>, or /w/index.php?title=<title>). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
-    language: languageInput.describe(
-      'Wikipedia language edition to query from (default "en"). Examples: "fr", "de", "ja".',
+    language: readLanguageInput.describe(
+      'Wikipedia language edition to query from (default "en", or the edition in a Wikipedia article URL passed as title). Examples: "fr", "de", "ja".',
     ),
     editions: z
       .array(z.string())
@@ -206,7 +207,7 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
       .string()
       .optional()
       .describe(
-        'Near-match title resolution (naming requested and matched titles), or guidance when a requested code names no Wikipedia edition.',
+        "Near-match title resolution (naming requested and matched titles), guidance when a requested code names no Wikipedia edition, or when a URL's oldid parameter was ignored (this tool reads the current page).",
       ),
   },
   enrichmentTrailer: {
@@ -225,7 +226,7 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
     {
       reason: 'invalid_title',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, is an interwiki link such as "wikt:cat", or is a malformed or unsupported Wikipedia URL (non-edition/non-Wikipedia host, userinfo, non-default port, missing title, or Special:Permalink).',
       recovery:
         'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
     },
@@ -238,14 +239,30 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
     {
       reason: 'invalid_language',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      when: 'The language is not a valid BCP 47 code, names a Wikipedia edition that does not exist, or conflicts with the edition in a Wikipedia article URL.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
   ],
 
   async handler(input, ctx) {
-    const { language } = input;
     const svc = getWikipediaService();
+    const resolved = await resolveTitleUrl(
+      svc,
+      {
+        title: input.title,
+        language: input.language,
+        supportsVariant: false,
+        supportsRevisionId: false,
+      },
+      ctx,
+    );
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_title') {
+        throw ctx.fail('invalid_title', resolved.message, resolved.data);
+      }
+      throw ctx.fail('invalid_language', resolved.message, resolved.data);
+    }
+    const { title, language, oldidIgnored } = resolved;
 
     if (isMalformedLanguage(language)) {
       throw ctx.fail(
@@ -267,7 +284,7 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
 
     // Reject a blank/whitespace-only title before any fetch — the langlinks query otherwise returns
     // an empty response shape that leaks as a generic serviceUnavailable with no typed reason.
-    if (isBlankTitle(input.title)) {
+    if (isBlankTitle(title)) {
       throw ctx.fail(
         'not_found',
         'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
@@ -281,23 +298,23 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
 
     // Reject a title MediaWiki cannot name a page with, before any fetch — `Cat|Dog` is two titles
     // to the langlinks query, which answered it with the `Cat` article's 278 language links.
-    if (isInvalidTitle(input.title)) {
+    if (isInvalidTitle(title)) {
       throw ctx.fail(
         'invalid_title',
-        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
-        { title: input.title },
+        `Article title "${title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title },
       );
     }
 
-    ctx.log.info('Fetching language links', { title: input.title, language });
+    ctx.log.info('Fetching language links', { title, language });
 
     let getLanguagesResult: Awaited<ReturnType<typeof svc.getLanguages>>;
     try {
-      getLanguagesResult = await svc.getLanguages(input.title, language, ctx);
+      getLanguagesResult = await svc.getLanguages(title, language, ctx);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
-          title: input.title,
+          title,
           language,
           recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
         });
@@ -311,9 +328,9 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
     if (languages.length === 0 && !input.editions) {
       throw ctx.fail(
         'no_other_languages',
-        `Article "${input.title}" in language "${language}" has no other language editions.`,
+        `Article "${title}" in language "${language}" has no other language editions.`,
         {
-          title: input.title,
+          title,
           language,
         },
       );
@@ -337,7 +354,8 @@ export const wikipediaGetLanguages = tool('wikipedia_get_languages', {
     });
 
     const notices: string[] = [];
-    if (matchedTitle) notices.push(matchedTitleNotice(input.title, matchedTitle));
+    if (matchedTitle) notices.push(matchedTitleNotice(title, matchedTitle));
+    if (oldidIgnored) notices.push(OLDID_CURRENT_PAGE_NOTICE);
     if (filter?.unknownEditions.length) {
       notices.push(
         'The codes under unknown_editions name no Wikipedia edition. An edition code is a Wikipedia subdomain or language code, such as "ja" (not "jp") or "zh" (not "cn").',

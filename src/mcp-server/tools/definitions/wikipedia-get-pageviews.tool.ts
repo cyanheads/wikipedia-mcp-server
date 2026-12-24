@@ -7,7 +7,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown, quotedNotice } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { OLDID_PAGEVIEWS_NOTICE, resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
 import {
   PAGEVIEW_ACCESS,
   PAGEVIEW_AGENTS,
@@ -85,10 +86,10 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     title: z
       .string()
       .describe(
-        'Article title (URL-decoded), e.g. "2026 FIFA World Cup final" or "AC/DC". Counts are tracked per title, excluding redirects and former titles; check wikipedia_get_revisions edit comments for earlier titles after a page move, then pass follow_redirects: false to read pre-move views. Redirects are followed by default and a trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
+        'Article title (URL-decoded), e.g. "2026 FIFA World Cup final" or "AC/DC", or a Wikipedia article URL (/wiki/<title>, /<variant>/<title>, or /w/index.php?title=<title>). Counts are tracked per title, excluding redirects and former titles; check wikipedia_get_revisions edit comments for earlier titles after a page move, then pass follow_redirects: false to read pre-move views. Redirects are followed by default and a trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
       ),
-    language: languageInput.describe(
-      'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple", "gsw", "nb".',
+    language: readLanguageInput.describe(
+      'Wikipedia language edition code (default "en", or the edition in a Wikipedia article URL passed as title). Examples: "fr", "de", "ja", "simple", "gsw", "nb".',
     ),
     start: z
       .string()
@@ -183,7 +184,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       .string()
       .optional()
       .describe(
-        'Reports near-match title resolution (when follow_redirects is true), recent page moves whose pre-move views remain under redirected_from, missing pages queried with follow_redirects false, empty results, mid-month boundaries, and dates or monthly totals affected by unfinished days or possible publication delays.',
+        'Reports near-match title resolution (when follow_redirects is true), an ignored URL oldid parameter, recent page moves whose pre-move views remain under redirected_from, missing pages queried with follow_redirects false, empty results, mid-month boundaries, and dates or monthly totals affected by unfinished days or possible publication delays.',
       ),
   },
   enrichmentTrailer: {
@@ -195,7 +196,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     {
       reason: 'invalid_language',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      when: 'The language is not a valid BCP 47 code, names a Wikipedia edition that does not exist, or conflicts with the edition in a Wikipedia article URL.',
       recovery: 'Use a valid Wikipedia language code such as "en", "fr", "de", or "ja".',
     },
     {
@@ -208,7 +209,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     {
       reason: 'invalid_title',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, is an interwiki link such as "wikt:cat", or is a malformed or unsupported Wikipedia URL (non-edition/non-Wikipedia host, userinfo, non-default port, missing title, or Special:Permalink).',
       recovery:
         'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
     },
@@ -230,8 +231,25 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
   ],
 
   async handler(input, ctx) {
-    const { language, start, end, granularity, access, agent, follow_redirects } = input;
+    const { start, end, granularity, access, agent, follow_redirects } = input;
     const svc = getWikipediaService();
+    const resolved = await resolveTitleUrl(
+      svc,
+      {
+        title: input.title,
+        language: input.language,
+        supportsVariant: false,
+        supportsRevisionId: false,
+      },
+      ctx,
+    );
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_title') {
+        throw ctx.fail('invalid_title', resolved.message, resolved.data);
+      }
+      throw ctx.fail('invalid_language', resolved.message, resolved.data);
+    }
+    const { title, language, oldidIgnored } = resolved;
 
     if (isMalformedLanguage(language)) {
       throw ctx.fail(
@@ -249,7 +267,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       );
     }
 
-    if (isBlankTitle(input.title)) {
+    if (isBlankTitle(title)) {
       throw ctx.fail(
         'not_found',
         'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
@@ -261,11 +279,11 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
       );
     }
 
-    if (isInvalidTitle(input.title)) {
+    if (isInvalidTitle(title)) {
       throw ctx.fail(
         'invalid_title',
-        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
-        { title: input.title },
+        `Article title "${title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title },
       );
     }
 
@@ -275,7 +293,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     }
 
     ctx.log.info('Fetching pageviews', {
-      title: input.title,
+      title,
       language,
       start,
       end,
@@ -289,7 +307,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     try {
       result = await svc.getPageviews(
         {
-          title: input.title,
+          title,
           language,
           start,
           end,
@@ -303,7 +321,7 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
-          title: input.title,
+          title,
           language,
           recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
         });
@@ -313,8 +331,9 @@ export const wikipediaGetPageviews = tool('wikipedia_get_pageviews', {
 
     // `notice` is last-wins, so combine all applicable notices into one call.
     const notices = pageviewNotices(result);
+    if (oldidIgnored) notices.unshift(OLDID_PAGEVIEWS_NOTICE);
     if (result.matchedTitle) {
-      notices.unshift(matchedTitleNotice(input.title, result.matchedTitle));
+      notices.unshift(matchedTitleNotice(title, result.matchedTitle));
     }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 

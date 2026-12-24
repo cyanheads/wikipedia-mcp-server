@@ -367,14 +367,21 @@ describe('wikipediaGetSections — categories and the disambiguation flag (issue
   /** A sections read answered by one `action=parse` body, plus a full read for the fallback. */
   function upstream(parse: Record<string, unknown>, extract?: string) {
     return createFetchMock([
-      { match: actionIs('parse'), respond: Response.json({ parse }) },
+      {
+        match: (request) =>
+          actionIs('parse')(request) &&
+          !(new URL(request.url).searchParams.get('prop') ?? '').includes('text'),
+        respond: Response.json({ parse }),
+      },
       ...(extract === undefined
         ? []
         : [
             {
-              match: actionIs('query'),
+              match: (request: Request) =>
+                actionIs('parse')(request) &&
+                (new URL(request.url).searchParams.get('prop') ?? '').includes('text'),
               respond: Response.json({
-                query: { pages: [{ pageid: 1, title: String(parse.title), extract }] },
+                parse: { pageid: 1, title: String(parse.title), text: extract },
               }),
             },
           ]),
@@ -985,13 +992,18 @@ describe('wikipediaGetSections — revision links', () => {
     async (revid, id) => {
       const title = 'Westfälischer Friede';
       const http = createFetchMock([
-        { match: /action=parse/, respond: Response.json({ parse: { title, revid } }) },
         {
-          match: /action=query/,
+          match: (request) =>
+            new URL(request.url).searchParams.get('action') === 'parse' &&
+            !(new URL(request.url).searchParams.get('prop') ?? '').includes('text'),
+          respond: Response.json({ parse: { title, revid } }),
+        },
+        {
+          match: (request) =>
+            new URL(request.url).searchParams.get('action') === 'parse' &&
+            (new URL(request.url).searchParams.get('prop') ?? '').includes('text'),
           respond: Response.json({
-            query: {
-              pages: [{ title, extract: '<h2>History</h2>', revisions: [{ revid: 1014289 }] }],
-            },
+            parse: { title, revid: 1014289, text: '<h2>History</h2>' },
           }),
         },
       ]);
@@ -1068,5 +1080,62 @@ describe('wikipediaGetSections — revision_id input and output (issue #100)', (
       .map((b) => (b.type === 'text' ? b.text : ''))
       .join('');
     expect(rendered).not.toContain('Revision ID');
+  });
+});
+
+describe('wikipediaGetSections — article URL inputs (#131)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockWikipediaService();
+  });
+
+  it('wires URL edition, variant path, and ?oldid= to getSections', async () => {
+    const getSectionsFn = vi.fn().mockResolvedValue({
+      title: 'Seattle',
+      pageid: 11388236,
+      revisionId: '1392448055',
+      sections: [{ index: 1, number: '1', title: 'History', level: 2 }],
+      unindexedHeadings: 0,
+      categories: [],
+      disambiguation: false,
+    });
+    mockWikipediaService({ getSections: getSectionsFn });
+
+    const res = await runToolContract(wikipediaGetSections, {
+      title: 'https://fr.wikipedia.org/w/index.php?title=Seattle&oldid=1392448055',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(getSectionsFn).toHaveBeenCalledWith(
+      'Seattle',
+      'fr',
+      expect.anything(),
+      undefined,
+      1392448055,
+    );
+    expect(res.structuredContent).toMatchObject({ language: 'fr', revision_id: '1392448055' });
+  });
+
+  it('rejects conflicting language and conflicting revision_id pre-fetch', async () => {
+    const getSectionsFn = vi.fn();
+    mockWikipediaService({ getSections: getSectionsFn });
+
+    const langConflict = await runToolContract(wikipediaGetSections, {
+      title: 'https://fr.wikipedia.org/wiki/Paris',
+      language: 'en',
+    });
+    expect(langConflict.isError).toBe(true);
+    expect(langConflict.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_language' } },
+    });
+
+    const revConflict = await runToolContract(wikipediaGetSections, {
+      title: 'https://en.wikipedia.org/w/index.php?title=Seattle&oldid=1392448055',
+      revision_id: 999,
+    });
+    expect(revConflict.isError).toBe(true);
+    expect(revConflict.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_revision_id' } },
+    });
+    expect(getSectionsFn).not.toHaveBeenCalled();
   });
 });

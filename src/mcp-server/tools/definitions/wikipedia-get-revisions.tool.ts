@@ -7,7 +7,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown, quotedNotice, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { OLDID_REVISIONS_NOTICE, resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
 import {
   decodeRevisionsCursor,
   parseRevisionDateRange,
@@ -65,6 +66,12 @@ const RevisionEntrySchema = z
       .optional()
       .describe('Revision wikitext size in bytes. Omitted when absent upstream.'),
     minor: z.boolean().describe('Whether the edit was marked as minor.'),
+    tags: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'MediaWiki change tags applied to the revision (open wiki-defined strings, e.g. "mw-reverted" when a later edit undid this one, or "mw-undo", "mw-rollback", "mw-manual-revert" when this edit undid earlier ones). Omitted when the revision has no tags or upstream omits them. Absence of "mw-reverted" does not prove an edit survived — older revisions (pre-2020) and some manual edits do not carry it.',
+      ),
   })
   .describe('One revision metadata entry.');
 
@@ -117,13 +124,13 @@ type RevisionsOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
   title: 'Get Wikipedia Article Revisions',
   description:
-    'List an article\'s revision history metadata (revision_id, parent_id, timestamp, user, comment, size, minor) from the MediaWiki Action API prop=revisions. Filter by an optional inclusive UTC window using start and end — bare YYYY-MM-DD dates expand to full UTC days (T00:00:00Z for start, T23:59:59Z for end, so start === end covers the whole day), and full ISO 8601 timestamps with Z or an explicit ±HH:MM offset normalize to UTC. Use direction "older" (default, newest-first) or "newer" (oldest-first). Returns up to limit revisions per page (default 25; values above 500 are clamped with a notice) and an opaque next_cursor when more revisions remain; pass next_cursor as cursor with the same title, language, start, end, and direction (limit may change between pages). No total count is available upstream, so page until next_cursor is absent to count edits in a window. Revision-deleted editor names or edit summaries omit the text field and set user_hidden or comment_hidden to true; empty edit summaries return comment: ""; the initial revision omits parent_id. Redirects are followed automatically and reported via redirected_from and redirect_section. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
+    'List an article\'s revision history metadata (revision_id, parent_id, timestamp, user, comment, size, minor, tags) from the MediaWiki Action API prop=revisions. Filter by an optional inclusive UTC window using start and end — bare YYYY-MM-DD dates expand to full UTC days (T00:00:00Z for start, T23:59:59Z for end, so start === end covers the whole day), and full ISO 8601 timestamps with Z or an explicit ±HH:MM offset normalize to UTC. Use direction "older" (default, newest-first) or "newer" (oldest-first). Returns up to limit revisions per page (default 25; values above 500 are clamped with a notice) and an opaque next_cursor when more revisions remain; pass next_cursor as cursor with the same title, language, start, end, and direction (limit may change between pages). No total count is available upstream, so page until next_cursor is absent to count edits in a window. Each revision\'s optional tags array carries open wiki-defined MediaWiki change tags (such as "mw-reverted" when a later edit undid it, or "mw-undo", "mw-rollback", "mw-manual-revert" when it undid earlier edits) and is omitted when empty; absence of "mw-reverted" does not prove an edit survived, since older (pre-2020) revisions and some manual edits do not carry it. Revision-deleted editor names or edit summaries omit the text field and set user_hidden or comment_hidden to true; empty edit summaries return comment: ""; the initial revision omits parent_id. Redirects are followed automatically and reported via redirected_from and redirect_section. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
       .string()
       .describe(
-        'Article title (URL-decoded), e.g. "Great Seattle Fire" or "2026 FIFA World Cup final". Redirects are followed automatically and a trailing #fragment is accepted; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
+        'Article title (URL-decoded), e.g. "Great Seattle Fire" or "2026 FIFA World Cup final", or a Wikipedia article URL (/wiki/<title>, /<variant>/<title>, or /w/index.php?title=<title>). Redirects are followed automatically and a trailing #fragment is accepted; the characters < > [ ] { } and | cannot appear in a Wikipedia page name.',
       ),
     start: z
       .string()
@@ -155,8 +162,8 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       .describe(
         'Opaque next_cursor from the previous page. Bound to title, language, start, end, and direction (not limit). Omit or pass "" for the first page.',
       ),
-    language: languageInput.describe(
-      'Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja", "simple".',
+    language: readLanguageInput.describe(
+      'Wikipedia language edition code (default "en", or the edition in a Wikipedia article URL passed as title). Examples: "fr", "de", "ja", "simple".',
     ),
   }),
   output: OutputSchema,
@@ -166,7 +173,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       .string()
       .optional()
       .describe(
-        'Near-match title resolution (naming requested and matched titles), guidance when no revisions exist in the requested window, or when limit was clamped to the 500-revision page cap.',
+        "Near-match title resolution (naming requested and matched titles), guidance when no revisions exist in the requested window, when limit was clamped to the 500-revision page cap, or when a URL's oldid parameter was ignored.",
       ),
   },
   enrichmentTrailer: {
@@ -178,13 +185,13 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     {
       reason: 'invalid_language',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      when: 'The language is not a valid BCP 47 code, names a Wikipedia edition that does not exist, or conflicts with the edition in a Wikipedia article URL.',
       recovery: 'Use a valid Wikipedia language code such as "en", "fr", "de", or "ja".',
     },
     {
       reason: 'invalid_title',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, is an interwiki link such as "wikt:cat", or is a malformed or unsupported Wikipedia URL (non-edition/non-Wikipedia host, userinfo, non-default port, missing title, or Special:Permalink).',
       recovery:
         'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
     },
@@ -213,8 +220,25 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
   ],
 
   async handler(input, ctx) {
-    const { language, direction, limit } = input;
+    const { direction, limit } = input;
     const svc = getWikipediaService();
+    const resolved = await resolveTitleUrl(
+      svc,
+      {
+        title: input.title,
+        language: input.language,
+        supportsVariant: false,
+        supportsRevisionId: false,
+      },
+      ctx,
+    );
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_title') {
+        throw ctx.fail('invalid_title', resolved.message, resolved.data);
+      }
+      throw ctx.fail('invalid_language', resolved.message, resolved.data);
+    }
+    const { title, language, oldidIgnored } = resolved;
 
     if (isMalformedLanguage(language)) {
       throw ctx.fail(
@@ -224,7 +248,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       );
     }
 
-    if (isBlankTitle(input.title)) {
+    if (isBlankTitle(title)) {
       throw ctx.fail(
         'not_found',
         'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
@@ -236,11 +260,11 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       );
     }
 
-    if (isInvalidTitle(input.title)) {
+    if (isInvalidTitle(title)) {
       throw ctx.fail(
         'invalid_title',
-        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
-        { title: input.title },
+        `Article title "${title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title },
       );
     }
 
@@ -258,7 +282,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       decodeRevisionsCursor(
         cursor,
         {
-          title: input.title,
+          title,
           language,
           direction,
           start: range.start,
@@ -277,7 +301,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     }
 
     ctx.log.info('Fetching revisions', {
-      title: input.title,
+      title,
       language,
       direction,
       start: range.start,
@@ -290,7 +314,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     try {
       result = await svc.getRevisions(
         {
-          title: input.title,
+          title,
           language,
           start: input.start,
           end: input.end,
@@ -303,7 +327,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
-          title: input.title,
+          title,
           language,
           recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
         });
@@ -313,7 +337,8 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
 
     // `notice` is last-wins, so combine all applicable notices into one call.
     const notices: string[] = [];
-    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
+    if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
+    if (oldidIgnored) notices.push(OLDID_REVISIONS_NOTICE);
     if (result.requestedLimit > result.appliedLimit) {
       notices.push(
         `Requested limit ${result.requestedLimit} was clamped to ${result.appliedLimit} revisions per page.`,
@@ -396,6 +421,9 @@ function formatRevisions(result: RevisionsOutput): string {
       }
       if (rev.comment_hidden) {
         lines.push('  comment_hidden: true');
+      }
+      if (rev.tags?.length) {
+        lines.push(`  Tags: ${rev.tags.map(escapeMarkdown).join(', ')}`);
       }
     }
   }

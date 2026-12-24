@@ -11,18 +11,15 @@ import {
   quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
-import {
-  parseRevisionId,
-  revisionIdInputField,
-  revisionUrlOutput,
-} from '@/mcp-server/tools/utils/revision-id.js';
+import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { revisionIdInputField, revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
   variantInput,
   variantOutput,
 } from '@/mcp-server/tools/utils/script-variant.js';
+import { resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
 import {
   getWikipediaService,
   isBlankTitle,
@@ -37,6 +34,42 @@ import {
 
 const NO_REFERENCES_NOTICE =
   'This article has no footnotes. A bibliography, further-reading, or external-links section is not a footnote list: find it with wikipedia_get_sections and read it with wikipedia_get_article.';
+
+const ReferenceParentSchema = z
+  .object({
+    id: z
+      .string()
+      .optional()
+      .describe(
+        'Anchor id of the parent footnote when the parent itself is cited directly. Absent when the parent is cited only through sub-references.',
+      ),
+    label: z
+      .string()
+      .optional()
+      .describe(
+        'In-text marker of the parent footnote without brackets (e.g. "31"). Absent when no marker in the article links directly to the parent.',
+      ),
+    text: z
+      .string()
+      .describe(
+        'Parent citation text as plain text. Markers of other footnotes inside it are kept as [label].',
+      ),
+    urls: z
+      .array(z.string())
+      .optional()
+      .describe('Every external link in the parent citation, verbatim, archive copies included.'),
+    dois: z
+      .array(z.string())
+      .optional()
+      .describe('DOIs from doi.org links in the parent citation, percent-decoded.'),
+    work_ids: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'CITEREF anchors the parent citation links to. The full citations they name are in works on the same page.',
+      ),
+  })
+  .describe('Enclosing parent citation of a sub-reference.');
 
 const ReferenceSchema = z
   .object({
@@ -69,6 +102,9 @@ const ReferenceSchema = z
       .describe(
         'CITEREF anchors a short citation links to. The citations they name are in works on the same page.',
       ),
+    parent: ReferenceParentSchema.optional().describe(
+      'Enclosing parent citation when this entry is a Cite sub-reference (e.g. marker "31.1" or "a.1"). Absent for ordinary footnotes.',
+    ),
   })
   .describe('One footnote.');
 
@@ -121,7 +157,7 @@ const OutputSchema = z.object({
   works: z
     .array(WorkSchema)
     .describe(
-      'Full citations the work_ids on this page resolve to, each once. A work_id with no matching anchor in the article has no entry.',
+      'Full citations the work_ids (including parent.work_ids) on this page resolve to, each once. A work_id with no matching anchor in the article has no entry.',
     ),
   next_cursor: z
     .string()
@@ -137,13 +173,13 @@ type ReferencesOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetReferences = tool('wikipedia_get_references', {
   title: 'Get Wikipedia References',
   description:
-    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision\'s footnotes. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. Cite the reported revision_id with revision_url when available.',
+    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision\'s footnotes. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. Sub-references (e.g. marker "31.1" or "a.1") appear in document order as their own entries carrying parent with the enclosing source\'s text, links, DOIs, work_ids, and (when cited directly) id and label. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they (and any parent.work_ids) name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. Cite the reported revision_id with revision_url when available.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
       .string()
       .describe(
-        'Article title (e.g. "Seine"). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
+        'Article title (e.g. "Seine") or a Wikipedia article URL (/wiki/<title>, /<variant>/<title>, or /w/index.php?title=<title>). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
     cursor: z
       .string()
@@ -160,7 +196,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
         `Footnotes per page (default ${PAGE_DEFAULT_LIMIT}). Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
     revision_id: revisionIdInputField,
-    language: languageInput,
+    language: readLanguageInput,
     variant: variantInput,
   }),
   output: OutputSchema,
@@ -192,20 +228,20 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
     {
       reason: 'invalid_title',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, is an interwiki link such as "wikt:cat", or is a malformed or unsupported Wikipedia URL (non-edition/non-Wikipedia host, userinfo, non-default port, missing title, or Special:Permalink).',
       recovery:
         'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
     },
     {
       reason: 'invalid_language',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      when: 'The language is not a valid BCP 47 code, names a Wikipedia edition that does not exist, or conflicts with the edition in a Wikipedia article URL.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
     {
       reason: 'invalid_variant',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      when: 'The variant is not one the language edition converts to, the edition has no script variants, or variant conflicts with a variant-path Wikipedia URL.',
       recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
     },
     {
@@ -227,7 +263,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
     {
       reason: 'invalid_revision_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The revision_id is not a positive safe integer.',
+      when: 'The revision_id or URL ?oldid= parameter is not a positive safe integer, or revision_id conflicts with ?oldid= in the URL.',
       recovery:
         'Pass a positive integer revision_id from wikipedia_get_revisions or a prior read, or omit revision_id for the current revision.',
       thrownBy: 'service',
@@ -243,16 +279,30 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
   ],
 
   async handler(input, ctx) {
-    const { language } = input;
     const svc = getWikipediaService();
-    const revisionId = parseRevisionId(input.revision_id);
-    const continuation = referencesContinuation(
-      input.title,
-      language,
-      input.cursor,
+    const resolved = await resolveTitleUrl(
+      svc,
+      {
+        title: input.title,
+        language: input.language,
+        supportsVariant: true,
+        variant: input.variant,
+        supportsRevisionId: true,
+        revisionId: input.revision_id,
+      },
       ctx,
-      revisionId,
     );
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_title') {
+        throw ctx.fail('invalid_title', resolved.message, resolved.data);
+      }
+      if (resolved.reason === 'invalid_language') {
+        throw ctx.fail('invalid_language', resolved.message, resolved.data);
+      }
+      throw ctx.fail('invalid_variant', resolved.message, resolved.data);
+    }
+    const { title, language, urlVariant, revisionId } = resolved;
+    const continuation = referencesContinuation(title, language, input.cursor, ctx, revisionId);
 
     if (isMalformedLanguage(language)) {
       throw ctx.fail(
@@ -265,7 +315,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       const failure = await unknownEditionFailure(svc, language, ctx);
       throw ctx.fail('invalid_language', failure.message, failure.data);
     }
-    if (isBlankTitle(input.title)) {
+    if (isBlankTitle(title)) {
       throw ctx.fail(
         'not_found',
         'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
@@ -276,20 +326,23 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
         },
       );
     }
-    if (isInvalidTitle(input.title)) {
+    if (isInvalidTitle(title)) {
       throw ctx.fail(
         'invalid_title',
-        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
-        { title: input.title },
+        `Article title "${title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title },
       );
     }
     // A cursor carries no variant: each page converts by its own call's.
-    const check = await checkVariant(svc, language, input.variant, ctx);
-    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
-    const { variant } = check;
+    let variant = urlVariant;
+    if (!variant) {
+      const check = await checkVariant(svc, language, input.variant, ctx);
+      if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+      variant = check.variant;
+    }
 
     ctx.log.info('Fetching references', {
-      title: input.title,
+      title,
       language,
       variant,
       offset: continuation?.offset ?? 0,
@@ -297,18 +350,11 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
     });
     let result: Awaited<ReturnType<typeof svc.getReferences>>;
     try {
-      result = await svc.getReferences(
-        input.title,
-        language,
-        ctx,
-        continuation,
-        variant,
-        revisionId,
-      );
+      result = await svc.getReferences(title, language, ctx, continuation, variant, revisionId);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
-          title: input.title,
+          title,
           language,
           recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
         });
@@ -320,12 +366,14 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
     const limit = Math.min(input.limit, PAGE_MAX_LIMIT);
     const total = result.references.length;
     const references = result.references.slice(offset, offset + limit);
-    const workIds = new Set(references.flatMap((entry) => entry.work_ids ?? []));
+    const workIds = new Set(
+      references.flatMap((entry) => [...(entry.work_ids ?? []), ...(entry.parent?.work_ids ?? [])]),
+    );
     const next = offset + references.length;
 
     // `notice` is last-wins, so every condition that has something to say contributes a segment.
     const notices: string[] = [];
-    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
+    if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
     if (input.limit > limit)
       notices.push(`Requested limit ${input.limit} was clamped to ${limit} footnotes per page.`);
     if (total === 0) notices.push(NO_REFERENCES_NOTICE);
@@ -353,7 +401,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       references,
       works: [...workIds].flatMap((id) => result.works.get(id) ?? []),
       ...(next < total && {
-        next_cursor: referencesCursor(input.title, language, result, next, limit, continuation),
+        next_cursor: referencesCursor(title, language, result, next, limit, continuation),
       }),
       ...(variant && { variant }),
     };
@@ -362,6 +410,29 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
   // Upstream text is escaped on the way into the markdown; structuredContent keeps it raw.
   format: (result) => [{ type: 'text', text: formatReferences(result) }],
 });
+
+/** Indented body lines for a footnote, parent citation, or work. */
+function citationBody(
+  text: string,
+  urls: readonly string[] = [],
+  dois: readonly string[] = [],
+  workIds: readonly string[] = [],
+  fieldPrefix = '',
+): string[] {
+  const lines: string[] = [];
+  if (text) {
+    lines.push(
+      escapeMarkdownOutsideBlocks(text)
+        .split('\n')
+        .map((line) => (line ? `  ${line}` : line))
+        .join('\n'),
+    );
+  }
+  for (const url of urls) lines.push(`  ${fieldPrefix}URL: ${urlLink(url)}`);
+  for (const doi of dois) lines.push(`  ${escapeMarkdown(`${fieldPrefix}DOI: ${doi}`)}`);
+  for (const id of workIds) lines.push(`  ${escapeMarkdown(`${fieldPrefix}Work: ${id}`)}`);
+  return lines;
+}
 
 /**
  * A footnote or work as a list item: heading line, indented text, then one line per link or id. Each
@@ -373,19 +444,16 @@ function citationItem(
   urls: readonly string[] = [],
   dois: readonly string[] = [],
   workIds: readonly string[] = [],
+  parent?: ReferencesOutput['references'][number]['parent'],
 ): string[] {
-  const lines = [`- ${escapeMarkdown(heading)}`];
-  if (text) {
-    lines.push(
-      escapeMarkdownOutsideBlocks(text)
-        .split('\n')
-        .map((line) => (line ? `  ${line}` : line))
-        .join('\n'),
-    );
+  const lines = [`- ${escapeMarkdown(heading)}`, ...citationBody(text, urls, dois, workIds)];
+  if (parent) {
+    const parentHeader = [parent.label === undefined ? '' : `[${parent.label}]`, parent.id ?? '']
+      .filter(Boolean)
+      .join(' ');
+    lines.push(`  ${escapeMarkdown(parentHeader ? `Parent: ${parentHeader}` : 'Parent:')}`);
+    lines.push(...citationBody(parent.text, parent.urls, parent.dois, parent.work_ids, 'Parent '));
   }
-  for (const url of urls) lines.push(`  URL: ${urlLink(url)}`);
-  for (const doi of dois) lines.push(`  ${escapeMarkdown(`DOI: ${doi}`)}`);
-  for (const id of workIds) lines.push(`  ${escapeMarkdown(`Work: ${id}`)}`);
   return lines;
 }
 
@@ -411,7 +479,9 @@ function formatReferences(result: ReferencesOutput): string {
     lines.push('', '## References');
     for (const entry of result.references) {
       const heading = `${entry.label === undefined ? '' : `[${entry.label}] `}${entry.id}${entry.group === undefined ? '' : ` (group: ${entry.group})`}`;
-      lines.push(...citationItem(heading, entry.text, entry.urls, entry.dois, entry.work_ids));
+      lines.push(
+        ...citationItem(heading, entry.text, entry.urls, entry.dois, entry.work_ids, entry.parent),
+      );
     }
   }
   if (result.works.length) {

@@ -12,7 +12,7 @@ import {
   quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
 import { revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
@@ -20,6 +20,7 @@ import {
   variantInput,
   variantOutput,
 } from '@/mcp-server/tools/utils/script-variant.js';
+import { OLDID_CURRENT_PAGE_NOTICE, resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
 import {
   getWikipediaService,
   isBlankTitle,
@@ -52,9 +53,9 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
     title: z
       .string()
       .describe(
-        'Article title (URL-decoded), e.g. "Python (programming language)". A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
+        'Article title (URL-decoded), e.g. "Python (programming language)", or a Wikipedia article URL (/wiki/<title>, /<variant>/<title>, or /w/index.php?title=<title>). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
-    language: languageInput,
+    language: readLanguageInput,
     variant: variantInput,
   }),
   output: z.object({
@@ -133,7 +134,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       .string()
       .optional()
       .describe(
-        'Near-match title resolution (naming requested and matched titles), guidance when the page has no summary extract, when the title redirects into a section (naming its section_index once the table of contents confirms it), or when the redirect could not be checked.',
+        "Near-match title resolution (naming requested and matched titles), guidance when the page has no summary extract, when the title redirects into a section (naming its section_index once the table of contents confirms it), when the redirect could not be checked, or when a URL's oldid parameter was ignored (this tool reads the current page).",
       ),
   },
   enrichmentTrailer: {
@@ -152,27 +153,47 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
     {
       reason: 'invalid_title',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, is an interwiki link such as "wikt:cat", or is a malformed or unsupported Wikipedia URL (non-edition/non-Wikipedia host, userinfo, non-default port, missing title, or Special:Permalink).',
       recovery:
         'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
     },
     {
       reason: 'invalid_language',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      when: 'The language is not a valid BCP 47 code, names a Wikipedia edition that does not exist, or conflicts with the edition in a Wikipedia article URL.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
     {
       reason: 'invalid_variant',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      when: 'The variant is not one the language edition converts to, the edition has no script variants, or variant conflicts with a variant-path Wikipedia URL.',
       recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
     },
   ],
 
   async handler(input, ctx) {
-    const { language } = input;
     const svc = getWikipediaService();
+    const resolved = await resolveTitleUrl(
+      svc,
+      {
+        title: input.title,
+        language: input.language,
+        supportsVariant: true,
+        variant: input.variant,
+        supportsRevisionId: false,
+      },
+      ctx,
+    );
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_title') {
+        throw ctx.fail('invalid_title', resolved.message, resolved.data);
+      }
+      if (resolved.reason === 'invalid_language') {
+        throw ctx.fail('invalid_language', resolved.message, resolved.data);
+      }
+      throw ctx.fail('invalid_variant', resolved.message, resolved.data);
+    }
+    const { title, language, urlVariant, oldidIgnored } = resolved;
 
     if (isMalformedLanguage(language)) {
       throw ctx.fail(
@@ -191,7 +212,7 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
 
     // Reject a blank/whitespace-only title before any fetch — otherwise the REST endpoint returns a
     // 403 whose raw error carries the fetch URL, bypassing this tool's typed contract.
-    if (isBlankTitle(input.title)) {
+    if (isBlankTitle(title)) {
       throw ctx.fail(
         'not_found',
         'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
@@ -205,28 +226,31 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
 
     // Reject a title MediaWiki cannot name a page with, before any fetch — the REST endpoint
     // otherwise answers 403 or retries a 500 four times, both leaking the fetch URL.
-    if (isInvalidTitle(input.title)) {
+    if (isInvalidTitle(title)) {
       throw ctx.fail(
         'invalid_title',
-        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
-        { title: input.title },
+        `Article title "${title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title },
       );
     }
 
     // Every gate before the read has passed; an unchecked code would read as applied upstream.
-    const check = await checkVariant(svc, language, input.variant, ctx);
-    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
-    const { variant } = check;
+    let variant = urlVariant;
+    if (!variant) {
+      const check = await checkVariant(svc, language, input.variant, ctx);
+      if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+      variant = check.variant;
+    }
 
-    ctx.log.info('Fetching summary', { title: input.title, language, variant });
+    ctx.log.info('Fetching summary', { title, language, variant });
 
     let result: Awaited<ReturnType<typeof svc.getSummary>>;
     try {
-      result = await svc.getSummary(input.title, language, ctx, variant);
+      result = await svc.getSummary(title, language, ctx, variant);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
-          title: input.title,
+          title,
           language,
           recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
         });
@@ -236,7 +260,8 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
 
     // `notice` is last-wins, so every condition that has something to say contributes a segment.
     const notices: string[] = [];
-    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
+    if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
+    if (oldidIgnored) notices.push(OLDID_CURRENT_PAGE_NOTICE);
     if (!result.extract) notices.push(NO_EXTRACT_NOTICE);
     const redirect = result.redirect.kind === 'followed' ? result.redirect.info : undefined;
     if (result.redirect.kind === 'unchecked') notices.push(REDIRECT_UNCHECKED_NOTICE);

@@ -347,6 +347,7 @@ function installWikiMock(options: {
               redirects: res.redirects,
               text:
                 res.page.html ??
+                res.page.extract ??
                 '<p>Lead text.<sup class="reference"><a href="#cite_note-1">[1]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="reference-text">Source 1.</span></li></ol>',
               tocdata: {
                 sections: res.page.toc ?? [
@@ -360,6 +361,33 @@ function installWikiMock(options: {
         }
 
         if (p.get('action') === 'query') {
+          if (p.has('revids')) {
+            const revNum = Number(p.get('revids'));
+            const found = Object.entries(options.pages).find(
+              ([, entry]) => (entry.revid ?? 1001) === revNum,
+            );
+            if (!found) {
+              return Response.json({
+                batchcomplete: true,
+                query: { badrevids: { [String(revNum)]: { revid: revNum } } },
+              });
+            }
+            const [target, page] = found;
+            return Response.json({
+              batchcomplete: true,
+              query: {
+                pages: [
+                  {
+                    pageid: page.pageid,
+                    ns: 0,
+                    title: target,
+                    fullurl: `${url.origin}/wiki/${encodeURIComponent(target.replaceAll(' ', '_'))}`,
+                    revisions: [{ revid: revNum, timestamp: '2026-10-01T00:00:00Z' }],
+                  },
+                ],
+              },
+            });
+          }
           const titlesParam = p.get('titles') ?? '';
           const res = resolveExact(titlesParam, p.get('redirects') === 'true');
           const normalizedArr =
@@ -566,7 +594,7 @@ describe('near-match title resolution (#118) — all 7 title-taking tools', () =
       name: 'wikipedia_get_article (full)',
       run: () => runToolContract(wikipediaGetArticle, { title: 'great seattle fire' }),
       titleKey: 'title',
-      expectedCalls: 3, // query miss + nearmatch + query hit
+      expectedCalls: 4, // parse miss + nearmatch + parse hit + revids metadata
     },
     {
       name: 'wikipedia_get_article (section_index: 0)',
@@ -654,7 +682,7 @@ describe('near-match title resolution (#118) — all 7 title-taking tools', () =
       run: () => runToolContract(wikipediaGetArticle, { title: 'THE GREAT GATSBY' }),
       hasRedirectField: true,
       titleKey: 'title',
-      expectedCalls: 3,
+      expectedCalls: 4, // parse miss + nearmatch + parse hit + revids metadata
     },
     {
       name: 'wikipedia_get_sections',
@@ -1134,7 +1162,7 @@ describe('guards, degradation, cancellation, and edge compositions (#118)', () =
     expect(http.calls.filter(({ request }) => isNearMatch(request))).toHaveLength(1);
   });
 
-  it('composes #118 spelling-match notice with #119 empty-sections and #120 full_text: true on wikipedia_get_article', async () => {
+  it('composes #118 spelling-match notice with #120 full_text: true on wikipedia_get_article without emitting #119 empty-section notice', async () => {
     const bigBody = 'Seattle burned through Pioneer Square. '.repeat(2_500);
     installWikiMock({
       pages: {
@@ -1157,7 +1185,7 @@ describe('guards, degradation, cancellation, and edge compositions (#118)', () =
     expect(out.truncated).toBe(false);
     expect(out.notice).toContain('great seattle fire');
     expect(out.notice).toContain('Great Seattle Fire');
-    expect(out.notice).toContain('2 sections have no text in a full read');
+    expect(out.notice).not.toContain('no text in a full read');
     expect(contentText(res)).toContain(quotedNotice(out.notice));
   });
 

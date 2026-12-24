@@ -442,6 +442,7 @@ export type ActionRevisionItemRaw = {
   commenthidden?: boolean;
   size?: number;
   minor?: boolean;
+  tags?: readonly string[];
 };
 
 /**
@@ -484,6 +485,7 @@ export type RevisionEntry = {
   comment_hidden?: boolean;
   size?: number;
   minor: boolean;
+  tags?: string[];
 };
 
 /** Parameters accepted by {@link WikipediaService.getRevisions}. */

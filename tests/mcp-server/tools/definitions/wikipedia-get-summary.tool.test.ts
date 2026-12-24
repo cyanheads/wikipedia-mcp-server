@@ -1626,3 +1626,132 @@ describe('wikipedia_get_summary — titles that name no page through the real se
     },
   );
 });
+
+describe('wikipedia_get_summary — article URL inputs (#131)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockWikipediaService();
+  });
+
+  const text = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('');
+
+  it.each(['Wikipedia.org', 'AC/DC', 'C++', 'en.wikipedia.org'])(
+    'preserves plain title %s untouched without URL parsing',
+    async (plainTitle) => {
+      const getSummaryFn = vi.fn().mockResolvedValue({
+        ...mockSummary,
+        title: plainTitle,
+        extract: `Summary for ${plainTitle}.`,
+      });
+      mockWikipediaService({ getSummary: getSummaryFn });
+
+      const result = await runToolContract(wikipediaGetSummary, { title: plainTitle });
+      expect(result.isError).toBeFalsy();
+      expect(getSummaryFn).toHaveBeenCalledWith(plainTitle, 'en', expect.anything(), undefined);
+      expect(result.structuredContent).toMatchObject({ title: plainTitle, language: 'en' });
+    },
+  );
+
+  it('resolves a Wikipedia article URL into title and edition, and supports variant paths', async () => {
+    const getSummaryFn = vi.fn().mockResolvedValue({
+      ...mockSummary,
+      title: 'Traités de Westphalie',
+      extract: 'Les traités de Westphalie...',
+    });
+    mockWikipediaService({ getSummary: getSummaryFn });
+
+    const frRes = await runToolContract(wikipediaGetSummary, {
+      title: 'https://fr.wikipedia.org/wiki/Trait%C3%A9s_de_Westphalie#Contexte',
+    });
+    expect(frRes.isError).toBeFalsy();
+    expect(getSummaryFn).toHaveBeenCalledWith(
+      'Traités de Westphalie',
+      'fr',
+      expect.anything(),
+      undefined,
+    );
+    expect(frRes.structuredContent).toMatchObject({
+      title: 'Traités de Westphalie',
+      language: 'fr',
+    });
+    expect(text(frRes)).toContain('Traités de Westphalie');
+  });
+
+  it('ignores ?oldid= on summary URLs and merges the oldid notice with existing notices', async () => {
+    const getSummaryFn = vi.fn().mockResolvedValue({
+      ...mockSummary,
+      title: 'Seattle',
+      extract: '',
+    });
+    mockWikipediaService({ getSummary: getSummaryFn });
+
+    const res = await runToolContract(wikipediaGetSummary, {
+      title: 'https://en.wikipedia.org/w/index.php?title=Seattle&oldid=1392448055',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(getSummaryFn).toHaveBeenCalledWith('Seattle', 'en', expect.anything(), undefined);
+    expect(res.structuredContent).toMatchObject({
+      title: 'Seattle',
+      language: 'en',
+      notice: expect.stringContaining('oldid'),
+    });
+    const notice = (res.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('wikipedia_get_article');
+    expect(notice).toContain('wikipedia_get_sections');
+    expect(notice).toContain('wikipedia_get_references');
+    expect(notice).toContain('no summary extract');
+    expect(text(res)).toContain('oldid');
+  });
+
+  it('rejects explicit language: "en" conflicting with a non-en URL as invalid_language', async () => {
+    const getSummaryFn = vi.fn().mockResolvedValue(mockSummary);
+    mockWikipediaService({ getSummary: getSummaryFn });
+
+    const res = await runToolContract(wikipediaGetSummary, {
+      title: 'https://fr.wikipedia.org/wiki/Paris',
+      language: 'en',
+    });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringMatching(/en[\s\S]*fr|fr[\s\S]*en/),
+        data: { reason: 'invalid_language' },
+      },
+    });
+    expect(getSummaryFn).not.toHaveBeenCalled();
+  });
+
+  it('rejects conflicting variant on a variant-path URL as invalid_variant', async () => {
+    const getSummaryFn = vi.fn().mockResolvedValue(mockSummary);
+    mockWikipediaService({
+      getSummary: getSummaryFn,
+      isUnknownEdition: async (code: string) => code !== 'zh',
+      resolveVariant: async (_lang: string, variant?: string) =>
+        variant && ZH_VARIANTS.includes(variant.toLowerCase() as (typeof ZH_VARIANTS)[number])
+          ? { ok: true, variant: variant.toLowerCase() }
+          : { ok: false, variants: [...ZH_VARIANTS] },
+    });
+
+    const okRes = await runToolContract(wikipediaGetSummary, {
+      title: 'https://zh.m.wikipedia.org/zh-cn/%E8%87%BA%E7%81%A3',
+    });
+    expect(okRes.isError).toBeFalsy();
+    expect(getSummaryFn).toHaveBeenCalledWith('臺灣', 'zh', expect.anything(), 'zh-cn');
+    expect(okRes.structuredContent).toMatchObject({ language: 'zh', variant: 'zh-cn' });
+
+    const conflict = await runToolContract(wikipediaGetSummary, {
+      title: 'https://zh.wikipedia.org/zh-cn/%E8%87%BA%E7%81%A3',
+      variant: 'zh-tw',
+    });
+    expect(conflict.isError).toBe(true);
+    expect(conflict.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringMatching(/zh-tw[\s\S]*zh-cn|zh-cn[\s\S]*zh-tw/),
+        data: { reason: 'invalid_variant' },
+      },
+    });
+  });
+});

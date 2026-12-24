@@ -1077,3 +1077,49 @@ describe('wikipediaGetLanguages — titles that name no page through the real se
     },
   );
 });
+
+describe('wikipediaGetLanguages — article URL inputs (#131)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockWikipediaService();
+  });
+
+  const text = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.map((block) => block.text ?? '').join('');
+
+  it('resolves article URLs, ignores variant paths, emits the current-page oldid notice, and rejects conflicts', async () => {
+    const getLanguagesFn = vi.fn().mockResolvedValue({
+      title: 'Seattle',
+      languages: [
+        {
+          languageCode: 'fr',
+          editionCode: 'fr',
+          title: 'Seattle',
+          url: 'https://fr.wikipedia.org/wiki/Seattle',
+        },
+      ],
+    });
+    mockWikipediaService({ getLanguages: getLanguagesFn });
+
+    const res = await runToolContract(wikipediaGetLanguages, {
+      title: 'https://de.wikipedia.org/w/index.php?title=Seattle&oldid=1392448055',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(getLanguagesFn).toHaveBeenCalledWith('Seattle', 'de', expect.anything());
+    expect(res.structuredContent).toMatchObject({
+      source_title: 'Seattle',
+      source_language: 'de',
+      notice: expect.stringMatching(/oldid[\s\S]*wikipedia_get_article/i),
+    });
+    expect(text(res)).toContain('oldid');
+
+    const conflict = await runToolContract(wikipediaGetLanguages, {
+      title: 'https://fr.wikipedia.org/wiki/Paris',
+      language: 'en',
+    });
+    expect(conflict.isError).toBe(true);
+    expect(conflict.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_language' } },
+    });
+  });
+});

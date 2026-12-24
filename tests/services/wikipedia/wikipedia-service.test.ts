@@ -948,18 +948,49 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
           },
         });
       }
+      case 'parse text|revid|tocdata|properties':
+        return Response.json({
+          parse:
+            page === NO_TOC_TITLE
+              ? {
+                  title: NO_TOC_TITLE,
+                  pageid: 7,
+                  revid: TAIWAN_REVISION,
+                  text: pick(EXTRACT_STORED, EXTRACT_ZH_CN),
+                  tocdata: { sections: [] },
+                  properties: {},
+                }
+              : {
+                  title: '臺灣',
+                  pageid: 690,
+                  revid: TAIWAN_REVISION,
+                  redirects: TAIWAN_REDIRECTS,
+                  text: pick(EXTRACT_STORED, EXTRACT_ZH_CN),
+                  tocdata: pick(TOC_STORED, TOC_ZH_CN).tocdata,
+                  properties: {},
+                },
+        });
+      case 'query revisions|info':
+        return Response.json({
+          batchcomplete: true,
+          query: {
+            pages: [
+              {
+                pageid: 690,
+                ns: 0,
+                title: '臺灣',
+                fullurl: articleUrl(ZH_ORIGIN, '臺灣'),
+                revisions: [{ revid: TAIWAN_REVISION, timestamp: '2026-11-21T16:39:28Z' }],
+              },
+            ],
+          },
+        });
       case 'query extracts':
         return Response.json(
           extractsOf(
             '臺灣',
             `<p>${pick(REST_STORED.extract, REST_ZH_CN.extract)}</p><p>第二段。</p>`,
           ),
-        );
-      case 'query extracts|info|revisions|pageprops':
-        return Response.json(
-          page === NO_TOC_TITLE
-            ? extractsOf(NO_TOC_TITLE, pick(EXTRACT_STORED, EXTRACT_ZH_CN))
-            : extractsOf('臺灣', pick(EXTRACT_STORED, EXTRACT_ZH_CN)),
         );
       case 'query pageprops':
         return Response.json({ query: { pages: [{ pageid: 690, ns: 0, title: '臺灣' }] } });
@@ -986,17 +1017,24 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     ppprop: 'disambiguation',
     redirects: 'true',
   };
-  const fullRead = (titles: string) => ({
+  const fullRead = (page: string) => ({
+    ...ACTION,
+    action: 'parse',
+    page,
+    prop: 'text|revid|tocdata|properties',
+    redirects: 'true',
+    disableeditsection: 'true',
+    disabletoc: 'true',
+    disablelimitreport: 'true',
+  });
+  const REV_META_LOOKUP = {
     ...ACTION,
     action: 'query',
-    converttitles: 'true',
-    titles,
-    prop: 'extracts|info|revisions|pageprops',
-    inprop: 'url',
+    revids: String(TAIWAN_REVISION),
+    prop: 'revisions|info',
     rvprop: 'ids|timestamp',
-    ppprop: 'disambiguation',
-    redirects: 'true',
-  });
+    inprop: 'url',
+  };
   const sectionsRead = (page: string) => ({
     ...ACTION,
     action: 'parse',
@@ -1062,7 +1100,10 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     {
       path: 'full read',
       read: (svc, ctx, variant) => svc.getArticleFull('台灣', 'zh', ctx, variant),
-      requests: [{ request: fullRead('台灣'), converts: true }],
+      requests: [
+        { request: fullRead('台灣'), converts: true },
+        { request: REV_META_LOOKUP, converts: false },
+      ],
     },
     {
       path: 'section read',
@@ -1770,7 +1811,11 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       expect(converted.content).toContain('西隔台湾海峡与亚洲大陆相望');
       expect(converted.content).toContain('== 名称由来 ==');
       expect(converted.content).toContain('=== 别称 ===');
-      expect({ ...converted, content: '' }).toEqual({ ...stored, content: '' });
+      expect({ ...converted, content: '', toc: undefined }).toEqual({
+        ...stored,
+        content: '',
+        toc: undefined,
+      });
       expect(converted).toMatchObject({ title: '臺灣', url: TAIWAN_URL, revisionId: '95743377' });
     });
 
@@ -1781,7 +1826,11 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       expect(stored.content).toContain('关于國際社會以「臺灣」代稱的國家政權，请见「中華民國」');
       expect(converted.content).toContain('关于国际社会以“台湾”代称的国家政权，请见“中华民国”');
       expect(converted.content).toContain('西隔台湾海峡与亚洲大陆相望');
-      expect({ ...converted, content: '' }).toEqual({ ...stored, content: '' });
+      expect({ ...converted, content: '', toc: undefined }).toEqual({
+        ...stored,
+        content: '',
+        toc: undefined,
+      });
       expect(converted).toMatchObject({
         title: '臺灣',
         sectionTitle: LEAD_SECTION_TITLE,
@@ -2398,21 +2447,24 @@ describe('WikipediaService — redirect resolution (issue #19)', () => {
     const ctx = createMockContext();
 
     const spy = vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: {
+      parse: {
         redirects: [{ from: 'NYC', to: 'New York City' }],
-        pages: {
-          '645042': {
-            pageid: 645042,
-            title: 'New York City',
-            extract: 'New York City is the most populous city in the United States.',
-          },
-        },
+        pageid: 645042,
+        title: 'New York City',
+        text: '<p>New York City is the most populous city in the United States.</p>',
+        tocdata: { sections: [] },
+        properties: {},
       },
     });
 
     const result = await svc.getArticleFull('NYC', 'en', ctx);
     // The alias resolves to the target article rather than an empty redirect stub.
-    expect(spy).toHaveBeenCalledWith('en', expect.objectContaining({ redirects: 'true' }), ctx);
+    expect(spy).toHaveBeenCalledWith(
+      'en',
+      expect.objectContaining({ action: 'parse', page: 'NYC', redirects: 'true' }),
+      ctx,
+      { timeoutMs: 25_000 },
+    );
     expect(result.title).toBe('New York City');
     expect(result.pageid).toBe(645042);
     expect(result.content).toContain('New York City');
@@ -2675,46 +2727,38 @@ describe('WikipediaService.getArticleFull — not_found handling', () => {
     initService();
   });
 
-  it('throws NotFound when pages object is absent', async () => {
+  it('throws NotFound when parse object is absent', async () => {
     const svc = getWikipediaService();
     const ctx = createMockContext();
 
-    vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: {},
-    });
+    vi.spyOn(svc, 'actionGet').mockResolvedValue({});
 
     await expect(svc.getArticleFull('Nonexistent', 'en', ctx)).rejects.toMatchObject({
       message: expect.stringContaining('No Wikipedia article found'),
     });
   });
 
-  it('throws NotFound when page has missing flag', async () => {
+  it('throws NotFound on missingtitle when near-match finds nothing', async () => {
     const svc = getWikipediaService();
     const ctx = createMockContext();
 
-    vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: {
-        pages: {
-          '-1': { title: 'Nonexistent', missing: '' },
-        },
-      },
-    });
+    vi.spyOn(svc, 'actionGet')
+      .mockResolvedValueOnce({
+        error: { code: 'missingtitle', info: "The page you specified doesn't exist." },
+      })
+      .mockResolvedValueOnce({ batchcomplete: true, query: { search: [] } });
 
     await expect(svc.getArticleFull('Nonexistent', 'en', ctx)).rejects.toMatchObject({
       message: expect.stringContaining('No Wikipedia article found'),
     });
   });
 
-  it('throws NotFound when extract is empty string', async () => {
+  it('throws NotFound when parsed text is empty string', async () => {
     const svc = getWikipediaService();
     const ctx = createMockContext();
 
     vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: {
-        pages: {
-          '1': { pageid: 1, title: 'Stub', extract: '' },
-        },
-      },
+      parse: { pageid: 1, title: 'Stub', text: '' },
     });
 
     await expect(svc.getArticleFull('Stub', 'en', ctx)).rejects.toMatchObject({
@@ -2722,19 +2766,15 @@ describe('WikipediaService.getArticleFull — not_found handling', () => {
     });
   });
 
-  it('returns content when extract is present', async () => {
+  it('returns content when parsed text is present', async () => {
     const svc = getWikipediaService();
     const ctx = createMockContext();
 
     vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: {
-        pages: {
-          '23862': {
-            pageid: 23862,
-            title: 'Python (programming language)',
-            extract: 'Python is a programming language.',
-          },
-        },
+      parse: {
+        pageid: 23862,
+        title: 'Python (programming language)',
+        text: '<p>Python is a programming language.</p>',
       },
     });
 
@@ -2744,18 +2784,13 @@ describe('WikipediaService.getArticleFull — not_found handling', () => {
     expect(result.pageid).toBe(23862);
   });
 
-  it('reads the formatversion=2 pages array, the shape upstream actually sends (characterization)', async () => {
+  it('reads the formatversion=2 parse text string, the shape upstream actually sends (characterization)', async () => {
     const svc = getWikipediaService();
     vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: {
-        pages: [
-          {
-            pageid: 41545,
-            ns: 0,
-            title: 'Avogadro constant',
-            extract: 'The Avogadro constant is a ratio.',
-          },
-        ],
+      parse: {
+        pageid: 41545,
+        title: 'Avogadro constant',
+        text: '<p>The Avogadro constant is a ratio.</p>',
       },
     });
 
@@ -3138,16 +3173,11 @@ describe('WikipediaService.getSections — tocdata line is rendered HTML (issue 
         parse: { title: 'Stubby', pageid: 42, tocdata: { sections: [] } },
       })
       .mockResolvedValueOnce({
-        query: {
-          pages: {
-            '42': {
-              pageid: 42,
-              title: 'Stubby',
-              // HTML mode, as the full read requests it: headings arrive as heading elements.
-              extract:
-                '<p>Lead text.\n</p>\n<h2><span id="First">First</span></h2>\n<p>Body.\n</p>\n<h3><span id="Nested">Nested</span></h3>\n<p>More.\n</p>',
-            },
-          },
+        parse: {
+          pageid: 42,
+          title: 'Stubby',
+          // Parser HTML: headings arrive as heading elements.
+          text: '<p>Lead text.\n</p>\n<h2><span id="First">First</span></h2>\n<p>Body.\n</p>\n<h3><span id="Nested">Nested</span></h3>\n<p>More.\n</p>',
         },
       });
 
@@ -3476,7 +3506,8 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
   it('takes the flag and categories of a headingless page from the first parse in the fallback', async () => {
     const http = createFetchMock([
       {
-        match: actionIs('parse'),
+        match: (request) =>
+          new URL(request.url).searchParams.get('prop') === 'tocdata|categories|properties|revid',
         respond: Response.json({
           parse: {
             title: 'Libby Creek',
@@ -3491,17 +3522,16 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
         }),
       },
       {
-        match: actionIs('query'),
-        // The full read carries no page props here, so a flag can only come from the first parse.
+        match: (request) =>
+          new URL(request.url).searchParams.get('prop') === 'text|revid|tocdata|properties',
+        // The fallback full parse carries no properties here, so a flag can only come from the first parse.
         respond: Response.json({
-          query: {
-            pages: [
-              {
-                pageid: 4567,
-                title: 'Libby Creek',
-                extract: '<p>Libby Creek may refer to:</p><ul><li>Libby Creek (Wyoming)</li></ul>',
-              },
-            ],
+          parse: {
+            pageid: 4567,
+            title: 'Libby Creek',
+            text: '<p>Libby Creek may refer to:</p><ul><li>Libby Creek (Wyoming)</li></ul>',
+            tocdata: { sections: [] },
+            properties: {},
           },
         }),
       },
@@ -3516,32 +3546,29 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
       expect(result.sections).toEqual([]);
       expect(result.categories).toEqual(['Disambiguation pages']);
       expect(result.disambiguation).toBe(true);
-      expect(http.calls.map((call) => paramsOf(call).get('action'))).toEqual(['parse', 'query']);
+      expect(http.calls.map((call) => paramsOf(call).get('action'))).toEqual(['parse', 'parse']);
     } finally {
       http.restore();
     }
   });
 
-  it('flags the full read from page props riding its one query request', async () => {
+  it('flags the full read from properties riding its parse request', async () => {
     const cases = [
-      { pageprops: { disambiguation: '' }, expected: true },
-      { pageprops: undefined, expected: false },
+      { properties: { disambiguation: '' }, expected: true },
+      { properties: {}, expected: false },
     ];
-    for (const { pageprops, expected } of cases) {
+    for (const { properties, expected } of cases) {
       const http = createFetchMock([
         {
-          match: actionIs('query'),
+          match: actionIs('parse'),
           respond: Response.json({
-            query: {
+            parse: {
               redirects: [{ from: 'Alias', to: 'Mercury' }],
-              pages: [
-                {
-                  pageid: 19007,
-                  title: 'Mercury',
-                  extract: '<p>Mercury most commonly refers to:</p>',
-                  ...(pageprops && { pageprops }),
-                },
-              ],
+              pageid: 19007,
+              title: 'Mercury',
+              text: '<p>Mercury most commonly refers to:</p>',
+              tocdata: { sections: [] },
+              properties,
             },
           }),
         },
@@ -3557,8 +3584,7 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
         expect(result.content).toBe('Mercury most commonly refers to:');
         expect(http.calls).toHaveLength(1);
         const params = paramsOf(http.calls[0]!);
-        expect(params.get('prop')).toBe('extracts|info|revisions|pageprops');
-        expect(params.get('ppprop')).toBe('disambiguation');
+        expect(params.get('prop')).toBe('text|revid|tocdata|properties');
         expect(params.get('redirects')).toBe('true');
       } finally {
         http.restore();
@@ -4647,9 +4673,7 @@ describe('htmlSectionToPlainText — lists keep their markers and nesting (#81)'
     it('keeps the hierarchy of a full-article extract seven levels deep (Outline of geography)', async () => {
       initService();
       const svc = getWikipediaService();
-      vi.spyOn(svc, 'actionGet').mockResolvedValue(
-        nycFullReadResponse(listFixture('outline-of-geography-extract')),
-      );
+      stubNycFullRead(svc, listFixture('outline-of-geography-extract'));
       const { content } = await svc.getArticleFull(
         'Outline of geography',
         'en',
@@ -4664,9 +4688,7 @@ describe('htmlSectionToPlainText — lists keep their markers and nesting (#81)'
     it('numbers the same list on a full read (Twelve-step program)', async () => {
       initService();
       const svc = getWikipediaService();
-      vi.spyOn(svc, 'actionGet').mockResolvedValue(
-        nycFullReadResponse(listFixture('twelve-step-program-s3')),
-      );
+      stubNycFullRead(svc, listFixture('twelve-step-program-s3'));
       const { content } = await svc.getArticleFull(
         'Twelve-step program',
         'en',
@@ -4798,9 +4820,7 @@ describe('htmlSectionToPlainText — a source line break inside a paragraph is a
   it('runs a wrapped paragraph onto one line on a full read', async () => {
     initService();
     const svc = getWikipediaService();
-    vi.spyOn(svc, 'actionGet').mockResolvedValue(
-      nycFullReadResponse('<p>First line\nsecond line\r\n\tthird line.</p><p>Next.</p>'),
-    );
+    stubNycFullRead(svc, '<p>First line\nsecond line\r\n\tthird line.</p><p>Next.</p>');
     const { content } = await svc.getArticleFull('NYC', 'en', createMockContext());
     expect(content).toBe('First line second line third line.\n\nNext.');
   });
@@ -6451,19 +6471,13 @@ describe('WikipediaService — invalid page entries and titles (issue #42)', () 
     initService();
   });
 
-  it('getArticleFull refuses an invalid page entry instead of claiming the article exists', async () => {
+  it('getArticleFull refuses an invalidtitle parse error instead of claiming the article exists', async () => {
     const svc = getWikipediaService();
     const ctx = createMockContext();
-    // `action=query` answers an illegal title with `invalid: true` and no `missing` key.
     vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: {
-        pages: {
-          '-1': {
-            title: 'A<B',
-            invalid: true,
-            invalidreason: 'The requested page title contains invalid characters: "<".',
-          },
-        },
+      error: {
+        code: 'invalidtitle',
+        info: 'The requested page title contains invalid characters: "<".',
       },
     });
 
@@ -6639,6 +6653,7 @@ describe('WikipediaService — titles that name no page (issue #87)', () => {
 
   type Read = (svc: WikipediaService, title: string, language: string) => Promise<unknown>;
   const PARSE_READS: ReadonlyArray<{ read: string; run: Read }> = [
+    { read: 'getArticleFull', run: (svc, t, l) => svc.getArticleFull(t, l, createMockContext()) },
     { read: 'getSections', run: (svc, t, l) => svc.getSections(t, l, createMockContext()) },
     { read: 'getReferences', run: (svc, t, l) => svc.getReferences(t, l, createMockContext()) },
     {
@@ -6647,7 +6662,6 @@ describe('WikipediaService — titles that name no page (issue #87)', () => {
     },
   ];
   const QUERY_READS: ReadonlyArray<{ read: string; run: Read }> = [
-    { read: 'getArticleFull', run: (svc, t, l) => svc.getArticleFull(t, l, createMockContext()) },
     { read: 'getLanguages', run: (svc, t, l) => svc.getLanguages(t, l, createMockContext()) },
     { read: 'getSummary', run: (svc, t, l) => svc.getSummary(t, l, createMockContext()) },
   ];
@@ -6915,22 +6929,34 @@ describe('WikipediaService — titles that name no page (issue #87)', () => {
 
   it('still reads Star Wars: Episode IV – A New Hope in full as Star Wars (film) (characterization)', async () => {
     const svc = getWikipediaService();
-    vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      batchcomplete: true,
-      query: {
-        redirects: [{ from: 'Star Wars: Episode IV – A New Hope', to: 'Star Wars (film)' }],
-        pages: [
-          {
-            pageid: 52549,
-            ns: 0,
-            title: 'Star Wars (film)',
-            extract: STAR_WARS_REST.extract_html,
-            fullurl: 'https://en.wikipedia.org/wiki/Star_Wars_(film)',
-            revisions: [{ revid: 1384642098, timestamp: '2026-11-09T08:14:40Z' }],
+    vi.spyOn(svc, 'actionGet').mockImplementation(async (_lang, params) =>
+      params.action === 'parse'
+        ? {
+            parse: {
+              redirects: [{ from: 'Star Wars: Episode IV – A New Hope', to: 'Star Wars (film)' }],
+              pageid: 52549,
+              title: 'Star Wars (film)',
+              revid: 1384642098,
+              text: STAR_WARS_REST.extract_html,
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }
+        : {
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 52549,
+                  ns: 0,
+                  title: 'Star Wars (film)',
+                  fullurl: 'https://en.wikipedia.org/wiki/Star_Wars_(film)',
+                  revisions: [{ revid: 1384642098, timestamp: '2026-11-09T08:14:40Z' }],
+                },
+              ],
+            },
           },
-        ],
-      },
-    });
+    );
     const result = await svc.getArticleFull(
       'Star Wars: Episode IV – A New Hope',
       'en',
@@ -8054,66 +8080,93 @@ const HTML_EXTRACT_TEXT = [
   '- Second',
 ].join('\n');
 
-/** A full-read response for the alias `NYC`, carrying the redirect target's revision and URL. */
-function nycFullReadResponse(extract: string) {
+/** A full-read parse response for the alias `NYC`, carrying the redirect target's revision and TOC. */
+function nycFullReadResponse(text: string) {
   return {
-    batchcomplete: true,
-    warnings: {
-      extracts: { warnings: 'HTML may be malformed and/or unbalanced and may omit inline images.' },
-    },
-    query: {
+    parse: {
       redirects: [{ from: 'NYC', to: 'New York City' }],
-      pages: [
-        {
-          pageid: 645042,
-          ns: 0,
-          title: 'New York City',
-          extract,
-          touched: '2026-09-22T15:27:10Z',
-          lastrevid: 1376082128,
-          fullurl: 'https://en.wikipedia.org/wiki/New_York_City',
-          canonicalurl: 'https://en.wikipedia.org/wiki/New_York_City',
-          revisions: [
-            { revid: 1376082128, parentid: 1376061545, timestamp: '2026-09-21T23:42:01Z' },
-          ],
-        },
-      ],
+      pageid: 645042,
+      title: 'New York City',
+      revid: 1376082128,
+      text,
+      tocdata: { sections: [] },
+      properties: {},
     },
   };
 }
 
-describe('WikipediaService.getArticleFull — HTML-mode extract (issue #48)', () => {
+/** Pinned revids metadata response matching {@link nycFullReadResponse}. */
+const NYC_REV_META_RESPONSE = {
+  batchcomplete: true,
+  query: {
+    pages: [
+      {
+        pageid: 645042,
+        ns: 0,
+        title: 'New York City',
+        touched: '2026-09-22T15:27:10Z',
+        lastrevid: 1376082128,
+        fullurl: 'https://en.wikipedia.org/wiki/New_York_City',
+        canonicalurl: 'https://en.wikipedia.org/wiki/New_York_City',
+        revisions: [{ revid: 1376082128, parentid: 1376061545, timestamp: '2026-09-21T23:42:01Z' }],
+      },
+    ],
+  },
+};
+
+function stubNycFullRead(svc: WikipediaService, text: string) {
+  return vi
+    .spyOn(svc, 'actionGet')
+    .mockImplementation(async (_lang, params) =>
+      params.action === 'parse' ? nycFullReadResponse(text) : NYC_REV_META_RESPONSE,
+    );
+}
+
+describe('WikipediaService.getArticleFull — parsed HTML full read (issues #48, #123)', () => {
   beforeEach(() => {
     initService();
   });
 
-  it('requests the HTML extract and the citation metadata in one request (issues #48, #53)', async () => {
+  it('requests action=parse with tocdata+properties and pinned revids citation metadata (issues #48, #53, #123)', async () => {
     const svc = getWikipediaService();
     const ctx = createMockContext();
-    const spy = vi
-      .spyOn(svc, 'actionGet')
-      .mockResolvedValue(nycFullReadResponse('<p>New York City.</p>'));
+    const spy = stubNycFullRead(svc, '<p>New York City.</p>');
 
     await svc.getArticleFull('NYC', 'en', ctx);
-    expect(spy).toHaveBeenCalledTimes(1);
-    expect(spy).toHaveBeenCalledWith(
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenNthCalledWith(
+      1,
+      'en',
+      {
+        action: 'parse',
+        page: 'NYC',
+        prop: 'text|revid|tocdata|properties',
+        redirects: 'true',
+        disableeditsection: 'true',
+        disabletoc: 'true',
+        disablelimitreport: 'true',
+      },
+      ctx,
+      { timeoutMs: 25_000 },
+    );
+    expect(spy).toHaveBeenNthCalledWith(
+      2,
       'en',
       {
         action: 'query',
-        titles: 'NYC',
-        prop: 'extracts|info|revisions|pageprops',
-        inprop: 'url',
+        revids: '1376082128',
+        prop: 'revisions|info',
         rvprop: 'ids|timestamp',
-        ppprop: 'disambiguation',
-        redirects: 'true',
+        inprop: 'url',
       },
       ctx,
+      { timeoutMs: 5_000, maxRetries: 0 },
     );
   });
 
   it('renders headings as == markers, keeps superscripts, fences code, and renders a formula once', async () => {
     const svc = getWikipediaService();
-    vi.spyOn(svc, 'actionGet').mockResolvedValue(nycFullReadResponse(HTML_EXTRACT));
+    stubNycFullRead(svc, HTML_EXTRACT);
 
     const { content } = await svc.getArticleFull('NYC', 'en', createMockContext());
     expect(content).toBe(HTML_EXTRACT_TEXT);
@@ -8137,7 +8190,7 @@ describe('WikipediaService.getArticleFull — HTML-mode extract (issue #48)', ()
       '<h2>Beta</h2>',
       '<p>Beta body <math alttext="{\\displaystyle y}"><mi>y</mi></math> closes.</p>',
     ].join('\n');
-    vi.spyOn(svc, 'actionGet').mockResolvedValue(nycFullReadResponse(unbalanced));
+    stubNycFullRead(svc, unbalanced);
 
     const { content } = await svc.getArticleFull('NYC', 'en', createMockContext());
     for (const text of [
@@ -8155,11 +8208,9 @@ describe('WikipediaService.getArticleFull — HTML-mode extract (issue #48)', ()
     ]);
   });
 
-  it('reports no readable content when the extract renders to nothing', async () => {
+  it('reports no readable content when the parsed HTML renders to nothing', async () => {
     const svc = getWikipediaService();
-    vi.spyOn(svc, 'actionGet').mockResolvedValue(
-      nycFullReadResponse('<p class="mw-empty-elt">\n</p>\n\n<p class="mw-empty-elt">\n\n</p>'),
-    );
+    stubNycFullRead(svc, '<p class="mw-empty-elt">\n</p>\n\n<p class="mw-empty-elt">\n\n</p>');
 
     await expect(svc.getArticleFull('NYC', 'en', createMockContext())).rejects.toMatchObject({
       code: JsonRpcErrorCode.NotFound,
@@ -8175,7 +8226,7 @@ describe('WikipediaService.getArticleFull — citation fields (issue #53)', () =
 
   it("returns the redirect target's revision, that revision's timestamp, and its canonical URL", async () => {
     const svc = getWikipediaService();
-    vi.spyOn(svc, 'actionGet').mockResolvedValue(nycFullReadResponse('<p>New York City.</p>'));
+    stubNycFullRead(svc, '<p>New York City.</p>');
 
     const result = await svc.getArticleFull('NYC', 'en', createMockContext());
     expect(result).toEqual({
@@ -8190,13 +8241,14 @@ describe('WikipediaService.getArticleFull — citation fields (issue #53)', () =
       lastModified: '2026-09-21T23:42:01Z',
       url: 'https://en.wikipedia.org/wiki/New_York_City',
       disambiguation: false,
+      toc: nycFullReadResponse('<p>New York City.</p>').parse,
     });
   });
 
   it('leaves the citation fields undefined when upstream omits them', async () => {
     const svc = getWikipediaService();
     vi.spyOn(svc, 'actionGet').mockResolvedValue({
-      query: { pages: [{ pageid: 1, title: 'Sparse', extract: '<p>Body.</p>' }] },
+      parse: { pageid: 1, text: '<p>Body.</p>' },
     });
 
     const result = await svc.getArticleFull('Sparse', 'en', createMockContext());
@@ -9096,19 +9148,17 @@ describe('WikipediaService — transient envelopes are retried (issue #55)', () 
     {
       name: 'getArticleFull',
       success: {
-        query: {
-          pages: [
-            {
-              pageid: 23862,
-              title: 'Python',
-              extract: '<p>Python is a language.</p>',
-              revisions: [{ revid: 5, timestamp: '2026-09-01T00:00:00Z' }],
-            },
-          ],
+        parse: {
+          pageid: 23862,
+          title: 'Python',
+          text: '<p>Python is a language.</p>',
+          tocdata: { sections: [] },
+          properties: {},
         },
       },
       run: (svc) => svc.getArticleFull('Python', 'en', createMockContext()),
       expected: { title: 'Python', content: 'Python is a language.' },
+      request: (url) => url.searchParams.get('action') === 'parse',
     },
     {
       name: 'getArticleSection',
@@ -9197,28 +9247,27 @@ describe('WikipediaService — transient envelopes are retried (issue #55)', () 
 
   it('retries the nested full-article read behind the section-list fallback', async () => {
     const svc = getWikipediaService();
-    const extractsRequest = (url: URL) =>
-      url.searchParams.get('prop') === 'extracts|info|revisions|pageprops';
-    let extractsCalls = 0;
+    const fullParseRequest = (url: URL) =>
+      url.searchParams.get('prop') === 'text|revid|tocdata|properties';
+    let fullParseCalls = 0;
     const http = createFetchMock([
       {
-        match: (request) => new URL(request.url).searchParams.get('action') === 'parse',
+        match: (request) =>
+          new URL(request.url).searchParams.get('prop') === 'tocdata|categories|properties|revid',
         respond: okReply({ parse: { title: 'Python', pageid: 1, tocdata: { sections: [] } } }),
       },
       {
-        match: (request) => extractsRequest(new URL(request.url)),
+        match: (request) => fullParseRequest(new URL(request.url)),
         respond: () =>
-          extractsCalls++ === 0
+          fullParseCalls++ === 0
             ? envelope('ratelimited')()
             : Response.json({
-                query: {
-                  pages: [
-                    {
-                      pageid: 1,
-                      title: 'Python',
-                      extract: '<p>Lead.</p><h2>History</h2><p>Past.</p>',
-                    },
-                  ],
+                parse: {
+                  pageid: 1,
+                  title: 'Python',
+                  text: '<p>Lead.</p><h2>History</h2><p>Past.</p>',
+                  tocdata: { sections: [] },
+                  properties: {},
                 },
               }),
       },
@@ -9230,7 +9279,7 @@ describe('WikipediaService — transient envelopes are retried (issue #55)', () 
 
     const { value } = await settle(svc.getSections('Python', 'en', createMockContext()));
 
-    expect(extractsCalls).toBe(2);
+    expect(fullParseCalls).toBe(2);
     expect(value?.sections).toEqual([{ index: 1, number: '1', title: 'History', level: 2 }]);
   });
 
@@ -9456,8 +9505,8 @@ describe('htmlSectionToPlainText — attribute names read whole, never after a h
     ],
     [
       'NOT_CONTENT',
-      '<div class="side-box" data-x-class="metadata">Boxed prose.</div>',
-      'Boxed prose.',
+      '<div role="navigation" data-x-class="metadata">Nav prose.</div>',
+      'Nav prose.',
     ],
     [
       'FURNITURE_BOX',
@@ -10252,4 +10301,841 @@ describe('unclassed tables (#115) and icon alt text (#116) — linear-time bound
     );
     expectLinearGrowth(htmlSectionToPlainText, (n) => fill('<table>', n), 5_000);
   }, 0);
+});
+
+describe('non-English furniture drops (#122)', () => {
+  it('characterizes content, hatnotes, and #115 tables that must stay intact', () => {
+    const keptHtml = [
+      '<table role="presentation" class="wikitable succession-box noprint"><tbody><tr><td>Preceded by Alpha</td><td>Succeeded by Beta</td></tr></tbody></table>',
+      '<div class="side-box side-box-right listen noprint"><div class="side-box-text">Audio recording of the anthem.</div></div>',
+      '<div class="bandeau-container bandeau-section metadata bandeau-niveau-information">Article détaillé : Paris.</div>',
+      '<div class="hauptartikel" role="navigation">Hauptartikel: Eisen</div>',
+      '<div class="sieheauch" role="navigation">Siehe auch: Stahl</div>',
+      '<div class="noprint relarticle mainarticle">Osobny artykuł: Polska</div>',
+      '<div class="noprint">Докладніше: Україна</div>',
+      '<div class="noexcerpt noprint dablink">ראו גם: ישראל</div>',
+      '<div class="rellink noprint hatnote">Artículo principal: Hierro</div>',
+      '<div class="hatnote noprint">Voce principale: Milano</div>',
+      '<div class="hatnote noprint">Podrobněji: Praha</div>',
+      '<table class="infobox"><tr><th>Born</th><td>1908<span class="noprint ForceAgeToShow"> (age 38)</span></td></tr><tr><th>Coords</th><td><span id="coordinates" class="coordinates noprint">52°N 13°E</span></td></tr></table>',
+      '<table class="wikitable noprint"><tr><th>Year</th><th>Value</th></tr><tr><td>2025</td><td>42</td></tr></table>',
+      '<table class="infobox noprint"><tr><th>Key</th><td>Val</td></tr></table>',
+      '<table class="table-pale"><tr><th>Year</th><th>Pop</th></tr><tr><td>1900</td><td>560,892</td></tr></table>',
+      '<table class="fevent"><tr><th>Spain</th><th>1–0</th><th>Argentina</th></tr></table>',
+      '<table class="clade"><tr><td class="clade-label">Root</td><td class="clade-leaf">Leaf</td></tr></table>',
+    ].join('');
+
+    const out = htmlSectionToPlainText(keptHtml);
+    expect(out).toContain('Preceded by Alpha');
+    expect(out).toContain('Audio recording of the anthem.');
+    expect(out).toContain('Article détaillé : Paris.');
+    expect(out).toContain('Hauptartikel: Eisen');
+    expect(out).toContain('Siehe auch: Stahl');
+    expect(out).toContain('Osobny artykuł: Polska');
+    expect(out).toContain('Докладніше: Україна');
+    expect(out).toContain('ראו גם: ישראל');
+    expect(out).toContain('Artículo principal: Hierro');
+    expect(out).toContain('Voce principale: Milano');
+    expect(out).toContain('Podrobněji: Praha');
+    expect(out).toContain('Born: 1908 (age 38)');
+    expect(out).toContain('Coords: 52°N 13°E');
+    expect(out).toContain('| 2025 | 42 |');
+    expect(out).toContain('Key: Val');
+    expect(out).toContain('| 1900 | 560,892 |');
+    expect(out).toContain('| Spain | 1–0 | Argentina |');
+    expect(out).toContain('- Root\n  - Leaf');
+  });
+
+  it('drops non-English banners, navboxes, authority-control tables, stub boxes, sister boxes, and tr.noprint rows', () => {
+    const esAmbox =
+      '<table style="" class="noprint plainlinks ambox ambox-content"><tbody><tr><td>En este artículo se detectaron varios problemas.</td></tr></tbody></table><p>Hierro es un elemento.</p>';
+    expect(htmlSectionToPlainText(esAmbox)).toBe('Hierro es un elemento.');
+
+    const nlNavigatie =
+      '<ul><li><a href="https://amsterdam.nl">Officiële website</a></li></ul>' +
+      '<div class="navigatie" role="navigation"><table class="navigatie-tabel vatop"><tbody><tr><th>Hoofdsteden in Europa</th></tr><tr><td>Amsterdam</td></tr></tbody></table></div>' +
+      '<table class="navigatie-tabel vatop"><tbody><tr><td>Standalone NL nav</td></tr></tbody></table>';
+    expect(htmlSectionToPlainText(nlNavigatie)).toBe('- Officiële website');
+
+    const csNavbox2 =
+      '<p>Praha.</p>' +
+      '<div role="navigation" class="navbox2 notheme"><table class="nowraplinks hlist navbox2-inner"><tbody><tr><td>Autoritní data</td></tr></tbody></table></div>' +
+      '<table class="navbox2"><tr><td>T1</td></tr></table>' +
+      '<table class="navbox2-inner"><tr><td>T2</td></tr></table>' +
+      '<table class="navbox2-subgroup"><tr><td>T3</td></tr></table>';
+    expect(htmlSectionToPlainText(csNavbox2)).toBe('Praha.');
+
+    const itCda =
+      '<p>Milano.</p><table class="CdA"><tbody><tr><th>Controllo di autorità</th><td>VIAF 157818740</td></tr></tbody></table>';
+    expect(htmlSectionToPlainText(itCda)).toBe('Milano.');
+
+    const deNavileiste =
+      '<p>Eisen.</p><div class="klappleiste mw-collapsible navileiste"><table><tr><td>H</td><td>He</td></tr></table></div>';
+    expect(htmlSectionToPlainText(deNavileiste)).toBe('Eisen.');
+
+    const plMbox =
+      '<div class="metadata plainlinks mbox mbox-content" tabindex="0">Ta sekcja zawiera treści bez źródeł.</div>' +
+      '<div class="plainlinks mbox">Unmarked mbox</div>' +
+      '<table class="mbox"><tr><td>Table mbox</td></tr></table>' +
+      '<p>Twórczość.</p>';
+    expect(htmlSectionToPlainText(plMbox)).toBe('Twórczość.');
+
+    const ptStub =
+      '<p>Til é um sinal.</p><table class="noprint" style="border-top:none"><tbody><tr><td><img width="30" height="30" alt="Ícone de esboço"></td><td>Este artigo é um esboço.</td></tr></tbody></table>';
+    expect(htmlSectionToPlainText(ptStub)).toBe('Til é um sinal.');
+
+    const trSideBox =
+      '<p>Rembrandt.</p><div class="side-box side-box-right">Wikimedia Commons Rembrandt</div>';
+    expect(htmlSectionToPlainText(trSideBox)).toBe('Rembrandt.');
+
+    const sisterBoxes =
+      '<p>Mollusca.</p>' +
+      '<div class="side-box side-box-right plainlinks sistersitebox">Wikiquote</div>' +
+      '<table class="sistersitebox sistersitebox-left noprint"><tr><td>ויקישיתוף</td></tr></table>' +
+      '<aside class="sistersitebox">Tag-agnostic sister box</aside>';
+    expect(htmlSectionToPlainText(sisterBoxes)).toBe('Mollusca.');
+
+    const ukFmbox =
+      '<p>Українська мова.</p>' +
+      '<div class="plainlinks fmbox fmbox-system">Ця сторінка належить до добрих статей.</div>' +
+      '<table class="fmbox"><tr><td>Table fmbox</td></tr></table>';
+    expect(htmlSectionToPlainText(ukFmbox)).toBe('Українська мова.');
+
+    const jaAndPlInfoboxRows =
+      '<table class="infobox"><tbody>' +
+      '<tr><th>条約</th><td>ヴェストファーレン条約</td></tr>' +
+      '<tr class="noprint"><td colspan="2"><a href="/wiki/Template:条約">テンプレートを表示</a></td></tr>' +
+      '<tr class="noprint plainlinks"><td colspan="2"><table><tr><td>Wikimedia Commons</td></tr></table></td></tr>' +
+      '</tbody></table>';
+    expect(htmlSectionToPlainText(jaAndPlInfoboxRows)).toBe('条約: ヴェストファーレン条約');
+  });
+
+  it('enforces whole-class-token and data-* lookalike guards on all #122 rules', () => {
+    const html = [
+      '<table class="ambox-content mbox-text fmbox-system navbox2-extra navigatie-tabel-extra CdA-extra noprint-extra" data-x-class="noprint"><tr><td>KeepTable</td></tr></table>',
+      '<div class="navigatie-extra navbox2-extra navileiste-extra side-box-extra sistersitebox-extra ambox-extra mbox-extra fmbox-extra" data-x-class="side-box">KeepDiv</div>',
+      '<table class="infobox"><tbody><tr class="noprint-extra" data-x-class="noprint"><th>Row</th><td>Kept</td></tr></tbody></table>',
+      '<div class="side-box side-box-right listen">Kept listen</div>',
+      '<div class="side-box side-box-right listen-extra">Dropped non-listen side-box</div>',
+    ].join('');
+    expect(htmlSectionToPlainText(html)).toBe(
+      '| KeepTable |\n| --- |\n\nKeepDiv\n\nRow: Kept\n\nKept listen',
+    );
+  });
+});
+
+describe('EasyTimeline, Extension:Chart, and hyphenated tags (#126)', () => {
+  beforeEach(() => vi.restoreAllMocks());
+
+  it('characterizes Kartographer maps, non-timeline image maps, and figures staying unchanged', () => {
+    const html = [
+      '<p>Map: <a class="mw-kartographer-maplink" href="#map">Boston</a>.</p>',
+      '<div class="imagemap"><map name="m1"><area shape="rect" coords="0,0,10,10" href="/a" alt="A"></map><img usemap="#m1" src="x.png">Caption</div>',
+      '<figure><img src="a.png" alt="A"><figcaption>Dropped figure</figcaption></figure>',
+    ].join('');
+    expect(htmlSectionToPlainText(html)).toBe('Map: Boston.\n\nCaption');
+  });
+
+  it('marks visible div.timeline-wrapper and <wiki-chart> with [chart omitted] across standalone, captioned thumb, and table cells', async () => {
+    const metallica =
+      '<div class="mw-heading mw-heading3"><h3 id="Timeline">Timeline</h3></div>' +
+      '<div class="timeline-wrapper"><img src="//upload.wikimedia.org/wikipedia/en/timeline/abc.svg" /></div>';
+    expect(htmlSectionToPlainText(metallica)).toBe('=== Timeline ===\n\n[chart omitted]');
+
+    const timelineWithMap =
+      '<div class="timeline-wrapper"><map name="t1"><area href="/wiki/A" alt="A"></map><img usemap="#t1" src="t.png" /></div>';
+    expect(htmlSectionToPlainText(timelineWithMap)).toBe('[chart omitted]');
+
+    const tokyoWikiChart =
+      '<div class="mw-heading mw-heading4"><h4 id="Historical_temperature_graph">Historical temperature graph</h4></div>' +
+      '<wiki-chart lang="en" class="mw-chart" data-mw-chart="{&quot;version&quot;:1}"><svg><style>.t{fill:#000}</style><g><text>Temperature in degrees Celcius</text><text>Highest temp</text><text>Lowest temp</text></g></svg></wiki-chart>';
+    expect(htmlSectionToPlainText(tokyoWikiChart)).toBe(
+      '==== Historical temperature graph ====\n\n[chart omitted]',
+    );
+
+    const facebookThumb =
+      '<div class="thumb floatleft"><div class="thumbinner"><div class="thumbimage noresize">' +
+      '<wiki-chart lang="en" class="mw-chart" data-mw-chart="{}"><svg><text>0500100020042022Users (millions)</text></svg></wiki-chart>' +
+      '</div><div class="thumbcaption">Facebook popularity. Active users (in millions).</div></div></div>';
+    expect(htmlSectionToPlainText(facebookThumb)).toBe(
+      '[chart omitted]\n\nFacebook popularity. Active users (in millions).',
+    );
+
+    // Inside table cells (inline + table_index pagination)
+    const tableHtml =
+      '<table class="wikitable">' +
+      '<tr><th>Metric</th><th>Graphic</th></tr>' +
+      '<tr><td>Timeline</td><td><div class="timeline-wrapper"><img src="t.svg" /></div></td></tr>' +
+      '<tr style="visibility:hidden"><td>HiddenRow</td><td><wiki-chart><svg><text>Hidden</text></svg></wiki-chart></td></tr>' +
+      '<tr><td>Temp</td><td><wiki-chart lang="en"><svg><text>Axis</text></svg></wiki-chart></td></tr>' +
+      '</table>';
+    expect(htmlSectionToPlainText(tableHtml)).toBe(
+      '| Metric | Graphic |\n| --- | --- |\n| Timeline | [chart omitted] |\n| HiddenRow |  |\n| Temp | [chart omitted] |',
+    );
+
+    const svc = initService();
+    vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: { title: 'Tokyo', revid: 77, text: tableHtml },
+    });
+    const ctx = createMockContext();
+    const p1 = await svc.getArticleSection(
+      'Tokyo',
+      1,
+      'en',
+      ctx,
+      articleTableRead('Tokyo', 'en', 1, 1, undefined, 2, ctx),
+    );
+    expect(p1.content).toBe('| Metric | Graphic |\n| --- | --- |\n| Timeline | [chart omitted] |');
+    expect(p1.tablePage).toMatchObject({ table_rows: 4, row_offset: 0, rows_returned: 2 });
+    const p2 = await svc.getArticleSection(
+      'Tokyo',
+      1,
+      'en',
+      ctx,
+      articleTableRead('Tokyo', 'en', 1, 1, p1.tablePage?.next_cursor, 2, ctx),
+    );
+    expect(p2.content).toBe(
+      '| Metric | Graphic |\n| --- | --- |\n| HiddenRow |  |\n| Temp | [chart omitted] |',
+    );
+    expect(p2.tablePage?.next_cursor).toBeUndefined();
+  });
+
+  it('omits hidden or dropped-ancestor timelines and wiki-charts silently, and keeps hyphenated tag boundaries intact', () => {
+    expect(
+      htmlSectionToPlainText(
+        '<p>Before.</p><wiki-chart style="display:none">X</wiki-chart><p>After.</p>',
+      ),
+    ).toBe('Before.\n\nAfter.');
+
+    expect(
+      htmlSectionToPlainText(
+        '<div class="timeline-wrapper" style="display:none"><img src="t.svg"></div>' +
+          '<div class="timeline-wrapper" style="visibility:hidden"><img src="t.svg"></div>' +
+          '<wiki-chart style="visibility:hidden"><svg><text>A</text></svg></wiki-chart>' +
+          '<div style="visibility:hidden"><wiki-chart><svg><text>B</text></svg></wiki-chart><div class="timeline-wrapper"><img src="t.svg"></div></div>' +
+          '<figure><wiki-chart><svg><text>C</text></svg></wiki-chart></figure>' +
+          '<div class="navbox"><div class="timeline-wrapper"><img src="t.svg"></div></div>' +
+          '<p>Kept.</p>',
+      ),
+    ).toBe('Kept.');
+
+    // Prefix-similar hyphenated tags never confuse nesting depth in elementEnd or match wiki-chart.
+    expect(
+      htmlSectionToPlainText(
+        '<div class="navbox"><div-custom>inside</div-custom>dropped</div><p>After.</p>',
+      ),
+    ).toBe('After.');
+    expect(
+      htmlSectionToPlainText(
+        '<wiki-chart><wiki-chart-inner>nested</wiki-chart-inner><svg><text>Axis</text></svg></wiki-chart><p>After.</p>',
+      ),
+    ).toBe('[chart omitted]\n\nAfter.');
+    expect(
+      htmlSectionToPlainText(
+        '<wiki-chart-foo>Kept custom</wiki-chart-foo><div class="timeline-wrapper-extra" data-x-class="timeline-wrapper">Kept wrapper</div>',
+      ),
+    ).toBe('Kept custom\n\nKept wrapper');
+  });
+
+  it.each([
+    [
+      'unclosed hyphenated wiki-chart openers',
+      (n: number) => '<wiki-chart'.repeat(Math.ceil(n / 11)),
+    ],
+    [
+      'unclosed hyphenated openers with trailing >',
+      (n: number) => `${'<wiki-chart '.repeat(Math.ceil(n / 12))}>`,
+    ],
+    [
+      'dropped div followed by unclosed div openers without >',
+      (n: number) => `<div class="navbox">${'<div '.repeat(Math.ceil(n / 5))}`,
+    ],
+    [
+      'overlapping hyphenated prefix tags inside dropped div',
+      (n: number) =>
+        `<div class="navbox">${'<div-custom>x</div-custom>'.repeat(Math.ceil(n / 26))}</div><p>End</p>`,
+    ],
+    [
+      'long line ending in newline inside wiki-chart',
+      (n: number) => `<wiki-chart>${'§1 x'.repeat(Math.ceil(n / 4))}\ny</wiki-chart><p>End</p>`,
+    ],
+    [
+      'breaks throughout inside wiki-chart',
+      (n: number) => `<wiki-chart>${'  \r\n'.repeat(Math.ceil(n / 4))}</wiki-chart><p>End</p>`,
+    ],
+  ])(
+    'keeps OPEN_TAG/elementEnd/dropElements linear on %s (1,250 to 80,000)',
+    (_label, shape) => {
+      expectLinearGrowth(htmlSectionToPlainText, shape, 1_250);
+    },
+    0,
+  );
+
+  it('keeps dropped div + unclosed openers and long wiki-chart open tag linear (5,000 to 320,000)', () => {
+    expectLinearGrowth(
+      htmlSectionToPlainText,
+      (n) => `<div class="navbox">${'<div '.repeat(Math.ceil(n / 5))}`,
+      5_000,
+    );
+    expectLinearGrowth(
+      htmlSectionToPlainText,
+      (n) =>
+        `<wiki-chart lang="en" data-mw-chart="${'a'.repeat(n)}"><svg><text>X</text></svg></wiki-chart>`,
+      5_000,
+    );
+  }, 0);
+});
+
+describe('Ahnentafel and Tree chart rendering (#127)', () => {
+  beforeEach(() => vi.restoreAllMocks());
+
+  it('renders classed table.ahnentafel sorted ascending without rowspan duplication or blank spacers', () => {
+    const html =
+      '<table class="collapsible"><tbody>' +
+      '<tr><th>Ancestors of Queen Victoria</th></tr>' +
+      '<tr><td><table class="ahnentafel"><tbody>' +
+      '<tr><td> </td><td rowspan="6"> </td><td rowspan="2" colspan="2">4. George III</td></tr>' +
+      '<tr></tr>' +
+      '<tr><td rowspan="2">2. Prince Edward</td></tr>' +
+      '<tr></tr>' +
+      '<tr><td rowspan="2">1. Victoria</td><td rowspan="2">5. Charlotte of Mecklenburg-Strelitz</td></tr>' +
+      '<tr></tr>' +
+      '<tr><td rowspan="2">3. Princess Victoria of Saxe-Coburg-Saalfeld</td></tr>' +
+      '<tr></tr>' +
+      '</tbody></table></td></tr>' +
+      '</tbody></table>';
+    expect(htmlSectionToPlainText(html)).toBe(
+      'Ancestors of Queen Victoria\n\n' +
+        '1. Victoria\n' +
+        '2. Prince Edward\n' +
+        '3. Princess Victoria of Saxe-Coburg-Saalfeld\n' +
+        '4. George III\n' +
+        '5. Charlotte of Mecklenburg-Strelitz',
+    );
+  });
+
+  it('preserves missing-ancestor gaps, captions, and unnumbered cells on classed table.ahnentafel across both surfaces', () => {
+    const html =
+      '<table class="ahnentafel">' +
+      '<caption>Royal lineage</caption>' +
+      '<tbody>' +
+      '<tr><td colspan="2">Generation note</td></tr>' +
+      '<tr><td rowspan="2">12. Ancestor Twelve</td></tr>' +
+      '<tr><td rowspan="2">1. Subject</td><td rowspan="2">3. Mother</td></tr>' +
+      '<tr><td>Source footnote</td></tr>' +
+      '</tbody></table>';
+    const plain = htmlSectionToPlainText(html);
+    expect(plain).toBe(
+      'Royal lineage\nGeneration note\n1. Subject\n3. Mother\n12. Ancestor Twelve\nSource footnote',
+    );
+    const md = escapeMarkdownOutsideBlocks(plain);
+    expect(md).toContain('1\\. Subject');
+    expect(md).toContain('3\\. Mother');
+    expect(md).toContain('12\\. Ancestor Twelve');
+    expect(readBackText(md)).toBe(plain);
+  });
+
+  it('recognizes unclassed leaf ancestry charts (fr/es style) and preserves outer headings', () => {
+    const frHtml =
+      '<div class="NavFrame"><div class="NavHead">Ascendance de Louis&#160;XIV de France</div><div class="NavContent"><center>' +
+      '<table style="border-spacing: 0px;"><tbody>' +
+      '<tr><td rowspan="6"><span>&#160;</span></td><td rowspan="2">4. Henri IV</td></tr>' +
+      '<tr><td rowspan="2">2. Louis XIII</td></tr>' +
+      '<tr><td rowspan="2">1. Louis XIV</td><td rowspan="2">3. Anne d&#39;Autriche</td></tr>' +
+      '</tbody></table></center></div></div>';
+    expect(htmlSectionToPlainText(frHtml)).toBe(
+      "Ascendance de Louis XIV de France\n\n1. Louis XIV\n2. Louis XIII\n3. Anne d'Autriche\n4. Henri IV",
+    );
+
+    const esHtml =
+      '<table class="collapsible collapsed"><tbody>' +
+      '<tr><th>Antepasados de Felipe VI de España</th></tr>' +
+      '<tr><td><table cellspacing="0"><tbody>' +
+      '<tr><td rowspan="4">&#160;</td><td rowspan="2">2. Juan Carlos I</td></tr>' +
+      '<tr><td rowspan="2">1. Felipe VI</td><td rowspan="2">3. Sofía de Grecia</td></tr>' +
+      '</tbody></table></td></tr></tbody></table>';
+    expect(htmlSectionToPlainText(esHtml)).toBe(
+      'Antepasados de Felipe VI de España\n\n1. Felipe VI\n2. Juan Carlos I\n3. Sofía de Grecia',
+    );
+  });
+
+  it('renders table.tree-chart once per non-empty cell in document order without deduplicating same-named people and joining <br> with spaces', () => {
+    const html =
+      '<table class="tree-chart" style="border-spacing: 0px;">' +
+      '<caption>House of Tudor</caption>' +
+      '<tbody>' +
+      '<tr><td rowspan="2"></td><td colspan="4" rowspan="2">Edward I<br />1239–1307<br />King of England</td></tr>' +
+      '<tr></tr>' +
+      '<tr><td rowspan="2">Richard, Duke of York</td><td></td><td rowspan="2">King<br>George V</td></tr>' +
+      '<tr></tr>' +
+      '<tr><td rowspan="2">Charlotte<br>of Mecklenburg-Strelitz<br>1744–1818</td><td rowspan="2">Richard, Duke of York</td></tr>' +
+      '<tr></tr>' +
+      '</tbody></table>';
+    expect(htmlSectionToPlainText(html)).toBe(
+      'House of Tudor\n' +
+        '[tree chart: connecting lines omitted]\n' +
+        '- Edward I 1239–1307 King of England\n' +
+        '- Richard, Duke of York\n' +
+        '- King George V\n' +
+        '- Charlotte of Mecklenburg-Strelitz 1744–1818\n' +
+        '- Richard, Duke of York',
+    );
+  });
+
+  it('keeps non-chart tables unchanged and leaves outer wikitable/infobox table_index ordinals and omission markers unaffected', async () => {
+    // 1-2 cell unclassed numbered tables, non-rowspan numbered table, duplicate numbers, 0-based, unnumbered header, unclassed tree chart, partial/data-x classes
+    expect(
+      htmlSectionToPlainText(
+        '<table><tr><td rowspan="2">1. One</td><td rowspan="2">2. Two</td></tr><tr></tr></table>',
+      ),
+    ).toBe('| 1. One | 2. Two |\n| --- | --- |\n| 1. One | 2. Two |');
+    expect(
+      htmlSectionToPlainText(
+        '<table><tr><td>1. One</td></tr><tr><td>2. Two</td></tr><tr><td>3. Three</td></tr></table>',
+      ),
+    ).toBe('| 1. One |\n| --- |\n| 2. Two |\n| 3. Three |');
+    expect(
+      htmlSectionToPlainText(
+        '<table><tr><td rowspan="2">1. A</td><td rowspan="2">1. B</td><td rowspan="2">2. C</td></tr><tr></tr></table>',
+      ),
+    ).toBe('| 1. A | 1. B | 2. C |\n| --- | --- | --- |\n| 1. A | 1. B | 2. C |');
+    expect(
+      htmlSectionToPlainText(
+        '<table><tr><td rowspan="2">0. Zero</td><td rowspan="2">1. One</td><td rowspan="2">2. Two</td></tr><tr></tr></table>',
+      ),
+    ).toBe('| 0. Zero | 1. One | 2. Two |\n| --- | --- | --- |\n| 0. Zero | 1. One | 2. Two |');
+    expect(
+      htmlSectionToPlainText(
+        '<table class="ahnentafel-note" data-x-class="tree-chart"><tr><td rowspan="2">A</td></tr><tr></tr></table>',
+      ),
+    ).toBe('| A |\n| --- |\n| A |');
+    expect(
+      htmlSectionToPlainText(
+        '<table role="presentation"><tr><td rowspan="2">1. One</td><td rowspan="2">2. Two</td><td rowspan="2">3. Three</td></tr><tr></tr></table>',
+      ),
+    ).toBe('1. One\n\n2. Two\n\n3. Three');
+
+    // Oversized ahnentafel and tree-chart render whole without omission markers and do not shift table_index
+    const longName = 'A'.repeat(DATA_TABLE_MAX_BYTES + 100);
+    const sectionHtml =
+      `<table class="ahnentafel"><tr><td rowspan="2">1. ${longName}</td></tr><tr></tr></table>` +
+      `<table class="tree-chart"><tr><td rowspan="2">${longName}</td></tr><tr></tr></table>` +
+      '<table class="wikitable"><tr><th>First</th></tr><tr><td>One</td></tr></table>' +
+      '<table class="wikitable"><tr><th>Second</th></tr><tr><td>Two</td></tr></table>';
+    const inline = htmlSectionToPlainText(sectionHtml);
+    expect(inline).not.toContain('[table omitted:');
+    expect(inline).toContain(`1. ${longName}`);
+    expect(inline).toContain(`- ${longName}`);
+
+    const svc = initService();
+    vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: { title: 'Henry VIII', revid: 88, text: sectionHtml },
+    });
+    const ctx = createMockContext();
+    const t1 = await svc.getArticleSection(
+      'Henry VIII',
+      25,
+      'en',
+      ctx,
+      articleTableRead('Henry VIII', 'en', 25, 1, undefined, undefined, ctx),
+    );
+    expect(t1.content).toBe('| First |\n| --- |\n| One |');
+    expect(t1.tablePage?.table_count).toBe(2);
+    const t2 = await svc.getArticleSection(
+      'Henry VIII',
+      25,
+      'en',
+      ctx,
+      articleTableRead('Henry VIII', 'en', 25, 2, undefined, undefined, ctx),
+    );
+    expect(t2.content).toBe('| Second |\n| --- |\n| Two |');
+  });
+});
+
+describe('WikipediaService.getArticleFull — action=parse + pinned revids metadata (issue #123)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initService();
+  });
+
+  const revMetaResponse = (revid: number, timestamp: string, fullurl?: string) =>
+    Response.json({
+      batchcomplete: true,
+      query: {
+        pages: [
+          {
+            pageid: 78750,
+            ns: 0,
+            title: 'The Raven',
+            ...(fullurl !== undefined && { fullurl }),
+            revisions: [{ revid, timestamp }],
+          },
+        ],
+      },
+    });
+
+  it('routes current getArticleFull through action=parse with tocdata+properties, renders div-wrapped content and oversized-table pointer, and fetches pinned revids metadata', async () => {
+    const svc = getWikipediaService();
+    const bigRows = Array.from(
+      { length: 1_500 },
+      (_, i) => `<tr><td>Row ${i}</td><td>${'X'.repeat(30)}</td></tr>`,
+    ).join('');
+    const html = [
+      '<div class="mw-parser-output">',
+      '<p>Lead prose.</p>',
+      '<h2>Synopsis</h2>',
+      '<div class="poem"><p>Once upon a midnight dreary,<br>while I pondered, weak and weary.</p></div>',
+      '<h2>Top-down implementation</h2>',
+      '<div class="mw-highlight"><pre>void sort(int a[]) {\n  return;\n}</pre></div>',
+      '<h2>International relations</h2>',
+      '<div class="div-col"><ul><li>Bergen, Norway</li><li>Kobe, Japan</li></ul></div>',
+      '<h2>Charts &amp; tables</h2>',
+      '<div class="timeline-wrapper"><img src="t.png" alt=""></div>',
+      `<table class="wikitable"><tr><th>Col</th><th>Val</th></tr>${bigRows}</table>`,
+      '</div>',
+    ].join('');
+
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'The Raven',
+              pageid: 78750,
+              revid: 1391927279,
+              text: html,
+              tocdata: {
+                sections: [
+                  { line: 'Synopsis', index: '1', anchor: 'Synopsis', hLevel: 2 },
+                  {
+                    line: 'Top-down implementation',
+                    index: '2',
+                    anchor: 'Top-down_implementation',
+                    hLevel: 2,
+                  },
+                ],
+              },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) =>
+          new URL(req.url).searchParams.get('action') === 'query' &&
+          new URL(req.url).searchParams.get('revids') === '1391927279',
+        respond: () =>
+          revMetaResponse(
+            1391927279,
+            '2026-12-16T19:52:30Z',
+            'https://en.wikipedia.org/wiki/The_Raven',
+          ),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await svc.getArticleFull('The Raven', 'en', createMockContext());
+    expect(http.calls).toHaveLength(2);
+    const parseParams = new URL(http.calls[0]!.request.url).searchParams;
+    expect(parseParams.get('action')).toBe('parse');
+    expect(parseParams.get('page')).toBe('The Raven');
+    expect(parseParams.get('prop')).toBe('text|revid|tocdata|properties');
+    expect(parseParams.get('redirects')).toBe('true');
+    expect(parseParams.get('disableeditsection')).toBe('true');
+    expect(parseParams.get('disabletoc')).toBe('true');
+    expect(parseParams.get('disablelimitreport')).toBe('true');
+
+    const metaParams = new URL(http.calls[1]!.request.url).searchParams;
+    expect(metaParams.get('action')).toBe('query');
+    expect(metaParams.get('revids')).toBe('1391927279');
+    expect(metaParams.get('prop')).toBe('revisions|info');
+    expect(metaParams.get('rvprop')).toBe('ids|timestamp');
+    expect(metaParams.get('inprop')).toBe('url');
+
+    expect(result.content).toContain('Once upon a midnight dreary,');
+    expect(result.content).toContain('```\nvoid sort(int a[]) {\n  return;\n}\n```');
+    expect(result.content).toContain('- Bergen, Norway\n- Kobe, Japan');
+    expect(result.content).toContain('[chart omitted]');
+    expect(result.content).toContain(
+      '[table omitted: 1501 rows — call with section_index to read]',
+    );
+    expect(result.content).not.toContain('(table 1)');
+    expect(result.revisionId).toBe('1391927279');
+    expect(result.lastModified).toBe('2026-12-16T19:52:30Z');
+    expect(result.url).toBe('https://en.wikipedia.org/wiki/The_Raven');
+    expect(result.toc?.tocdata?.sections).toHaveLength(2);
+  });
+
+  it('resolves fragment redirects directly from parse.tocdata without an extra TOC call', async () => {
+    const svc = getWikipediaService();
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Seine',
+              pageid: 27775,
+              revid: 1390000001,
+              redirects: [
+                { from: '2018 Paris flood', to: 'Seine', tofragment: '2018 Paris flood' },
+              ],
+              text: '<p>The Seine is a river.</p><h2>2018 Paris flood</h2><p>Flooding in 2018.</p>',
+              tocdata: {
+                sections: [
+                  { line: '2018 Paris flood', index: '7', anchor: '2018_Paris_flood', hLevel: 2 },
+                ],
+              },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('revids') === '1390000001',
+        respond: () =>
+          revMetaResponse(
+            1390000001,
+            '2026-12-10T01:02:03Z',
+            'https://en.wikipedia.org/wiki/Seine',
+          ),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await svc.getArticleFull('2018 Paris flood', 'en', createMockContext());
+    expect(result.redirect).toEqual({
+      redirected_from: '2018 Paris flood',
+      redirect_section: '2018 Paris flood',
+      redirect_section_index: 7,
+    });
+    expect(result.toc?.tocdata?.sections).toHaveLength(1);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('preserves mirror fullurl under WIKIPEDIA_BASE_URL on revids match, and omits url on revids mismatch or failure', async () => {
+    const svc = initService('https://mirror.example.org/wiki-root');
+    const warnings = captureWarnings();
+
+    // 1. Match: preserves mirror fullurl and timestamp
+    const matchHttp = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'The Raven',
+              pageid: 78750,
+              revid: 1391927279,
+              text: '<p>Poem.</p>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('revids') === '1391927279',
+        respond: () =>
+          revMetaResponse(
+            1391927279,
+            '2026-12-16T19:52:30Z',
+            'https://mirror.example.org/custom-path/The_Raven',
+          ),
+      },
+    ]);
+    matchHttp.install();
+    onTestFinished(() => matchHttp.restore());
+
+    const ok = await svc.getArticleFull('The Raven', 'en', createMockContext());
+    expect(ok.lastModified).toBe('2026-12-16T19:52:30Z');
+    expect(ok.url).toBe('https://mirror.example.org/custom-path/The_Raven');
+    expect(warnings).not.toHaveBeenCalled();
+
+    // 2. Mismatch: logs warning, omits lastModified and url (no guessed URL under baseUrl)
+    matchHttp.restore();
+    const mismatchHttp = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'The Raven',
+              pageid: 78750,
+              revid: 1391927279,
+              text: '<p>Poem.</p>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('revids') === '1391927279',
+        respond: () =>
+          revMetaResponse(
+            999999999,
+            '2026-12-17T00:00:00Z',
+            'https://mirror.example.org/custom-path/Wrong',
+          ),
+      },
+    ]);
+    mismatchHttp.install();
+    onTestFinished(() => mismatchHttp.restore());
+
+    const mismatched = await svc.getArticleFull('The Raven', 'en', createMockContext());
+    expect(mismatched.lastModified).toBeUndefined();
+    expect(mismatched.url).toBeUndefined();
+    expect(warnings).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { label: 'HTTP 404', respond: () => new Response('Not Found', { status: 404 }) },
+    {
+      label: 'HTTP 429 with Retry-After',
+      respond: () =>
+        new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '120' } }),
+    },
+    { label: 'HTTP 500', respond: () => new Response('Server Error', { status: 500 }) },
+    { label: 'network error', respond: () => Promise.reject(new TypeError('fetch failed')) },
+    {
+      label: 'timeout',
+      respond: () => Promise.reject(new DOMException('timed out', 'TimeoutError')),
+    },
+    {
+      label: 'badrevids envelope (no pages)',
+      respond: () =>
+        Response.json({
+          batchcomplete: true,
+          query: { badrevids: { '1391927279': { revid: 1391927279 } } },
+        }),
+    },
+    {
+      label: 'error envelope',
+      respond: () => Response.json({ error: { code: 'internal_api_error', info: 'boom' } }),
+    },
+    {
+      label: 'revid mismatch',
+      respond: () =>
+        revMetaResponse(1391927278, '2026-12-15T00:00:00Z', 'https://en.wikipedia.org/wiki/Wrong'),
+    },
+  ])(
+    'degrades cleanly in 1 attempt (composing url, omitting lastModified) on revids $label',
+    async ({ respond }) => {
+      const svc = getWikipediaService();
+      const warnings = captureWarnings();
+      const http = createFetchMock([
+        {
+          match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+          respond: () =>
+            Response.json({
+              parse: {
+                title: 'The Raven',
+                pageid: 78750,
+                revid: 1391927279,
+                text: '<p>Once upon a midnight dreary.</p>',
+                tocdata: { sections: [] },
+                properties: {},
+              },
+            }),
+        },
+        {
+          match: (req) => new URL(req.url).searchParams.get('revids') === '1391927279',
+          respond,
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+
+      const result = await svc.getArticleFull('The Raven', 'en', createMockContext());
+      expect(result.content).toBe('Once upon a midnight dreary.');
+      expect(result.revisionId).toBe('1391927279');
+      expect(result.lastModified).toBeUndefined();
+      expect(result.url).toBe('https://en.wikipedia.org/wiki/The_Raven');
+      // Strictly 2 calls: 1 parse + 1 non-retried revids attempt.
+      expect(http.calls).toHaveLength(2);
+      expect(warnings).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('propagates caller AbortSignal cancellation during revids metadata lookup instead of degrading', async () => {
+    const svc = getWikipediaService();
+    const caller = new AbortController();
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'The Raven',
+              pageid: 78750,
+              revid: 1391927279,
+              text: '<p>Once upon a midnight dreary.</p>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('revids') === '1391927279',
+        respond: () => {
+          caller.abort();
+          return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    await expect(
+      svc.getArticleFull('The Raven', 'en', { ...createMockContext(), signal: caller.signal }),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('skips revids metadata lookup when getSections uses getArticleFull as its zero-TOC fallback', async () => {
+    const svc = getWikipediaService();
+    const http = createFetchMock([
+      {
+        match: (req) =>
+          new URL(req.url).searchParams.get('action') === 'parse' &&
+          new URL(req.url).searchParams.get('prop') === 'tocdata|categories|properties|revid',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Stubby',
+              pageid: 42,
+              revid: 999,
+              tocdata: { sections: [] },
+              categories: [],
+            },
+          }),
+      },
+      {
+        match: (req) =>
+          new URL(req.url).searchParams.get('action') === 'parse' &&
+          new URL(req.url).searchParams.get('prop') === 'text|revid|tocdata|properties',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Stubby',
+              pageid: 42,
+              revid: 999,
+              text: '<p>Lead.</p><h2>First</h2><p>Body.</p>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () => new Response('unexpected revids lookup', { status: 500 }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await svc.getSections('Stubby', 'en', createMockContext());
+    expect(result.sections).toEqual([{ index: 1, number: '1', title: 'First', level: 2 }]);
+    expect(http.calls).toHaveLength(2);
+  });
 });

@@ -659,6 +659,61 @@ describe('wikipediaGetPageviews', () => {
       error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_title' } },
     });
   });
+
+  it('resolves mobile .m. URLs with follow_redirects: false without altering access, emits oldid notice, and rejects conflicts (#131)', async () => {
+    const getPageviewsFn = vi.fn().mockResolvedValue({
+      title: 'Seattle',
+      language: 'fr',
+      project: 'fr.wikipedia',
+      access: 'all-access',
+      agent: 'user',
+      granularity: 'daily',
+      start: '2026-07-01',
+      end: '2026-07-02',
+      total: 100,
+      peak: { date: '2026-07-01', views: 60 },
+      items: [
+        { date: '2026-07-01', views: 60 },
+        { date: '2026-07-02', views: 40 },
+      ],
+      noViews: false,
+      partialMonthlyEdges: false,
+    });
+    mockWikipediaService({ getPageviews: getPageviewsFn });
+
+    const res = await runToolContract(wikipediaGetPageviews, {
+      title: 'https://fr.m.wikipedia.org/w/index.php?title=Seattle&oldid=1392448055',
+      start: '2026-07-01',
+      end: '2026-07-02',
+      follow_redirects: false,
+    });
+    expect(res.isError).toBeFalsy();
+    expect(getPageviewsFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Seattle',
+        language: 'fr',
+        access: 'all-access',
+        followRedirects: false,
+      }),
+      expect.anything(),
+    );
+    expect(res.structuredContent).toMatchObject({
+      access: 'all-access',
+      notice: expect.stringMatching(/oldid[\s\S]*date range/i),
+    });
+    expect(joinedText(res.content)).toContain('oldid');
+
+    const conflict = await runToolContract(wikipediaGetPageviews, {
+      title: 'https://fr.wikipedia.org/wiki/Paris',
+      language: 'en',
+      start: '2026-07-01',
+      end: '2026-07-02',
+    });
+    expect(conflict.isError).toBe(true);
+    expect(conflict.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_language' } },
+    });
+  });
 });
 
 describe('wikipedia_get_pageviews host gating', () => {

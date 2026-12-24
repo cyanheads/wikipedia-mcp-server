@@ -19,10 +19,13 @@ import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { wikipediaGetArticle } from '@/mcp-server/tools/definitions/wikipedia-get-article.tool.js';
 import { wikipediaGetReferences } from '@/mcp-server/tools/definitions/wikipedia-get-references.tool.js';
 import {
+  extractReferences,
   getWikipediaService,
   initWikipediaService,
+  type ReferenceParent,
 } from '@/services/wikipedia/wikipedia-service.js';
 import { parseInlineText, parseTargets, readBackText } from '../../../helpers/commonmark.js';
+import { expectLinearGrowth } from '../../../helpers/cpu-growth.js';
 import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
 /** A trimmed `action=parse` capture: `{ source, parse }` (see each file's `source` for URL and date). */
@@ -107,6 +110,7 @@ type Page = {
     urls?: string[];
     dois?: string[];
     work_ids?: string[];
+    parent?: ReferenceParent;
   }>;
   works: Array<{ id: string; text: string; urls?: string[]; dois?: string[] }>;
   next_cursor?: string;
@@ -1208,5 +1212,449 @@ describe('wikipedia_get_references — revision_id wiring and cursor interaction
       },
     });
     expect(http.calls.length).toBe(callsBefore);
+  });
+});
+
+describe('wikipedia_get_references — Cite sub-references (#124)', () => {
+  /**
+   * Real Extension:Cite HTML shapes captured from `en.wikipedia.org` `Moon` (rev 1392864377) and
+   * grouped `data-mw-group="lower-alpha"` sub-references from live MediaWiki Cite parse:
+   * - grouped un-ID'd parent (`lower-alpha` -> `[a.1]`, `[a.2]`)
+   * - ID'd parent (`cite_note-k502-35`, `[31]`) with two sub-references (`[31.1]`, `[31.2]`)
+   * - un-ID'd parent (Connors 2023) with two sub-references (`[35.1]`, `[35.2]`)
+   * - bare `<li>` with neither `id` nor sub-references (must be skipped)
+   * - ordinary footnote (`cite_note-plain-43`, `[36]`) without sub-references
+   */
+  const SUBREF_HTML = [
+    '<div class="mw-content-ltr mw-parser-output" lang="en" dir="ltr">',
+    '<p>Notes<sup id="cite&#95;ref-2" class="reference"><a href="#cite_note-2"><span class="cite-bracket">&#91;</span>a.1<span class="cite-bracket">&#93;</span></a></sup>',
+    '<sup id="cite&#95;ref-3" class="reference"><a href="#cite_note-3"><span class="cite-bracket">&#91;</span>a.2<span class="cite-bracket">&#93;</span></a></sup>',
+    '<sup id="cite&#95;ref-k502&#95;35-0" class="reference"><a href="#cite_note-k502-35"><span class="cite-bracket">&#91;</span>31<span class="cite-bracket">&#93;</span></a></sup>',
+    '<sup id="cite&#95;ref-36" class="reference"><a href="#cite_note-36"><span class="cite-bracket">&#91;</span>31.1<span class="cite-bracket">&#93;</span></a></sup>',
+    '<sup id="cite&#95;ref-37" class="reference"><a href="#cite_note-37"><span class="cite-bracket">&#91;</span>31.2<span class="cite-bracket">&#93;</span></a></sup>',
+    '<sup id="cite&#95;ref-42" class="reference"><a href="#cite_note-42"><span class="cite-bracket">&#91;</span>35.1<span class="cite-bracket">&#93;</span></a></sup>',
+    '<sup id="cite&#95;ref-190" class="reference"><a href="#cite_note-190"><span class="cite-bracket">&#91;</span>35.2<span class="cite-bracket">&#93;</span></a></sup>',
+    '<sup id="cite&#95;ref-plain&#95;43-0" class="reference"><a href="#cite_note-plain-43"><span class="cite-bracket">&#91;</span>36<span class="cite-bracket">&#93;</span></a></sup>.</p>',
+    '<div class="mw-references-wrap"><ol class="references" data-mw-group="lower-alpha">',
+    '<li><span class="mw-cite-backlink">^</span> <span class="reference-text">Group parent text.</span>',
+    '<ol class="mw-subreference-list"><li id="cite&#95;note-2"><span class="mw-cite-backlink"><b><a href="#cite_ref-2">^</a></b></span> <span class="reference-text">p. 1</span></li>',
+    '<li id="cite&#95;note-3"><span class="mw-cite-backlink"><b><a href="#cite_ref-3">^</a></b></span> <span class="reference-text">p. 2 <a rel="nofollow" class="external text" href="https://example.org/sub">Sub</a></span></li>',
+    '</ol></li>',
+    '</ol></div>',
+    '<div class="mw-references-wrap"><ol class="references">',
+    '<li id="cite&#95;note-k502-35"><span class="mw-cite-backlink"><b><a href="#cite_ref-k502_35-0">^</a></b></span> <span class="reference-text"><cite id="CITEREFMetzgerGrundySykesStern2022" class="citation journal cs1">Metzger, Philip T. (2022). <a rel="nofollow" class="external text" href="https://linkinghub.elsevier.com/retrieve/pii/S0019103521004206">"Moons are planets"</a>. <i>Icarus</i>. <a href="/wiki/Doi_(identifier)">doi</a>:<a rel="nofollow" class="external text" href="https://doi.org/10.1016%2Fj.icarus.2021.114768">10.1016/j.icarus.2021.114768</a>.</cite></span>',
+    '<ol class="mw-subreference-list"><li id="cite&#95;note-36"><span class="mw-cite-backlink"><b><a href="#cite_ref-36">^</a></b></span> <span class="reference-text">p. 7</span></li>',
+    '<li id="cite&#95;note-37"><span class="mw-cite-backlink"><b><a href="#cite_ref-37">^</a></b></span> <span class="reference-text">p. 25</span></li>',
+    '</ol></li>',
+    '<li><span class="mw-cite-backlink">^</span> <span class="reference-text"><cite id="CITEREFConnors2023" class="citation cs1">Connors, Nicholas (2023). "Barycenter of the Earth-Moon System". <a href="/wiki/Bibcode_(identifier)">Bibcode</a>:<a rel="nofollow" class="external text" href="https://scixplorer.org/abs/2023els..book...69C">2023els..book...69C</a>. <a href="/wiki/Doi_(identifier)">doi</a>:<a rel="nofollow" class="external text" href="https://doi.org/10.1007%2F978-3-319-14541-9_151">10.1007/978-3-319-14541-9_151</a>.</cite></span>',
+    '<ol class="mw-subreference-list"><li id="cite&#95;note-42"><span class="mw-cite-backlink"><b><a href="#cite_ref-42">^</a></b></span> <span class="reference-text">p. 70</span></li>',
+    '<li id="cite&#95;note-190"><span class="mw-cite-backlink"><b><a href="#cite_ref-190">^</a></b></span> <span class="reference-text">p. 69</span></li>',
+    '</ol></li>',
+    '<li><span class="mw-cite-backlink">^</span> <span class="reference-text">Bare orphan item without id or sub-references.</span></li>',
+    '<li id="cite&#95;note-plain-43"><span class="mw-cite-backlink"><b><a href="#cite_ref-plain_43-0">^</a></b></span> <span class="reference-text">Ordinary footnote.</span></li>',
+    '</ol></div></div>',
+  ].join('\n');
+
+  it('emits IDd parents, nested sub-references, grouped sub-references, and un-IDd parents in document order while skipping bare items', async () => {
+    stubParse('en.wikipedia.org', () => ({
+      parse: { title: 'Moon', pageid: 19331, revid: 1392864377, text: SUBREF_HTML },
+    }));
+    const result = await runToolContract(wikipediaGetReferences, { title: 'Moon', limit: 50 });
+    const out = page(result);
+
+    expect(out.total_references).toBe(8);
+    expect(out.references.map((entry) => [entry.id, entry.group, entry.label])).toEqual([
+      ['cite_note-2', 'lower-alpha', 'a.1'],
+      ['cite_note-3', 'lower-alpha', 'a.2'],
+      ['cite_note-k502-35', undefined, '31'],
+      ['cite_note-36', undefined, '31.1'],
+      ['cite_note-37', undefined, '31.2'],
+      ['cite_note-42', undefined, '35.1'],
+      ['cite_note-190', undefined, '35.2'],
+      ['cite_note-plain-43', undefined, '36'],
+    ]);
+
+    // Grouped un-ID'd parent: sub-ref inherits group, omits parent.id and parent.label.
+    expect(out.references[0]).toEqual({
+      id: 'cite_note-2',
+      group: 'lower-alpha',
+      label: 'a.1',
+      text: 'p. 1',
+      parent: { text: 'Group parent text.' },
+    });
+    expect(out.references[1]).toEqual({
+      id: 'cite_note-3',
+      group: 'lower-alpha',
+      label: 'a.2',
+      text: 'p. 2 Sub',
+      urls: ['https://example.org/sub'],
+      parent: { text: 'Group parent text.' },
+    });
+
+    // ID'd parent: emitted once without `parent`, followed by sub-refs carrying parent.id & parent.label.
+    const metzgerText =
+      'Metzger, Philip T. (2022). "Moons are planets". Icarus. doi:10.1016/j.icarus.2021.114768.';
+    const metzgerUrls = [
+      'https://linkinghub.elsevier.com/retrieve/pii/S0019103521004206',
+      'https://doi.org/10.1016%2Fj.icarus.2021.114768',
+    ];
+    const metzgerDois = ['10.1016/j.icarus.2021.114768'];
+    expect(out.references[2]).toEqual({
+      id: 'cite_note-k502-35',
+      label: '31',
+      text: metzgerText,
+      urls: metzgerUrls,
+      dois: metzgerDois,
+    });
+    expect(out.references[3]).toEqual({
+      id: 'cite_note-36',
+      label: '31.1',
+      text: 'p. 7',
+      parent: {
+        id: 'cite_note-k502-35',
+        label: '31',
+        text: metzgerText,
+        urls: metzgerUrls,
+        dois: metzgerDois,
+      },
+    });
+    expect(out.references[4]).toEqual({
+      id: 'cite_note-37',
+      label: '31.2',
+      text: 'p. 25',
+      parent: {
+        id: 'cite_note-k502-35',
+        label: '31',
+        text: metzgerText,
+        urls: metzgerUrls,
+        dois: metzgerDois,
+      },
+    });
+
+    // Un-ID'd parent (Connors 2023): not emitted standalone; sub-refs carry parent without id/label.
+    const connorsParent = {
+      text: 'Connors, Nicholas (2023). "Barycenter of the Earth-Moon System". Bibcode:2023els..book...69C. doi:10.1007/978-3-319-14541-9_151.',
+      urls: [
+        'https://scixplorer.org/abs/2023els..book...69C',
+        'https://doi.org/10.1007%2F978-3-319-14541-9_151',
+      ],
+      dois: ['10.1007/978-3-319-14541-9_151'],
+    };
+    expect(out.references[5]).toEqual({
+      id: 'cite_note-42',
+      label: '35.1',
+      text: 'p. 70',
+      parent: connorsParent,
+    });
+    expect(out.references[6]).toEqual({
+      id: 'cite_note-190',
+      label: '35.2',
+      text: 'p. 69',
+      parent: connorsParent,
+    });
+
+    // Ordinary footnote omits `parent` on both surfaces.
+    expect(out.references[7]).toEqual({
+      id: 'cite_note-plain-43',
+      label: '36',
+      text: 'Ordinary footnote.',
+    });
+    const markdown = text(result);
+    expect(markdown).toContain('- \\[36\\] cite\\_note-plain-43\n  Ordinary footnote.');
+    expect(markdown.split('- \\[36\\] cite\\_note-plain-43')[1]).not.toContain('Parent');
+  });
+
+  it('strips ol.mw-subreference-list before parent fallback extraction when span.reference-text is absent', async () => {
+    const html = [
+      '<p><sup class="reference"><a href="#cite_note-p1">[1]</a></sup>',
+      '<sup class="reference"><a href="#cite_note-sub1">[1.1]</a></sup>',
+      '<sup class="reference"><a href="#cite_note-sub2">[2.1]</a></sup></p>',
+      '<ol class="references">',
+      '<li id="cite_note-p1">Parent only <a rel="nofollow" class="external text" href="https://example.org/p1">P1</a> <a rel="nofollow" class="external text" href="https://doi.org/10.1000/p1">doi</a> <a href="#CITEREFP1">P1</a>',
+      '<ol class="mw-subreference-list"><li id="cite_note-sub1">Sub only <a rel="nofollow" class="external text" href="https://example.org/s1">S1</a> <a rel="nofollow" class="external text" href="https://doi.org/10.1000/s1">doi</a> <a href="#CITEREFS1">S1</a></li></ol></li>',
+      '<li>Un-IDd parent <a rel="nofollow" class="external text" href="https://example.org/p2">P2</a>',
+      '<ol class="mw-subreference-list"><li id="cite_note-sub2">Sub two <a rel="nofollow" class="external text" href="https://example.org/s2">S2</a></li></ol></li>',
+      '</ol>',
+      '<ul><li><cite id="CITEREFP1">Work P1.</cite></li><li><cite id="CITEREFS1">Work S1.</cite></li></ul>',
+    ].join('');
+    stubParse('en.wikipedia.org', () => ({
+      parse: { title: 'Fallback', pageid: 1, revid: 9, text: html },
+    }));
+    const out = page(await runToolContract(wikipediaGetReferences, { title: 'Fallback' }));
+
+    expect(out.total_references).toBe(3);
+    expect(out.references[0]).toEqual({
+      id: 'cite_note-p1',
+      label: '1',
+      text: 'Parent only P1 doi P1',
+      urls: ['https://example.org/p1', 'https://doi.org/10.1000/p1'],
+      dois: ['10.1000/p1'],
+      work_ids: ['CITEREFP1'],
+    });
+    expect(out.references[1]).toEqual({
+      id: 'cite_note-sub1',
+      label: '1.1',
+      text: 'Sub only S1 doi S1',
+      urls: ['https://example.org/s1', 'https://doi.org/10.1000/s1'],
+      dois: ['10.1000/s1'],
+      work_ids: ['CITEREFS1'],
+      parent: {
+        id: 'cite_note-p1',
+        label: '1',
+        text: 'Parent only P1 doi P1',
+        urls: ['https://example.org/p1', 'https://doi.org/10.1000/p1'],
+        dois: ['10.1000/p1'],
+        work_ids: ['CITEREFP1'],
+      },
+    });
+    expect(out.references[2]).toEqual({
+      id: 'cite_note-sub2',
+      label: '2.1',
+      text: 'Sub two S2',
+      urls: ['https://example.org/s2'],
+      parent: {
+        text: 'Un-IDd parent P2',
+        urls: ['https://example.org/p2'],
+      },
+    });
+  });
+
+  it('resolves parent.work_ids into page.works across page boundaries and for un-IDd parents without duplicates', async () => {
+    const html = [
+      '<p><sup class="reference"><a href="#cite_note-1">[1]</a></sup>',
+      '<sup class="reference"><a href="#cite_note-2">[1.1]</a></sup>',
+      '<sup class="reference"><a href="#cite_note-3">[2.1]</a></sup></p>',
+      '<ol class="references">',
+      '<li id="cite_note-1"><span class="reference-text"><a href="#CITEREFAlpha2020">Alpha 2020</a>.</span>',
+      '<ol class="mw-subreference-list"><li id="cite_note-2"><span class="reference-text">p. 12</span></li></ol></li>',
+      '<li><span class="reference-text"><a href="#CITEREFBeta2021">Beta 2021</a>.</span>',
+      '<ol class="mw-subreference-list"><li id="cite_note-3"><span class="reference-text">cf. <a href="#CITEREFBeta2021">Beta 2021</a>; <a href="#CITEREFGamma2022">Gamma 2022</a>.</span></li></ol></li>',
+      '<li><span class="reference-text"><a href="#CITEREFOrphan2023">Orphan 2023</a>.</span><ol class="mw-subreference-list"></ol></li>',
+      '</ol>',
+      '<ul>',
+      '<li><cite id="CITEREFAlpha2020">Alpha, A. (2020). First Book.</cite></li>',
+      '<li><cite id="CITEREFBeta2021">Beta, B. (2021). Second Book.</cite></li>',
+      '<li><cite id="CITEREFGamma2022">Gamma, G. (2022). Third Book.</cite></li>',
+      '<li><cite id="CITEREFOrphan2023">Orphan, O. (2023). Unused.</cite></li>',
+      '</ul>',
+    ].join('');
+    stubParse('en.wikipedia.org', () => ({
+      parse: { title: 'WorksPaging', pageid: 2, revid: 11, text: html },
+    }));
+
+    const pages = (await walk('WorksPaging', 'en', 1)).map(page);
+    expect(pages).toHaveLength(3);
+
+    // Page 1: ID'd parent.
+    expect(pages[0]!.references.map((entry) => entry.id)).toEqual(['cite_note-1']);
+    expect(pages[0]!.works.map((work) => work.id)).toEqual(['CITEREFAlpha2020']);
+
+    // Page 2: sub-reference alone on a later page still resolves parent's work_id.
+    expect(pages[1]!.references).toEqual([
+      {
+        id: 'cite_note-2',
+        label: '1.1',
+        text: 'p. 12',
+        parent: {
+          id: 'cite_note-1',
+          label: '1',
+          text: 'Alpha 2020.',
+          work_ids: ['CITEREFAlpha2020'],
+        },
+      },
+    ]);
+    expect(pages[1]!.works).toEqual([
+      { id: 'CITEREFAlpha2020', text: 'Alpha, A. (2020). First Book.' },
+    ]);
+
+    // Page 3: sub-reference of an un-ID'd parent resolves both own and parent work_ids, deduplicated.
+    expect(pages[2]!.references).toEqual([
+      {
+        id: 'cite_note-3',
+        label: '2.1',
+        text: 'cf. Beta 2021; Gamma 2022.',
+        work_ids: ['CITEREFBeta2021', 'CITEREFGamma2022'],
+        parent: {
+          text: 'Beta 2021.',
+          work_ids: ['CITEREFBeta2021'],
+        },
+      },
+    ]);
+    expect(pages[2]!.works.map((work) => work.id)).toEqual(['CITEREFBeta2021', 'CITEREFGamma2022']);
+
+    // Empty ol.mw-subreference-list on an un-ID'd parent does not resolve orphan work into extractReferences.
+    expect(extractReferences(html).works.has('CITEREFOrphan2023')).toBe(false);
+  });
+
+  it('keeps ordinary nested lists inside span.reference-text alongside a sibling ol.mw-subreference-list', async () => {
+    const html = [
+      '<p><sup class="reference"><a href="#cite_note-1">[1]</a></sup>',
+      '<sup class="reference"><a href="#cite_note-2">[1.1]</a></sup></p>',
+      '<ol class="references">',
+      '<li id="cite_note-1"><span class="reference-text">Sources:<ol start="2"><li>Edition A.</li><li>Edition B.</li></ol></span>',
+      '<ol class="mw-subreference-list"><li id="cite_note-2"><span class="reference-text">Pages:<ul><li>p. 3</li><li>p. 4</li></ul></span></li></ol></li>',
+      '</ol>',
+    ].join('');
+    stubParse('en.wikipedia.org', () => ({
+      parse: { title: 'NestedWithSub', pageid: 3, revid: 13, text: html },
+    }));
+    const out = page(await runToolContract(wikipediaGetReferences, { title: 'NestedWithSub' }));
+
+    expect(out.total_references).toBe(2);
+    expect(out.references[0]).toEqual({
+      id: 'cite_note-1',
+      label: '1',
+      text: 'Sources:\n\n2. Edition A.\n3. Edition B.',
+    });
+    expect(out.references[1]).toEqual({
+      id: 'cite_note-2',
+      label: '1.1',
+      text: 'Pages:\n\n- p. 3\n- p. 4',
+      parent: {
+        id: 'cite_note-1',
+        label: '1',
+        text: 'Sources:\n\n2. Edition A.\n3. Edition B.',
+      },
+    });
+  });
+
+  it('renders all parent fields in content[] with exact CommonMark text and link round-trip parity', async () => {
+    const parentUrl = 'https://example.org/wiki/M*A*S*H_(TV_series)?a=1&b=2';
+    const parentDoiUrl = 'https://doi.org/10.1007%2F978-3-319-14541-9_151';
+    const subUrl = 'https://example.org/Star-Repair_-_Sub.pdf';
+    const subDoiUrl = 'https://doi.org/10.1016%2Fj.icarus.2021.114768';
+    const html = [
+      '<p><sup class="reference"><a href="#cite_note-k_1">[1]</a></sup>',
+      '<sup class="reference"><a href="#cite_note-s_1">[1.1]</a></sup>',
+      '<sup class="reference"><a href="#cite_note-s_2">[2.1]</a></sup></p>',
+      '<ol class="references">',
+      `<li id="cite_note-k_1"><span class="reference-text">Parent *text* &amp; [note]:<ul><li>One<ol><li>Sub-item</li></ol></li><li>Two</li></ul> <a rel="nofollow" class="external text" href="https://example.org/wiki/M*A*S*H_(TV_series)?a=1&amp;b=2">Link</a> <a rel="nofollow" class="external text" href="${parentDoiUrl}">doi</a> <a rel="nofollow" class="external text" href="//example.org/p_-_rel">rel</a> <a href="#CITEREFParent2020">Parent 2020</a></span>`,
+      `<ol class="mw-subreference-list"><li id="cite_note-s_1"><span class="reference-text">p. 7 *quoted* <a rel="nofollow" class="external text" href="${subUrl}">PDF</a> <a rel="nofollow" class="external text" href="${subDoiUrl}">doi</a> <a href="#CITEREFSub2021">Sub 2021</a></span></li></ol></li>`,
+      '<li><span class="reference-text">Bare *parent* text.</span>',
+      '<ol class="mw-subreference-list"><li id="cite_note-s_2"><span class="reference-text">p. 9</span></li></ol></li>',
+      '</ol>',
+      '<ul><li><cite id="CITEREFParent2020">Parent Work.</cite></li><li><cite id="CITEREFSub2021">Sub Work.</cite></li></ul>',
+    ].join('');
+    stubParse('en.wikipedia.org', () => ({
+      parse: { title: 'RoundTrip', pageid: 4, revid: 17, text: html },
+    }));
+
+    const result = await runToolContract(wikipediaGetReferences, { title: 'RoundTrip' });
+    const out = page(result);
+    const markdown = text(result);
+
+    // Every absolute http(s) URL (article, revision, parent entry, sub-ref, sub-ref parent) links verbatim.
+    const targets = parseTargets(markdown);
+    expect(targets.map((target) => target.href)).toEqual([
+      out.url,
+      'https://en.wikipedia.org/w/index.php?oldid=17',
+      parentUrl,
+      parentDoiUrl,
+      subUrl,
+      subDoiUrl,
+      parentUrl,
+      parentDoiUrl,
+    ]);
+    expect(targets.every((target) => target.kind === 'link')).toBe(true);
+
+    // CommonMark text round-trip preserves parent id, label, nested list, protocol-relative URL, DOIs, and Work IDs.
+    const readBack = readBackText(markdown);
+    expect(readBack).toContain('[1.1] cite_note-s_1');
+    expect(readBack).toContain('p. 7 *quoted* PDF doi Sub 2021');
+    expect(readBack).toContain('DOI: 10.1016/j.icarus.2021.114768');
+    expect(readBack).toContain('Work: CITEREFSub2021');
+    expect(readBack).toContain('Parent: [1] cite_note-k_1');
+    expect(readBack).toContain('Parent *text* & [note]:');
+    expect(readBack).toContain('- One\n  1. Sub-item\n- Two');
+    expect(readBack).toContain('Parent URL: //example.org/p_-_rel');
+    expect(readBack).toContain('Parent DOI: 10.1007/978-3-319-14541-9_151');
+    expect(readBack).toContain('Parent Work: CITEREFParent2020');
+    expect(readBack).toContain('[2.1] cite_note-s_2\np. 9\nParent:\nBare *parent* text.');
+  });
+
+  describe('sub-reference scanner stays linear in payload size', () => {
+    const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+
+    it.each([
+      [
+        'repeated unclosed mw-subreference-list openers',
+        (n: number) =>
+          `<ol class="references"><li><span class="reference-text">P</span>${fill('<ol class="mw-subreference-list">', n)}</li></ol>`,
+      ],
+      [
+        'unclosed sub-list with unclosed li openers',
+        (n: number) =>
+          `<ol class="references"><li><span class="reference-text">P</span><ol class="mw-subreference-list">${fill('<li id="cite_note-x">', n)}</ol></li></ol>`,
+      ],
+      [
+        'many valid sub-references under one parent',
+        (n: number) =>
+          `<ol class="references"><li><span class="reference-text">P</span><ol class="mw-subreference-list">${fill('<li id="cite_note-x"><span class="reference-text">p</span></li>', n)}</ol></li></ol>`,
+      ],
+    ])(
+      'scales linearly on %s',
+      (_name, shape) => {
+        expectLinearGrowth(extractReferences, shape, 1_250);
+      },
+      0,
+    );
+  });
+});
+
+describe('wikipedia_get_references — article URL inputs & cursor equivalence (#131)', () => {
+  const twoRefHtml =
+    '<p><sup class="reference"><a href="#cite_note-1">[1]</a></sup><sup class="reference"><a href="#cite_note-2">[2]</a></sup></p>' +
+    '<ol class="references">' +
+    '<li id="cite_note-1"><span class="reference-text">Ref one.</span></li>' +
+    '<li id="cite_note-2"><span class="reference-text">Ref two.</span></li>' +
+    '</ol>';
+
+  it('redeems references cursors interchangeably between URL and plain title in both directions and enforces ?oldid= conflicts', async () => {
+    stubParse('en.wikipedia.org', () => ({
+      parse: { title: 'Great Seattle Fire', pageid: 787457, revid: 1392448055, text: twoRefHtml },
+    }));
+
+    // Page 1 URL → Page 2 plain title
+    const p1Url = await runToolContract(wikipediaGetReferences, {
+      title: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire#References',
+      limit: 1,
+    });
+    expect(p1Url.isError).toBeFalsy();
+    const out1 = page(p1Url);
+    expect(out1.next_cursor).toBeTruthy();
+
+    const p2Plain = await runToolContract(wikipediaGetReferences, {
+      title: 'Great Seattle Fire',
+      cursor: out1.next_cursor,
+      limit: 1,
+    });
+    expect(p2Plain.isError).toBeFalsy();
+    expect(page(p2Plain).references.map((r) => r.id)).toEqual(['cite_note-2']);
+
+    // Page 1 plain title → Page 2 URL
+    const p1Plain = await runToolContract(wikipediaGetReferences, {
+      title: 'Great Seattle Fire',
+      limit: 1,
+    });
+    const cursorFromPlain = page(p1Plain).next_cursor;
+    expect(cursorFromPlain).toBeTruthy();
+
+    const p2Url = await runToolContract(wikipediaGetReferences, {
+      title: 'https://en.m.wikipedia.org/w/index.php?title=Great+Seattle+Fire',
+      cursor: cursorFromPlain,
+      limit: 1,
+    });
+    expect(p2Url.isError).toBeFalsy();
+    expect(page(p2Url).references.map((r) => r.id)).toEqual(['cite_note-2']);
+
+    // Conflicting revision_id + ?oldid= fails invalid_revision_id pre-fetch.
+    const revConflict = await runToolContract(wikipediaGetReferences, {
+      title: 'https://en.wikipedia.org/w/index.php?title=Great_Seattle_Fire&oldid=1392448055',
+      revision_id: 999,
+    });
+    expect(revConflict.isError).toBe(true);
+    expect(revConflict.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_revision_id' } },
+    });
   });
 });

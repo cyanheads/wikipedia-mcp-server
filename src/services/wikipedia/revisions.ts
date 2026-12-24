@@ -290,9 +290,12 @@ export function decodeRevisionsCursor(
  * Normalize raw MediaWiki `revisions[]` items into {@link RevisionEntry} records.
  *
  * Preserves empty edit summaries (`comment: ""`) and zero-byte revisions (`size: 0`), omits
- * `parent_id` when `parentid` is `0` (initial revision), and replaces revision-deleted `user` /
- * `comment` values with `user_hidden: true` / `comment_hidden: true`. Throws `ServiceUnavailable`
- * when a revision lacks a numeric `revid` or string `timestamp` rather than fabricating identifiers.
+ * `parent_id` when `parentid` is `0` (initial revision), attaches `tags` only when non-empty
+ * string entries are present in upstream order (including on revision-deleted rows, never
+ * fabricating `tags: []` for empty or sparse upstream rows), and replaces revision-deleted
+ * `user` / `comment` values with `user_hidden: true` / `comment_hidden: true`. Throws
+ * `ServiceUnavailable` when a revision lacks a numeric `revid` or string `timestamp` rather than
+ * fabricating identifiers.
  */
 export function normalizeRevisionEntries(
   rawRevisions: readonly ActionRevisionItemRaw[],
@@ -307,6 +310,10 @@ export function normalizeRevisionEntries(
         'Wikipedia revisions API returned a revision with no valid timestamp.',
       );
     }
+
+    const tags = Array.isArray(raw.tags)
+      ? raw.tags.filter((tag): tag is string => typeof tag === 'string' && tag.length > 0)
+      : [];
 
     const entry: RevisionEntry = {
       revision_id: String(raw.revid),
@@ -326,6 +333,7 @@ export function normalizeRevisionEntries(
           : {}),
       ...(typeof raw.size === 'number' && Number.isFinite(raw.size) ? { size: raw.size } : {}),
       minor: Boolean(raw.minor),
+      ...(tags.length > 0 ? { tags } : {}),
     };
     entries.push(entry);
   }

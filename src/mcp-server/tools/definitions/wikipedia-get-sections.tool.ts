@@ -6,18 +6,15 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown, quotedNotice, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
-import {
-  parseRevisionId,
-  revisionIdInputField,
-  revisionUrlOutput,
-} from '@/mcp-server/tools/utils/revision-id.js';
+import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { revisionIdInputField, revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
   variantInput,
   variantOutput,
 } from '@/mcp-server/tools/utils/script-variant.js';
+import { resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
 import {
   getWikipediaService,
   isBlankTitle,
@@ -62,10 +59,10 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
     title: z
       .string()
       .describe(
-        'Article title (e.g. "Python (programming language)"). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
+        'Article title (e.g. "Python (programming language)") or a Wikipedia article URL (/wiki/<title>, /<variant>/<title>, or /w/index.php?title=<title>). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
     revision_id: revisionIdInputField,
-    language: languageInput,
+    language: readLanguageInput,
     variant: variantInput,
   }),
   output: z.object({
@@ -158,7 +155,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
     {
       reason: 'invalid_title',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, is an interwiki link such as "wikt:cat", or is a malformed or unsupported Wikipedia URL (non-edition/non-Wikipedia host, userinfo, non-default port, missing title, or Special:Permalink).',
       recovery:
         'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
     },
@@ -172,19 +169,19 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
     {
       reason: 'invalid_language',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      when: 'The language is not a valid BCP 47 code, names a Wikipedia edition that does not exist, or conflicts with the edition in a Wikipedia article URL.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
     {
       reason: 'invalid_variant',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      when: 'The variant is not one the language edition converts to, the edition has no script variants, or variant conflicts with a variant-path Wikipedia URL.',
       recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
     },
     {
       reason: 'invalid_revision_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The revision_id is not a positive safe integer.',
+      when: 'The revision_id or URL ?oldid= parameter is not a positive safe integer, or revision_id conflicts with ?oldid= in the URL.',
       recovery:
         'Pass a positive integer revision_id from wikipedia_get_revisions or a prior read, or omit revision_id for the current revision.',
       thrownBy: 'service',
@@ -208,9 +205,29 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
   ],
 
   async handler(input, ctx) {
-    const { language } = input;
     const svc = getWikipediaService();
-    const revisionId = parseRevisionId(input.revision_id);
+    const resolved = await resolveTitleUrl(
+      svc,
+      {
+        title: input.title,
+        language: input.language,
+        supportsVariant: true,
+        variant: input.variant,
+        supportsRevisionId: true,
+        revisionId: input.revision_id,
+      },
+      ctx,
+    );
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_title') {
+        throw ctx.fail('invalid_title', resolved.message, resolved.data);
+      }
+      if (resolved.reason === 'invalid_language') {
+        throw ctx.fail('invalid_language', resolved.message, resolved.data);
+      }
+      throw ctx.fail('invalid_variant', resolved.message, resolved.data);
+    }
+    const { title, language, urlVariant, revisionId } = resolved;
 
     if (isMalformedLanguage(language)) {
       throw ctx.fail(
@@ -229,7 +246,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
 
     // Reject a blank/whitespace-only title before any fetch — the parse API otherwise returns a
     // generic "Bad title" error that bypasses this tool's typed contract.
-    if (isBlankTitle(input.title)) {
+    if (isBlankTitle(title)) {
       throw ctx.fail(
         'not_found',
         'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
@@ -243,21 +260,24 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
 
     // Reject a title MediaWiki cannot name a page with, before any fetch — the parse API otherwise
     // answers `invalidtitle`, and `Cat|Dog` resolves to a different article entirely.
-    if (isInvalidTitle(input.title)) {
+    if (isInvalidTitle(title)) {
       throw ctx.fail(
         'invalid_title',
-        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
-        { title: input.title },
+        `Article title "${title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title },
       );
     }
 
     // Every gate before the read has passed; an unchecked code would read as applied upstream.
-    const check = await checkVariant(svc, language, input.variant, ctx);
-    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
-    const { variant } = check;
+    let variant = urlVariant;
+    if (!variant) {
+      const check = await checkVariant(svc, language, input.variant, ctx);
+      if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+      variant = check.variant;
+    }
 
     ctx.log.info('Fetching sections', {
-      title: input.title,
+      title,
       language,
       variant,
       ...(revisionId !== undefined && { revisionId }),
@@ -265,11 +285,11 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
 
     let result: Awaited<ReturnType<typeof svc.getSections>>;
     try {
-      result = await svc.getSections(input.title, language, ctx, variant, revisionId);
+      result = await svc.getSections(title, language, ctx, variant, revisionId);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
-          title: input.title,
+          title,
           language,
           recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
         });
@@ -284,10 +304,10 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       throw ctx.fail(
         'no_sections',
         result.disambiguation
-          ? `"${input.title}"${revSuffix} is a disambiguation page with no sections: it lists the articles the title can refer to.`
-          : `Article "${input.title}"${revSuffix} exists but has no sections. It may be a stub.`,
+          ? `"${title}"${revSuffix} is a disambiguation page with no sections: it lists the articles the title can refer to.`
+          : `Article "${title}"${revSuffix} exists but has no sections. It may be a stub.`,
         {
-          title: input.title,
+          title,
           ...(revisionId !== undefined && { revisionId }),
           recovery: {
             hint: result.disambiguation
@@ -298,11 +318,11 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       );
     }
 
-    ctx.log.info('Sections fetched', { title: input.title, count: result.sections.length });
+    ctx.log.info('Sections fetched', { title, count: result.sections.length });
 
     // One notice call carries all active notices: a second ctx.enrich.notice() would replace the first.
     const notices: string[] = [];
-    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
+    if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
     if (result.disambiguation) {
       notices.push(
         'This is a disambiguation page: its sections group the articles the title can refer to rather than covering one topic. Use wikipedia_search_articles to find the intended article, or pass a candidate title the page lists to wikipedia_get_article.',

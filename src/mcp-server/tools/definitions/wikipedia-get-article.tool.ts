@@ -13,18 +13,16 @@ import {
   quotedNotice,
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
-import { languageInput } from '@/mcp-server/tools/utils/language-input.js';
-import {
-  parseRevisionId,
-  revisionIdInputField,
-  revisionUrlOutput,
-} from '@/mcp-server/tools/utils/revision-id.js';
+import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
+import { revisionIdInputField, revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
   variantInput,
   variantOutput,
 } from '@/mcp-server/tools/utils/script-variant.js';
+import { resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
+import { CONTENT_WARNING_TYPES } from '@/services/wikipedia/content-warnings.js';
 import {
   articleTableRead,
   getWikipediaService,
@@ -48,13 +46,13 @@ const DISAMBIGUATION_NOTICE =
 export const wikipediaGetArticle = tool('wikipedia_get_article', {
   title: 'Get Wikipedia Article',
   description:
-    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget and full_text is false, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read or full_text: true instead of the full text. Pass full_text: true on a full read (current or historical) to lift the outline budget and return the full rendered text in one call. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both paths keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, and render list items as "- " or numbered "N." lines indented two spaces per nesting level, the indent capped at 16 levels. A section read also renders wikitables as pipe-delimited rows (header row first) and infoboxes as "label: value" lines; an outer wikitable or infobox too large to include leaves a "[table omitted: N rows (table T)]" marker. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. Non-furniture unclassed tables (such as match boxes, tournament draws, and census tables) also render inline as pipe rows, and outer unclassed tables holding nested tables are read through as layout; neither receives a table_index or omission marker, leaving outer wikitable/infobox table_index values unchanged. Small inline icons (<= 30px with alt text) render as bare alt when alone in a cell or line (e.g. Yes/No, chess pieces) and as (alt) beside other text (e.g. winner ticks, cards, flags), while headings and code blocks omit icons. Section and historical article text mark Module:Chart graphics as "[chart omitted]". Current full articles omit charts, data tables, infoboxes and reference lists upstream (any leaf section left empty is named in notice), so read the section for those or call wikipedia_get_references for sources. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Clade trees have no table_index. In a section read, tables used only for layout, such as multi-column lists, keep their content as ordinary text; the current full-article path drops them, so read the section for those lists. Page furniture is omitted as well — navboxes, sidebars, barboxes, maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Cite the reported revision_id with revision_url when available. The canonical url opens the current page. A current full read also returns the revision timestamp. Redirect pages are followed automatically, and the citation fields name the target article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
+    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget and full_text is false, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read or full_text: true instead of the full text. Pass full_text: true on a full read (current or historical) to lift the outline budget and return the full rendered text in one call. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both full and section reads share the same HTML renderer: they keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, render list items as "- " or numbered "N." lines indented two spaces per nesting level (capped at 16 levels), render wikitables as pipe-delimited rows (header row first), and render infoboxes as "label: value" lines. An outer wikitable or infobox too large to include leaves "[table omitted: N rows (table T)]" on a section read or "[table omitted: N rows — call with section_index to read]" on a full read. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. Non-furniture unclassed tables (such as match boxes, tournament draws, and census tables) also render inline as pipe rows, and outer unclassed tables holding nested tables are read through as layout; neither receives a table_index or omission marker, leaving outer wikitable/infobox table_index values unchanged. Small inline icons (<= 30px with alt text) render as bare alt when alone in a cell or line (e.g. Yes/No, chess pieces) and as (alt) beside other text (e.g. winner ticks, cards, flags), while headings and code blocks omit icons. Visible Module:Chart, EasyTimeline, and Extension:Chart graphics are marked as "[chart omitted]" across section and full reads. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Ancestry charts (Ahnentafel) render once per numbered ancestor in ascending numeric order, and family tree charts list each box once in document order under "[tree chart: connecting lines omitted]". Clade trees, ancestry charts, and tree charts have no table_index or omission marker. Tables used only for layout, such as multi-column lists, keep their content as ordinary text. Reference lists are omitted; call wikipedia_get_references for sources. Page furniture is omitted from content as well — navboxes, sidebars, barboxes, maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Recognized English Wikipedia content-warning banners (ambox-speedy, ambox-delete, ambox-content, ambox-move) are reported separately in the optional warnings array across full, outline, section, and table reads (omitted when none match); absence does not mean the text is verified, non-English banner classes are not parsed, and callers reading a section should also read section_index: 0 for article-level warnings. Cite the reported revision_id with revision_url when available. The canonical url opens the current page. A current full read also returns the revision timestamp when available. Redirect pages are followed automatically, and the citation fields name the target article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
       .string()
       .describe(
-        'Article title (e.g. "Python (programming language)"). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
+        'Article title (e.g. "Python (programming language)") or a Wikipedia article URL (/wiki/<title>, /<variant>/<title>, or /w/index.php?title=<title>). A trailing #fragment is accepted and ignored; the characters < > [ ] { } and | cannot appear in a Wikipedia page name. Special: and Media: titles, and interwiki links such as "wikt:cat", name no page.',
       ),
     section_index: z
       .number()
@@ -68,7 +66,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .boolean()
       .default(false)
       .describe(
-        'Return the full rendered article text even when it exceeds the outline size budget (default false, which outlines long articles). Lifts only the outline budget on full-article reads — current reads still omit tables and charts, and historical reads still omit oversized inline tables. Has no effect when section_index is set.',
+        'Return the full rendered article text even when it exceeds the outline size budget (default false, which outlines long articles). Lifts only the outline budget on full-article reads — oversized outer tables are still omitted with a pointer to section_index, and reference lists stay on wikipedia_get_references. Has no effect when section_index is set.',
       ),
     table_index: z
       .number()
@@ -93,7 +91,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         `Rows per page of a table read (default ${PAGE_DEFAULT_LIMIT}), counted from row_offset; the header row is row 0 of the first page. Requires table_index. Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice. Each call's limit sizes its own page, so it may change between pages.`,
       ),
     revision_id: revisionIdInputField,
-    language: languageInput,
+    language: readLanguageInput,
     variant: variantInput,
   }),
   output: z.object({
@@ -148,7 +146,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     content: z
       .string()
       .describe(
-        'Plain-text article content. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Formulas read as linear text in that notation (TeX on a wiki that still serves it), with a/b for a fraction (set apart by a space from what it multiplies: 1/2 (a + b)), √(…) for a root, and parentheses grouping a numerator, denominator, or script of more than one part (x = (−b ± √(b² − 4ac))/(2a)); a display formula stands on a line of its own, as does each row of a displayed system of equations, and an inline formula stays in its sentence. Section and historical reads also carry data and non-furniture unclassed tables as | cell | cell | rows with a | --- | row under the header, and small inline icons (<= 30px) as bare alt when alone in a cell/line or (alt) beside other text. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus pointers to section_index and full_text: true.',
+        'Plain-text article content. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, data and non-furniture unclassed tables as | cell | cell | rows with a | --- | row under the header, infoboxes as "label: value" lines, small inline icons (<= 30px) as bare alt when alone in a cell/line or (alt) beside other text, visible Module:Chart/EasyTimeline/Extension:Chart graphics as "[chart omitted]", ancestry charts (Ahnentafel) once per numbered ancestor in ascending numeric order, family tree charts under "[tree chart: connecting lines omitted]", and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Formulas read as linear text in that notation (TeX on a wiki that still serves it), with a/b for a fraction (set apart by a space from what it multiplies: 1/2 (a + b)), √(…) for a root, and parentheses grouping a numerator, denominator, or script of more than one part (x = (−b ± √(b² − 4ac))/(2a)); a display formula stands on a line of its own, as does each row of a displayed system of equations, and an inline formula stays in its sentence. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus pointers to section_index and full_text: true.',
       ),
     section_title: z
       .string()
@@ -195,10 +193,35 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'ISO 8601 timestamp of that revision, for dating the content. Current full-article reads only; historical and section reads carry none.',
+        'ISO 8601 timestamp of that revision, for dating the content. Current full-article reads only (omitted if the optional revision-metadata lookup is unavailable); historical and section reads carry none.',
       ),
     language: z.string().describe('Language edition queried.'),
     variant: variantOutput,
+    warnings: z
+      .array(
+        z
+          .object({
+            type: z.enum(CONTENT_WARNING_TYPES).describe('Wikimedia message-box severity class.'),
+            text: z
+              .string()
+              .describe('Main warning message from the banner, with editor boilerplate removed.'),
+            date: z
+              .string()
+              .optional()
+              .describe('Date tag from the banner when present (e.g. "July 2025").'),
+            section: z
+              .string()
+              .optional()
+              .describe(
+                'Plain-text heading the banner sits under; absent for article-level banners above the first heading.',
+              ),
+          })
+          .describe('One recognized English Wikipedia content-warning banner.'),
+      )
+      .optional()
+      .describe(
+        'English Wikipedia content-warning banners found in the parsed HTML. Omitted when none are recognized; absence does not mean the text is verified, and non-English banner classes are not parsed. Read section_index: 0 for article-level warnings when reading another section.',
+      ),
   }),
 
   enrichment: {
@@ -206,11 +229,11 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'Near-match title resolution (naming requested and matched titles), disambiguation-page guidance, redirect guidance, empty-section disclosure on current full reads (naming leaf sections left empty after tables, charts and reference lists are omitted), disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable, or that a table read clamped limit.',
+        'Near-match title resolution (naming requested and matched titles), disambiguation-page guidance, redirect guidance, disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable, or that a table read clamped limit.',
       ),
   },
   enrichmentTrailer: {
-    // Near-match notices quote caller and matched titles, redirect guidance quotes the target section, and empty-section notices quote upstream heading names.
+    // Near-match notices quote caller and matched titles, and redirect guidance quotes the target section.
     notice: { render: quotedNotice },
   },
 
@@ -241,7 +264,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     {
       reason: 'invalid_revision_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The revision_id is not a positive safe integer.',
+      when: 'The revision_id or URL ?oldid= parameter is not a positive safe integer, or revision_id conflicts with ?oldid= in the URL.',
       recovery:
         'Pass a positive integer revision_id from wikipedia_get_revisions or a prior read, or omit revision_id for the current revision.',
       thrownBy: 'service',
@@ -264,7 +287,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     {
       reason: 'invalid_title',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, or is an interwiki link such as "wikt:cat".',
+      when: 'The title can name no page: it contains characters MediaWiki forbids in a page name, is a Special: or Media: title in any edition\'s spelling, is an interwiki link such as "wikt:cat", or is a malformed or unsupported Wikipedia URL (non-edition/non-Wikipedia host, userinfo, non-default port, missing title, or Special:Permalink).',
       recovery:
         'Use wikipedia_search_articles to find the exact article title and pass it verbatim.',
     },
@@ -278,23 +301,43 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     {
       reason: 'invalid_language',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The language is not a valid BCP 47 code, or names a Wikipedia edition that does not exist.',
+      when: 'The language is not a valid BCP 47 code, names a Wikipedia edition that does not exist, or conflicts with the edition in a Wikipedia article URL.',
       recovery: 'Use a valid BCP 47 language code such as "fr", "de", or "ja".',
     },
     {
       reason: 'invalid_variant',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The variant is not one the language edition converts to, or the edition has no script variants.',
+      when: 'The variant is not one the language edition converts to, the edition has no script variants, or variant conflicts with a variant-path Wikipedia URL.',
       recovery: 'Pass a variant code the error lists, or omit variant to read the text as stored.',
     },
   ],
 
   async handler(input, ctx) {
-    const { language } = input;
     const svc = getWikipediaService();
-    const revisionId = parseRevisionId(input.revision_id);
+    const resolved = await resolveTitleUrl(
+      svc,
+      {
+        title: input.title,
+        language: input.language,
+        supportsVariant: true,
+        variant: input.variant,
+        supportsRevisionId: true,
+        revisionId: input.revision_id,
+      },
+      ctx,
+    );
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_title') {
+        throw ctx.fail('invalid_title', resolved.message, resolved.data);
+      }
+      if (resolved.reason === 'invalid_language') {
+        throw ctx.fail('invalid_language', resolved.message, resolved.data);
+      }
+      throw ctx.fail('invalid_variant', resolved.message, resolved.data);
+    }
+    const { title, language, urlVariant, revisionId } = resolved;
     const tableRead = articleTableRead(
-      input.title,
+      title,
       language,
       input.section_index,
       input.table_index,
@@ -322,7 +365,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
 
     // Reject a blank/whitespace-only title before any fetch — once, ahead of the section/full
     // branch, so both paths get a consistent typed error instead of a leaked upstream one.
-    if (isBlankTitle(input.title)) {
+    if (isBlankTitle(title)) {
       throw ctx.fail(
         'not_found',
         'Article title must not be blank. Provide a title, or use wikipedia_search_articles to find one.',
@@ -336,19 +379,22 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
 
     // Reject a title MediaWiki cannot name a page with, before any fetch — `Cat|Dog` otherwise
     // returns the `Cat` article, and `A<B` an "exists but has no readable content" claim.
-    if (isInvalidTitle(input.title)) {
+    if (isInvalidTitle(title)) {
       throw ctx.fail(
         'invalid_title',
-        `Article title "${input.title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
-        { title: input.title },
+        `Article title "${title}" is not a valid Wikipedia page name. The characters < > [ ] { } and | are not allowed in a title, nor are percent escapes (%41), three or more tildes, or relative paths; a trailing #fragment is fine.`,
+        { title },
       );
     }
 
     // Last of the checks and before any read: every read below converts by this one variant, the
     // handler's own table-of-contents lookup included. A cursor carries none of its own.
-    const check = await checkVariant(svc, language, input.variant, ctx);
-    if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
-    const { variant } = check;
+    let variant = urlVariant;
+    if (!variant) {
+      const check = await checkVariant(svc, language, input.variant, ctx);
+      if (!check.ok) throw ctx.fail('invalid_variant', check.message, check.data);
+      variant = check.variant;
+    }
 
     // Bounds on section_index live on the schema, so they advertise themselves in inputSchema and
     // a negative or fractional value is rejected before the handler runs. Index 0 is the lead,
@@ -356,7 +402,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     if (input.section_index != null) {
       // Section-targeted path: the section plus its subsections, rendered to plain text.
       ctx.log.info('Fetching article section', {
-        title: input.title,
+        title,
         sectionIndex: input.section_index,
         language,
         variant,
@@ -365,7 +411,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       let result: Awaited<ReturnType<typeof svc.getArticleSection>>;
       try {
         result = await svc.getArticleSection(
-          input.title,
+          title,
           input.section_index,
           language,
           ctx,
@@ -376,7 +422,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
           throw ctx.fail('not_found', err.message, {
-            title: input.title,
+            title,
             language,
             recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
           });
@@ -390,7 +436,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       });
       // `notice` is last-wins, so every condition that has something to say contributes a segment.
       const notices: string[] = [];
-      if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
+      if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
       if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
       else if (result.disambiguation === undefined) {
         const pinned = revisionId ?? tableRead?.continuation?.revisionId;
@@ -420,12 +466,13 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         ...(result.revisionUrl && { revision_url: result.revisionUrl }),
         language,
         ...(variant && { variant }),
+        ...(result.warnings?.length && { warnings: result.warnings }),
       };
     }
 
     // Full-article path
     ctx.log.info('Fetching full article', {
-      title: input.title,
+      title,
       language,
       variant,
       ...(input.full_text && { fullText: true }),
@@ -433,11 +480,11 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     });
     let result: Awaited<ReturnType<typeof svc.getArticleFull>>;
     try {
-      result = await svc.getArticleFull(input.title, language, ctx, variant, revisionId);
+      result = await svc.getArticleFull(title, language, ctx, variant, revisionId);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', err.message, {
-          title: input.title,
+          title,
           language,
           recovery: { hint: 'Use wikipedia_search_articles to find the correct article title.' },
         });
@@ -450,8 +497,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     // full vs. outline against this server's domain-tuned byte budget — unless the caller passed
     // full_text: true to lift the outline budget. Section-targeted reads above never reach here.
     const originalLength = result.content.length;
-    const parts =
-      !input.full_text || revisionId === undefined ? splitArticleIntoSections(result.content) : [];
+    const parts = !input.full_text ? splitArticleIntoSections(result.content) : [];
     const seen = new Map<string, number>();
     const outlineHeadings = new Map<string, string>();
     let overflow: ReturnType<typeof outlineOnOverflow> | undefined;
@@ -484,17 +530,12 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     }
     const isOutlined = overflow?.kind === 'outline';
 
-    // In the read's variant, so its lines match the converted headings the outline names.
-    // Historical reads already carry the revision's own tocdata from action=parse&oldid.
+    // Both current and historical full reads carry the revision's own tocdata from action=parse.
     const needsToc = isOutlined || Boolean(result.redirect?.redirect_section);
-    const toc =
-      result.toc ??
-      (needsToc && revisionId === undefined
-        ? await svc.getArticleToc(result.title, language, ctx, variant)
-        : undefined);
+    const toc = result.toc;
     const redirect = result.redirects ? redirectInfo(result.redirects, toc) : result.redirect;
     const notices: string[] = [];
-    if (result.matchedTitle) notices.push(matchedTitleNotice(input.title, result.matchedTitle));
+    if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
     if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
     if (needsToc && !toc)
       notices.push(
@@ -506,24 +547,6 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
           ? `The alias targets "${redirect.redirect_section}". This remains a full-article read. Open the canonical URL or call wikipedia_get_sections${revisionId !== undefined ? ` with revision_id ${revisionId}` : ''} to locate the target.`
           : `The alias targets "${redirect.redirect_section}". This remains a full-article read; use wikipedia_get_article with section_index: ${redirect.redirect_section_index}${revisionId !== undefined ? ` and revision_id: ${revisionId}` : ''} to read that section.`,
       );
-    }
-    if (!isOutlined && revisionId === undefined) {
-      const emptyLeaves = parts
-        .filter((part, i) => {
-          if (part.level < 2 || part.body !== '') return false;
-          const next = parts[i + 1];
-          return !next || next.level <= part.level;
-        })
-        .map((part) => part.heading);
-      if (emptyLeaves.length === 1) {
-        notices.push(
-          `1 section has no text in a full read, which omits tables, charts and reference lists (${emptyLeaves[0]}); read it by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.`,
-        );
-      } else if (emptyLeaves.length > 1) {
-        notices.push(
-          `${emptyLeaves.length} sections have no text in a full read, which omits tables, charts and reference lists (${emptyLeaves.join(', ')}); read one by its section_index from wikipedia_get_sections, or list sources with wikipedia_get_references.`,
-        );
-      }
     }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 
@@ -590,6 +613,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         ...citation,
         language,
         ...(variant && { variant }),
+        ...(result.warnings?.length && { warnings: result.warnings }),
       };
     }
 
@@ -603,6 +627,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       ...citation,
       language,
       ...(variant && { variant }),
+      ...(result.warnings?.length && { warnings: result.warnings }),
     };
   },
 
@@ -646,6 +671,14 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       lines.push(
         '**Sections suggested** — use the listed section_index, or call wikipedia_get_sections for unindexed entries.',
       );
+    }
+    if (result.warnings?.length) {
+      lines.push('**Warnings:**');
+      for (const warning of result.warnings) {
+        const section = warning.section ? ` (${escapeMarkdown(warning.section)})` : '';
+        const date = warning.date ? ` (${escapeMarkdown(warning.date)})` : '';
+        lines.push(`- **${warning.type}**${section}: ${escapeMarkdown(warning.text)}${date}`);
+      }
     }
     lines.push('');
     // Prose escapes like every other upstream string; a fenced code block and a table row's

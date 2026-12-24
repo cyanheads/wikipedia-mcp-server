@@ -9,6 +9,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { wikipediaGetRevisions } from '@/mcp-server/tools/definitions/wikipedia-get-revisions.tool.js';
+import { encodeRevisionsCursor } from '@/services/wikipedia/revisions.js';
 import type { RevisionsResult } from '@/services/wikipedia/types.js';
 import { parseInlineText, parseTargets } from '../../../helpers/commonmark.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
@@ -102,6 +103,7 @@ describe('wikipediaGetRevisions', () => {
     expect(markdown).toContain('fixing infobox');
     expect(markdown).toContain('opaque-next-cursor-token');
     expect(markdown).not.toContain('17,606');
+    expect(markdown).not.toContain('Tags:');
 
     const targets = parseTargets(markdown);
     expect(targets).toEqual([
@@ -171,6 +173,69 @@ describe('wikipediaGetRevisions', () => {
     expect(parsedLines.some((l) => l.includes(`Comment: ${hostileComment}`))).toBe(true);
     expect(markdown).toContain('user_hidden');
     expect(markdown).toContain('comment_hidden');
+  });
+
+  it('returns tags on tagged and revdel rows, omits tags when absent, and CommonMark-escapes markdown-hostile tags', async () => {
+    const hostileTag1 = 'tag_*[1](x)_<y> &amp; `code` | ~tilde';
+    const hostileTag2 = '-leading-dash';
+    const hostileTag3 = '1. ordered #hash';
+
+    mockWikipediaService({
+      getRevisions: vi.fn().mockResolvedValue({
+        ...baseResult,
+        title: 'Seattle',
+        revisions: [
+          {
+            revision_id: '1392448055',
+            parent_id: '1392447866',
+            timestamp: '2026-12-19T23:16:52Z',
+            user: 'Jamester30',
+            comment: '',
+            size: 284891,
+            minor: true,
+            tags: ['mw-reverted', 'wikieditor'],
+          },
+          {
+            revision_id: '1393048625',
+            parent_id: '1381443175',
+            timestamp: '2026-12-23T23:02:07Z',
+            user_hidden: true,
+            comment_hidden: true,
+            size: 43945,
+            minor: false,
+            tags: [hostileTag1, hostileTag2, hostileTag3],
+          },
+          {
+            // Sparse/untagged row without tags
+            revision_id: '280061',
+            timestamp: '2001-10-20T15:51:24Z',
+            minor: false,
+          },
+        ],
+      }),
+    });
+
+    const res = await runToolContract(wikipediaGetRevisions, { title: 'Seattle' });
+    expect(res.isError).toBeUndefined();
+
+    const sc = res.structuredContent as { revisions: Array<Record<string, unknown>> };
+    expect(sc.revisions[0]?.tags).toEqual(['mw-reverted', 'wikieditor']);
+    expect(sc.revisions[1]).toMatchObject({
+      revision_id: '1393048625',
+      user_hidden: true,
+      comment_hidden: true,
+      tags: [hostileTag1, hostileTag2, hostileTag3],
+    });
+    expect('tags' in sc.revisions[2]!).toBe(false);
+
+    const markdown = joinedText(res.content);
+    expect(markdown).toContain('  Tags: mw-reverted, wikieditor');
+    const tagLines = markdown.split('\n').filter((line) => line.startsWith('  Tags: '));
+    expect(tagLines).toHaveLength(2);
+
+    const parsedLines = parseInlineText(markdown).flatMap((block) => block.split('\n'));
+    expect(parsedLines).toContain('Tags: mw-reverted, wikieditor');
+    expect(parsedLines).toContain(`Tags: ${hostileTag1}, ${hostileTag2}, ${hostileTag3}`);
   });
 
   it('explains when rounding a valid start would exceed the last supported UTC second', async () => {
@@ -411,6 +476,62 @@ describe('wikipediaGetRevisions', () => {
     expect(res.isError).toBe(true);
     expect(res.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+  });
+
+  it('resolves article URLs, emits the revisions oldid notice, and redeems cursors interchangeably (#131)', async () => {
+    const cursorFromPlain = encodeRevisionsCursor({
+      title: 'Great Seattle Fire',
+      language: 'en',
+      direction: 'older',
+      rvcontinue: '20260601000000|100',
+      limit: 2,
+    });
+
+    const getRevisionsFn = vi.fn().mockResolvedValue({
+      ...baseResult,
+      title: 'Great Seattle Fire',
+      language: 'en',
+      nextCursor: cursorFromPlain,
+    });
+    mockWikipediaService({ getRevisions: getRevisionsFn });
+
+    // Page 1 URL with ?oldid= emits revisions-specific oldid notice and passes plain title to service.
+    const p1 = await runToolContract(wikipediaGetRevisions, {
+      title: 'https://en.wikipedia.org/w/index.php?title=Great_Seattle_Fire&oldid=1392448055',
+      limit: 2,
+    });
+    expect(p1.isError).toBeFalsy();
+    expect(getRevisionsFn).toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Great Seattle Fire', language: 'en' }),
+      expect.anything(),
+    );
+    expect(p1.structuredContent).toMatchObject({
+      notice: expect.stringMatching(/oldid[\s\S]*revision history/i),
+    });
+    expect(joinedText(p1.content)).toContain('oldid');
+
+    // Page 2 plain title redeems cursor minted from URL, and URL redeems cursor minted from plain title.
+    const p2Plain = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      cursor: cursorFromPlain,
+    });
+    expect(p2Plain.isError).toBeFalsy();
+
+    const p2Url = await runToolContract(wikipediaGetRevisions, {
+      title: 'https://en.m.wikipedia.org/wiki/Great_Seattle_Fire#Aftermath',
+      cursor: cursorFromPlain,
+    });
+    expect(p2Url.isError).toBeFalsy();
+
+    // Conflicting explicit language fails invalid_language pre-fetch.
+    const conflict = await runToolContract(wikipediaGetRevisions, {
+      title: 'https://fr.wikipedia.org/wiki/Paris',
+      language: 'en',
+    });
+    expect(conflict.isError).toBe(true);
+    expect(conflict.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_language' } },
     });
   });
 });

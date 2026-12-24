@@ -101,8 +101,21 @@ describe('definition linter validation for all three tools with revision_id', ()
 });
 
 describe('characterization — current reads without revision_id remain intact', () => {
-  it('current full article read still uses action=query prop=extracts', async () => {
+  it('current full article read uses action=parse and fetches revision metadata via revids', async () => {
     const http = createFetchMock([
+      {
+        match: actionIs('parse'),
+        respond: Response.json({
+          parse: {
+            title: 'Great Seattle Fire',
+            pageid: GSF_PAGEID,
+            revid: 1390000000,
+            text: '<div class="mw-parser-output"><p>Current article body.</p></div>',
+            tocdata: { sections: [] },
+            properties: {},
+          },
+        }),
+      },
       {
         match: actionIs('query'),
         respond: Response.json({
@@ -111,7 +124,6 @@ describe('characterization — current reads without revision_id remain intact',
               {
                 pageid: GSF_PAGEID,
                 title: 'Great Seattle Fire',
-                extract: '<p>Current article body.</p>',
                 fullurl: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire',
                 revisions: [{ revid: 1390000000, timestamp: '2026-11-01T00:00:00Z' }],
               },
@@ -132,8 +144,9 @@ describe('characterization — current reads without revision_id remain intact',
       content: 'Current article body.',
     });
     expectPermalink(result, 1390000000);
-    expect(http.calls).toHaveLength(1);
-    expect(new URL(http.calls[0]!.request.url).searchParams.get('action')).toBe('query');
+    expect(http.calls).toHaveLength(2);
+    expect(new URL(http.calls[0]!.request.url).searchParams.get('action')).toBe('parse');
+    expect(new URL(http.calls[1]!.request.url).searchParams.get('revids')).toBe('1390000000');
   });
 });
 

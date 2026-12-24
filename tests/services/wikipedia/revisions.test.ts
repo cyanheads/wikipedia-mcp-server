@@ -353,6 +353,103 @@ describe('normalizeRevisionEntries', () => {
     expect('user' in entries[2]!).toBe(false);
     expect('comment' in entries[2]!).toBe(false);
     expect('size' in entries[3]!).toBe(false);
+    expect('tags' in entries[0]!).toBe(false);
+    expect('tags' in entries[3]!).toBe(false);
+  });
+
+  it('preserves non-empty string tags in upstream order, keeps tags on revdel rows, and omits empty or sparse tags', () => {
+    const rawTags = ['mw-reverted', 'wikieditor', 'mobile edit'];
+    const entries = normalizeRevisionEntries([
+      {
+        revid: 1392448055,
+        parentid: 1392447866,
+        timestamp: '2026-12-19T23:16:52Z',
+        user: 'Jamester30',
+        comment: '',
+        size: 284891,
+        minor: true,
+        tags: rawTags,
+      },
+      {
+        // Revision-deleted editor with tags intact (Texas State Highway 99 rev 1393048625 shape)
+        revid: 1393048625,
+        parentid: 1381443175,
+        timestamp: '2026-12-23T23:02:07Z',
+        userhidden: true,
+        comment: '',
+        size: 43945,
+        minor: false,
+        tags: ['mw-reverted', 'wikieditor'],
+      },
+      {
+        // Revision-deleted comment with tags intact (Texas State Highway 99 rev 1393048744 shape)
+        revid: 1393048744,
+        parentid: 1393048625,
+        timestamp: '2026-12-23T23:03:15Z',
+        user: 'KingofPigeons',
+        commenthidden: true,
+        size: 43946,
+        minor: false,
+        tags: ['mw-undo', 'wikieditor'],
+      },
+      {
+        // Untagged historical revision returning empty array upstream (2001 Seattle shape)
+        revid: 280061,
+        parentid: 0,
+        timestamp: '2001-10-20T15:51:24Z',
+        user: '198.144.192.xxx',
+        comment: 'Removed word',
+        size: 656,
+        minor: false,
+        tags: [],
+      },
+      {
+        // Sparse upstream payload omitting tags entirely
+        revid: 501,
+        timestamp: '2019-05-05T10:00:00Z',
+      },
+      {
+        // Empty-string / malformed tag entries filtered out; remaining non-empty entries kept in order
+        revid: 502,
+        timestamp: '2024-01-01T00:00:00Z',
+        tags: ['', 'mw-manual-revert', null as unknown as string, '', 'twinkle'],
+      },
+      {
+        // Only empty/non-string tag entries -> tags omitted rather than emitting tags: []
+        revid: 503,
+        timestamp: '2024-01-02T00:00:00Z',
+        tags: ['', undefined as unknown as string],
+      },
+    ]);
+
+    expect(entries[0]!.tags).toEqual(['mw-reverted', 'wikieditor', 'mobile edit']);
+    expect(entries[0]!.tags).not.toBe(rawTags);
+
+    expect(entries[1]).toEqual({
+      revision_id: '1393048625',
+      parent_id: '1381443175',
+      timestamp: '2026-12-23T23:02:07Z',
+      user_hidden: true,
+      comment: '',
+      size: 43945,
+      minor: false,
+      tags: ['mw-reverted', 'wikieditor'],
+    });
+    expect(entries[2]).toEqual({
+      revision_id: '1393048744',
+      parent_id: '1393048625',
+      timestamp: '2026-12-23T23:03:15Z',
+      user: 'KingofPigeons',
+      comment_hidden: true,
+      size: 43946,
+      minor: false,
+      tags: ['mw-undo', 'wikieditor'],
+    });
+
+    expect('tags' in entries[3]!).toBe(false);
+    expect('tags' in entries[4]!).toBe(false);
+    expect(entries[5]!.tags).toEqual(['mw-manual-revert', 'twinkle']);
+    expect('tags' in entries[6]!).toBe(false);
   });
 
   it('throws ServiceUnavailable when an upstream revision lacks revid or timestamp', () => {
@@ -459,7 +556,7 @@ describe('WikipediaService.getRevisions', () => {
           expect(params.get('action')).toBe('query');
           expect(params.get('prop')).toBe('revisions|info');
           expect(params.get('inprop')).toBe('url');
-          expect(params.get('rvprop')).toBe('ids|timestamp|user|comment|size|flags');
+          expect(params.get('rvprop')).toBe('ids|timestamp|user|comment|size|flags|tags');
           expect(params.get('rvdir')).toBe('newer');
           expect(params.get('rvstart')).toBe('2026-07-01T00:00:00Z');
           expect(params.get('rvend')).toBe('2026-08-31T23:59:59Z');
@@ -952,5 +1049,102 @@ describe('WikipediaService.getRevisions', () => {
     );
     expect(res.url).toBe('https://wiki.internal.example/wiki/Runbook');
     expect(res.revisions).toHaveLength(1);
+  });
+
+  it('requests tags in rvprop in a single call and maps tagged, revdel, empty-tag, and sparse rows', async () => {
+    const http = createFetchMock([
+      {
+        match: /en\.wikipedia\.org\/w\/api\.php/,
+        respond: (req) => {
+          const params = new URL(req.url).searchParams;
+          expect(params.get('rvprop')).toBe('ids|timestamp|user|comment|size|flags|tags');
+          return Response.json({
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 11388236,
+                  title: 'Seattle',
+                  fullurl: 'https://en.wikipedia.org/wiki/Seattle',
+                  revisions: [
+                    {
+                      revid: 1392450322,
+                      parentid: 1392448055,
+                      minor: false,
+                      user: 'Schazjmd',
+                      timestamp: '2026-12-19T23:31:59Z',
+                      size: 284909,
+                      comment: 'Reverted edits',
+                      tags: ['mw-undo', 'twinkle'],
+                    },
+                    {
+                      revid: 1392448055,
+                      parentid: 1392447866,
+                      minor: true,
+                      user: 'Jamester30',
+                      timestamp: '2026-12-19T23:16:52Z',
+                      size: 284891,
+                      comment: '',
+                      tags: ['mw-reverted', 'wikieditor'],
+                    },
+                    {
+                      revid: 1393048625,
+                      parentid: 1381443175,
+                      minor: false,
+                      userhidden: true,
+                      commenthidden: true,
+                      timestamp: '2026-12-23T23:02:07Z',
+                      size: 43945,
+                      tags: ['mw-reverted', 'wikieditor'],
+                    },
+                    {
+                      revid: 280061,
+                      parentid: 0,
+                      minor: false,
+                      user: '198.144.192.xxx',
+                      timestamp: '2001-10-20T15:51:24Z',
+                      size: 656,
+                      comment: 'initial',
+                      tags: [],
+                    },
+                    {
+                      revid: 500,
+                      timestamp: '2019-05-05T10:00:00Z',
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const svc = initService();
+    const res = await svc.getRevisions(
+      {
+        title: 'Seattle',
+        language: 'en',
+        start: '2026-12-19',
+        end: '2026-12-19',
+        direction: 'older',
+        limit: 25,
+      },
+      createMockContext(),
+    );
+
+    expect(http.calls).toHaveLength(1);
+    expect(res.revisions[0]?.tags).toEqual(['mw-undo', 'twinkle']);
+    expect(res.revisions[1]?.tags).toEqual(['mw-reverted', 'wikieditor']);
+    expect(res.revisions[2]).toMatchObject({
+      revision_id: '1393048625',
+      user_hidden: true,
+      comment_hidden: true,
+      tags: ['mw-reverted', 'wikieditor'],
+    });
+    expect('tags' in res.revisions[3]!).toBe(false);
+    expect('tags' in res.revisions[4]!).toBe(false);
   });
 });

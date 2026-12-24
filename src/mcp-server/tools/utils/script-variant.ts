@@ -33,7 +33,7 @@ export const variantInput = z
   .string()
   .optional()
   .describe(
-    'Script variant to convert the returned text to, on an edition with a language converter: "zh-hans", "zh-hant", "zh-cn", or "zh-tw" on zh; "sr-ec" (Cyrillic) or "sr-el" (Latin) on sr; "uz-latn" or "uz-cyrl" on uz. Pass the edition as language and the variant here. Matched case-insensitively against the edition\'s own list; an edition without a converter, such as en, accepts none. Omit it, or pass "", to read the text as stored. title and the other identifiers stay as stored, so title still chains into other calls.',
+    'Script variant to convert the returned text to, on an edition with a language converter: "zh-hans", "zh-hant", "zh-cn", or "zh-tw" on zh; "sr-ec" (Cyrillic) or "sr-el" (Latin) on sr; "uz-latn" or "uz-cyrl" on uz. Pass the edition as language and the variant here. Matched case-insensitively against the edition\'s own list; an edition without a converter, such as en, accepts none. Omit it, or pass "", to read the text as stored. title and the other identifiers stay as stored, so title still chains into other calls. When title is a variant-path Wikipedia URL (e.g. /zh-cn/…), variant defaults to that path\'s variant and must match if supplied.',
   );
 
 /** The `variant` output field, present only when a variant was applied. */
