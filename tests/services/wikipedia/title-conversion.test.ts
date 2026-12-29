@@ -121,9 +121,12 @@ it('keeps stored names on the single-request path for current and historical rea
   await svc.getSections('电磁感应', 'zh', ctx);
   await svc.getSections('电磁感应', 'zh', ctx, undefined, 92420869);
   await svc.getSummary('电磁感应', 'zh', ctx);
-  expect(calls).toHaveLength(3);
-  expect(calls[0]?.get('page')).toBe('电磁感应');
-  expect(calls[1]?.get('oldid')).toBe('92420869');
+  // Current getSections runs parse + concurrent prop=flagged; historical getSections and summary are 1 call each.
+  expect(calls).toHaveLength(4);
+  const nonFlagged = calls.filter((p) => p.get('prop') !== 'flagged');
+  expect(nonFlagged).toHaveLength(3);
+  expect(nonFlagged[0]?.get('page')).toBe('电磁感应');
+  expect(nonFlagged[1]?.get('oldid')).toBe('92420869');
 });
 
 it('never retries a missing oldid by title', async () => {
@@ -159,7 +162,7 @@ it.each([
   expect(text(result)).toContain('电磁感应');
   expect(text(result)).not.toContain('Redirected from');
   expect(calls.filter((p) => p.has('titles')).map((p) => p.get('converttitles'))).toEqual(
-    label === 'section' ? ['true', 'true'] : ['true'],
+    label === 'section' || label === 'references' ? ['true', 'true'] : ['true'],
   );
 });
 
@@ -213,8 +216,12 @@ it('checks a genuine miss only once and keeps the original recovery', async () =
   });
   expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'not_found' } } });
   expect(text(result)).toContain('wikipedia_search_articles');
-  // parse miss + #102 conversion lookup + #118 nearmatch lookup (0 retries).
-  expect(calls.map((p) => p.get('action'))).toEqual(['parse', 'query', 'query']);
+  // parse miss + #102 conversion lookup + #118 nearmatch lookup (0 retries), plus 1 concurrent prop=flagged.
+  expect(calls.filter((p) => p.get('prop') !== 'flagged').map((p) => p.get('action'))).toEqual([
+    'parse',
+    'query',
+    'query',
+  ]);
 });
 
 it.each(['lookup', 'retry', 'empty', 'incomplete', 'empty-pages', 'blank-page'] as const)(
@@ -242,7 +249,11 @@ it.each(['lookup', 'retry', 'empty', 'incomplete', 'empty-pages', 'blank-page'] 
     http.install();
     onTestFinished(() => http.restore());
     const result = await runToolContract(wikipediaGetSections, input);
-    expect(http.calls).toHaveLength(failure === 'retry' ? 3 : 2);
+    expect(
+      http.calls.filter(
+        ({ request }) => new URL(request.url).searchParams.get('prop') !== 'flagged',
+      ),
+    ).toHaveLength(failure === 'retry' ? 3 : 2);
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.ServiceUnavailable,
@@ -303,7 +314,7 @@ it.each([
               error: { code: 'missingtitle', info: "The page you specified doesn't exist." },
             });
           }
-          if (p.get('prop') === 'pageprops') {
+          if (p.get('prop') === 'pageprops|flagged' || p.get('prop') === 'flagged') {
             return Response.json({
               batchcomplete: true,
               query: {
@@ -332,9 +343,13 @@ it.each([
     });
     expect(text(result)).toContain('wikipedia_search_articles');
     expect(text(result)).not.toContain('could not resolve the title spelling');
-    // Section reads also issue a parallel best-effort disambiguation query; sections and references make parse + #102 query + #118 nearmatch (0 retries).
+    // Section reads also issue a parallel best-effort disambiguation query; sections and references also issue a parallel prop=flagged lookup alongside parse + #102 query + #118 nearmatch (0 retries).
     if (!label.includes('section_index')) {
-      expect(actions).toEqual(['parse', 'query', 'query']);
+      expect(
+        http.calls
+          .filter(({ request }) => new URL(request.url).searchParams.get('prop') !== 'flagged')
+          .map(({ request }) => new URL(request.url).searchParams.get('action') ?? ''),
+      ).toEqual(['parse', 'query', 'query']);
     }
   },
 );
@@ -380,7 +395,11 @@ it('returns not_found for redirect-to-missing on language "en" under WIKIPEDIA_B
     },
   });
   expect(text(result)).toContain('wikipedia_search_articles');
-  expect(actions).toEqual(['parse', 'query', 'query']);
+  expect(
+    http.calls
+      .filter(({ request }) => new URL(request.url).searchParams.get('prop') !== 'flagged')
+      .map(({ request }) => new URL(request.url).searchParams.get('action') ?? ''),
+  ).toEqual(['parse', 'query', 'query']);
 });
 
 it.each([
@@ -420,8 +439,13 @@ it('does not start another lookup when the converted parse also misses', async (
   );
   const result = await runToolContract(wikipediaGetSections, input);
   expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'not_found' } } });
-  // parse miss + #102 conversion + converted parse miss + #118 nearmatch (0 further parse retries).
-  expect(calls.map((p) => p.get('action'))).toEqual(['parse', 'query', 'parse', 'query']);
+  // parse miss + #102 conversion + converted parse miss + #118 nearmatch (0 further parse retries), plus 1 concurrent prop=flagged.
+  expect(calls.filter((p) => p.get('prop') !== 'flagged').map((p) => p.get('action'))).toEqual([
+    'parse',
+    'query',
+    'parse',
+    'query',
+  ]);
   expect(text(result)).toContain('電磁感應');
 });
 

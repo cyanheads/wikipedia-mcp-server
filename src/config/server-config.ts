@@ -58,7 +58,8 @@ const PageviewsGateSchema = z.object({
 });
 
 /**
- * Whether `wikipedia_get_pageviews` is enabled for the configured `WIKIPEDIA_BASE_URL`.
+ * Whether `wikipedia_get_pageviews` and `wikipedia_get_most_viewed` are enabled for the
+ * configured `WIKIPEDIA_BASE_URL`.
  * Reads only `WIKIPEDIA_BASE_URL` with a `.catch(undefined)` fallback so an invalid value in any
  * unrelated env var still surfaces through `createApp()`'s startup banner in `setup()`.
  */

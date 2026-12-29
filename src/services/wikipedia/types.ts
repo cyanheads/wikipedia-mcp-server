@@ -13,6 +13,19 @@
  */
 export type ActionApiErrorRaw = { code?: string; info?: string };
 
+/**
+ * Unreviewed-edit metadata emitted on current reads of a FlaggedRevs page when the returned
+ * revision is newer than the latest reviewed (`stable_revid`) revision.
+ */
+export type PendingReview = {
+  /** ISO 8601 UTC timestamp of the oldest unreviewed edit waiting for review. */
+  since: string;
+  /** Latest reviewed (`stable_revid`) revision ID, serialized as a decimal string. */
+  reviewedRevisionId: string;
+  /** Permalink to `reviewedRevisionId`; omitted when `WIKIPEDIA_BASE_URL` is set. */
+  reviewedRevisionUrl?: string;
+};
+
 /** Redirect hops in traversal order, including an optional destination fragment. */
 export type ActionRedirectRaw = { from?: string; to?: string; tofragment?: string };
 
@@ -78,6 +91,8 @@ export type ActionSearchResult = {
   pageid: number;
   snippet: string;
   wordcount?: number;
+  /** ISO 8601 UTC timestamp of the article's most recent edit (`srprop=timestamp`). */
+  timestamp?: string;
 };
 
 /** Action API search query response. */
@@ -428,8 +443,70 @@ export type PageviewsResult = {
   titleMissing?: boolean;
 };
 
+/** One raw article entry in a Wikimedia Analytics `metrics/pageviews/top` response. */
+export type AnalyticsMostViewedArticleRaw = {
+  article?: string;
+  views?: number;
+  rank?: number;
+};
+
+/** One raw day/month bucket in a Wikimedia Analytics `metrics/pageviews/top` response. */
+export type AnalyticsMostViewedItemRaw = {
+  project?: string;
+  access?: string;
+  year?: string;
+  month?: string;
+  day?: string;
+  articles?: AnalyticsMostViewedArticleRaw[];
+};
+
+/** Wikimedia Analytics `metrics/pageviews/top` response body. */
+export type AnalyticsMostViewedRaw = {
+  items?: AnalyticsMostViewedItemRaw[];
+};
+
+/** One normalized ranked article entry returned by {@link WikipediaService.getMostViewed}. */
+export type MostViewedArticle = {
+  rank: number;
+  title: string;
+  views: number;
+};
+
+/** Parameters accepted by {@link WikipediaService.getMostViewed}. */
+export type MostViewedQuery = {
+  date?: string | undefined;
+  language: string;
+  access: PageviewAccess;
+  limit: number;
+  offset: number;
+};
+
+/** Normalized most-viewed ranking returned by {@link WikipediaService.getMostViewed}. */
+export type MostViewedResult = {
+  project: string;
+  language: string;
+  date: string;
+  access: PageviewAccess;
+  articles: MostViewedArticle[];
+  total: number;
+  nextOffset?: number;
+  requestedLimit: number;
+  appliedLimit: number;
+  /** UTC dates (`YYYY-MM-DD`) that returned 404 before a fallback day succeeded (omitted/blank `date` only). */
+  skippedDates?: string[];
+};
+
 /** Direction accepted by MediaWiki `prop=revisions` (`rvdir`). */
 export type RevisionDirection = 'older' | 'newer';
+
+/** Aggregation granularity accepted by {@link WikipediaService.getRevisions} `countBy`. */
+export type RevisionCountGranularity = 'day' | 'month';
+
+/** One UTC period edit-count bucket returned by {@link WikipediaService.getRevisions} in `count_by` mode. */
+export type RevisionCountBucket = {
+  date: string;
+  edits: number;
+};
 
 /** One raw revision item in a MediaWiki `prop=revisions` response (`formatversion=2`). */
 export type ActionRevisionItemRaw = {
@@ -496,6 +573,7 @@ export type RevisionsQuery = {
   end?: string | undefined;
   direction: RevisionDirection;
   limit: number;
+  countBy?: RevisionCountGranularity | undefined;
   cursor?: string | undefined;
 };
 
@@ -510,6 +588,14 @@ export type RevisionsResult = {
   direction: RevisionDirection;
   start?: string;
   end?: string;
+  countBy?: RevisionCountGranularity;
+  totalEdits?: number;
+  counts?: RevisionCountBucket[];
+  /**
+   * True when `count_by` mode hit the per-call request cap inside a single period and emitted an
+   * `rvcontinue`-backed `nextCursor` for the remainder of that period.
+   */
+  countPeriodPartial?: boolean;
   revisions: RevisionEntry[];
   nextCursor?: string;
   language: string;

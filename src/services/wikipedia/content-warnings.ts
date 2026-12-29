@@ -4,6 +4,7 @@
  * @module services/wikipedia/content-warnings
  */
 
+import { isHiddenByInlineStyle } from './inline-style.js';
 import { decodeEntities } from './text-characters.js';
 
 /**
@@ -75,9 +76,6 @@ const OPEN_TAG = /<([a-z][a-z0-9-]*)(?=[\s/>])[^>]*>/i;
 const TAG_ATTRIBUTE =
   /(?<=\s)([a-z][a-z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+)))?/gi;
 
-/** Inline `display:none` declaration inside a `style` attribute value. */
-const DISPLAY_NONE_STYLE = /(?:^|;)\s*display\s*:\s*none(?:\s*!important)?\s*(?:;|$)/i;
-
 /** Block or break tags replaced with a single space so adjacent sentences never jam together. */
 const BLOCK_BREAK_TAG = /<\/?(?:br|hr|p|div|li|tr|td|th)(?=[\s/>])[^>]*>/gi;
 
@@ -118,25 +116,25 @@ function dropComments(html: string): string {
  */
 function parseTagAttributes(openTag: string): TagAttributes {
   const lower = openTag.toLowerCase();
-  if (!lower.includes('class') && !lower.includes('style')) {
+  const hasClassAttr = lower.includes('class');
+  const hasStyleAttr = lower.includes('style');
+  if (!hasClassAttr && !hasStyleAttr) {
     return { classTokens: [], hiddenByStyle: false };
   }
 
   let classTokens: string[] = [];
-  let hiddenByStyle = false;
-  const attr = new RegExp(TAG_ATTRIBUTE.source, 'gi');
-  for (let match = attr.exec(openTag); match; match = attr.exec(openTag)) {
-    const name = (match[1] as string).toLowerCase();
-    if (name === 'class') {
-      const raw = match[2] ?? match[3] ?? match[4] ?? '';
-      const decoded = decodeEntities(raw).trim();
-      classTokens = decoded ? decoded.toLowerCase().split(/\s+/) : [];
-    } else if (name === 'style') {
-      const raw = match[2] ?? match[3] ?? match[4] ?? '';
-      if (DISPLAY_NONE_STYLE.test(decodeEntities(raw))) hiddenByStyle = true;
+  if (hasClassAttr) {
+    const attr = new RegExp(TAG_ATTRIBUTE.source, 'gi');
+    for (let match = attr.exec(openTag); match; match = attr.exec(openTag)) {
+      if ((match[1] as string).toLowerCase() === 'class') {
+        const raw = match[2] ?? match[3] ?? match[4] ?? '';
+        const decoded = decodeEntities(raw).trim();
+        classTokens = decoded ? decoded.toLowerCase().split(/\s+/) : [];
+        break;
+      }
     }
   }
-  return { classTokens, hiddenByStyle };
+  return { classTokens, hiddenByStyle: hasStyleAttr && isHiddenByInlineStyle(openTag) };
 }
 
 /**

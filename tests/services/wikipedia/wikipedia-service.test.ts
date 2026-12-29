@@ -34,6 +34,7 @@ import {
   type ScriptVariant,
   SEARCH_MAX_LIMIT,
   SEARCH_RESULT_WINDOW,
+  SEARCH_SORTS,
   splitArticleIntoSections,
   tocLineToPlainText,
   tocSectionIndex,
@@ -970,7 +971,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
                   properties: {},
                 },
         });
-      case 'query revisions|info':
+      case 'query revisions|info|flagged':
         return Response.json({
           batchcomplete: true,
           query: {
@@ -992,7 +993,8 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
             `<p>${pick(REST_STORED.extract, REST_ZH_CN.extract)}</p><p>第二段。</p>`,
           ),
         );
-      case 'query pageprops':
+      case 'query pageprops|flagged':
+      case 'query flagged':
         return Response.json({ query: { pages: [{ pageid: 690, ns: 0, title: '臺灣' }] } });
     }
     throw new Error(`Unexpected request in the #88 fixture: ${request.url}`);
@@ -1013,10 +1015,18 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     action: 'query',
     converttitles: 'true',
     titles: '台灣',
-    prop: 'pageprops',
+    prop: 'pageprops|flagged',
     ppprop: 'disambiguation',
     redirects: 'true',
   };
+  const flaggedLookup = (titles: string) => ({
+    ...ACTION,
+    action: 'query',
+    converttitles: 'true',
+    titles,
+    prop: 'flagged',
+    redirects: 'true',
+  });
   const fullRead = (page: string) => ({
     ...ACTION,
     action: 'parse',
@@ -1031,7 +1041,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     ...ACTION,
     action: 'query',
     revids: String(TAIWAN_REVISION),
-    prop: 'revisions|info',
+    prop: 'revisions|info|flagged',
     rvprop: 'ids|timestamp',
     inprop: 'url',
   };
@@ -1165,13 +1175,17 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     {
       path: 'sections',
       read: (svc, ctx, variant) => svc.getSections('台灣', 'zh', ctx, variant),
-      requests: [{ request: sectionsRead('台灣'), converts: true }],
+      requests: [
+        { request: sectionsRead('台灣'), converts: true },
+        { request: flaggedLookup('台灣'), converts: false },
+      ],
     },
     {
       path: 'sections fallback',
       read: (svc, ctx, variant) => svc.getSections(NO_TOC_TITLE, 'zh', ctx, variant),
       requests: [
         { request: sectionsRead(NO_TOC_TITLE), converts: true },
+        { request: flaggedLookup(NO_TOC_TITLE), converts: false },
         { request: fullRead(NO_TOC_TITLE), converts: true },
       ],
     },
@@ -1180,6 +1194,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       read: (svc, ctx, variant) => svc.getReferences('珍珠奶茶', 'zh', ctx, undefined, variant),
       requests: [
         { request: { ...PARSE_TEXT, page: '珍珠奶茶', redirects: 'true' }, converts: true },
+        { request: flaggedLookup('珍珠奶茶'), converts: false },
       ],
     },
     {
@@ -1202,6 +1217,13 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
     },
   ];
 
+  const EXPECTED_BASE_HEADERS =
+    'Bun' in globalThis ? ['accept', 'accept-encoding', 'user-agent'] : ['accept', 'user-agent'];
+  const EXPECTED_REST_VARIANT_HEADERS =
+    'Bun' in globalThis
+      ? ['accept', 'accept-encoding', 'accept-language', 'user-agent']
+      : ['accept', 'accept-language', 'user-agent'];
+
   describe('without variant, every read sends exactly what it sent before (characterization)', () => {
     it.each(READ_PATHS)(
       '$path: the same requests, no Accept-Language, no siteinfo',
@@ -1217,7 +1239,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
         expect(sent).toHaveLength(expected.length);
         expect(sent).toEqual(expect.arrayContaining(expected));
         for (const { request } of http.calls) {
-          expect([...request.headers.keys()].sort()).toEqual(['accept', 'user-agent']);
+          expect([...request.headers.keys()].sort()).toEqual(EXPECTED_BASE_HEADERS);
         }
       },
     );
@@ -1238,7 +1260,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
       for (const { request } of http.calls) {
         const rest = new URL(request.url).pathname.startsWith('/api/rest_v1/');
         expect([...request.headers.keys()].sort()).toEqual(
-          rest ? ['accept', 'accept-language', 'user-agent'] : ['accept', 'user-agent'],
+          rest ? EXPECTED_REST_VARIANT_HEADERS : EXPECTED_BASE_HEADERS,
         );
         if (rest) expect(request.headers.get('accept-language')).toBe('zh-cn');
       }
@@ -2044,7 +2066,7 @@ describe('WikipediaService — script variants on converting editions (#88)', ()
         expect(new URL(http.calls[0]!.request.url).origin).toBe(
           VARIANT_EDITION_INDEX.hosts[language],
         );
-        expect([...http.calls[0]!.request.headers.keys()].sort()).toEqual(['accept', 'user-agent']);
+        expect([...http.calls[0]!.request.headers.keys()].sort()).toEqual(EXPECTED_BASE_HEADERS);
       },
     );
 
@@ -3168,18 +3190,22 @@ describe('WikipediaService.getSections — tocdata line is rendered HTML (issue 
     const svc = getWikipediaService();
     const ctx = createMockContext();
 
-    vi.spyOn(svc, 'actionGet')
-      .mockResolvedValueOnce({
-        parse: { title: 'Stubby', pageid: 42, tocdata: { sections: [] } },
-      })
-      .mockResolvedValueOnce({
+    vi.spyOn(svc, 'actionGet').mockImplementation(async (_lang, params) => {
+      if (params.prop === 'flagged') {
+        return { batchcomplete: true, query: { pages: [{ pageid: 42, title: 'Stubby' }] } };
+      }
+      if (params.prop?.includes('tocdata|categories')) {
+        return { parse: { title: 'Stubby', pageid: 42, tocdata: { sections: [] } } };
+      }
+      return {
         parse: {
           pageid: 42,
           title: 'Stubby',
           // Parser HTML: headings arrive as heading elements.
           text: '<p>Lead text.\n</p>\n<h2><span id="First">First</span></h2>\n<p>Body.\n</p>\n<h3><span id="Nested">Nested</span></h3>\n<p>More.\n</p>',
         },
-      });
+      };
+    });
 
     const result = await svc.getSections('Stubby', 'en', ctx);
     expect(result.sections).toEqual([
@@ -3291,7 +3317,14 @@ describe('WikipediaService.getSections — transcluded headings (issue #91)', ()
       { index: 18, number: '7', title: 'See also', level: 2 },
     ]);
     expect(result.unindexedHeadings).toBe(8);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenCalledWith('en', expect.objectContaining({ action: 'parse' }), ctx);
+    expect(spy).toHaveBeenCalledWith(
+      'en',
+      expect.objectContaining({ action: 'query', prop: 'flagged' }),
+      expect.anything(),
+      expect.objectContaining({ maxRetries: 0 }),
+    );
   });
 
   it('reports no unindexed headings for a table of contents whose rows are all numbered', async () => {
@@ -3335,8 +3368,13 @@ describe('WikipediaService.getSections — transcluded headings (issue #91)', ()
       unindexedHeadings: 2,
     });
     // The extract fallback would number these headings by position, counting the transcluded ones.
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(2);
     expect(spy).toHaveBeenCalledWith('en', expect.objectContaining({ action: 'parse' }), ctx);
+    expect(spy).not.toHaveBeenCalledWith(
+      'en',
+      expect.objectContaining({ prop: 'text|revid|tocdata|properties' }),
+      expect.anything(),
+    );
   });
 });
 
@@ -3390,9 +3428,10 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
         'Ship disambiguation pages',
       ]);
       expect(result.disambiguation).toBe(true);
-      expect(http.calls).toHaveLength(1);
+      expect(http.calls).toHaveLength(2);
       expect(paramsOf(http.calls[0]!).get('prop')).toBe('tocdata|categories|properties|revid');
       expect(paramsOf(http.calls[0]!).get('redirects')).toBe('true');
+      expect(paramsOf(http.calls[1]!).get('prop')).toBe('flagged');
     } finally {
       http.restore();
     }
@@ -3546,7 +3585,11 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
       expect(result.sections).toEqual([]);
       expect(result.categories).toEqual(['Disambiguation pages']);
       expect(result.disambiguation).toBe(true);
-      expect(http.calls.map((call) => paramsOf(call).get('action'))).toEqual(['parse', 'parse']);
+      expect(http.calls.map((call) => paramsOf(call).get('action'))).toEqual([
+        'parse',
+        'query',
+        'parse',
+      ]);
     } finally {
       http.restore();
     }
@@ -3640,7 +3683,7 @@ describe('WikipediaService — disambiguation flag and categories (issues #77, #
       const lookup = paramsOf(http.calls[1]!);
       expect(Object.fromEntries(lookup)).toMatchObject({
         titles: 'Mercury',
-        prop: 'pageprops',
+        prop: 'pageprops|flagged',
         ppprop: 'disambiguation',
         redirects: 'true',
       });
@@ -7491,6 +7534,170 @@ describe('WikipediaService.search — description and QID follow-up (issue #52)'
   });
 });
 
+describe('WikipediaService.search — last_edited timestamp (issue #141)', () => {
+  beforeEach(() => {
+    initService();
+  });
+
+  it.each(SEARCH_SORTS)(
+    'sends srprop=snippet|wordcount|timestamp and maps last_edited under sort %s with zero extra requests',
+    async (sort) => {
+      const svc = getWikipediaService();
+      const http = stubSearchFetch(
+        {
+          query: {
+            searchinfo: { totalhits: 23308 },
+            search: [
+              {
+                title: 'Inter Milan',
+                pageid: 15116,
+                wordcount: 15505,
+                snippet: 'Lumen Field in <span class="searchmatch">Seattle</span>',
+                timestamp: '2026-12-29T14:11:40Z',
+              },
+              {
+                title: 'Boeing B-17 Flying Fortress',
+                pageid: 4997,
+                wordcount: 17440,
+                snippet: 'Chief <span class="searchmatch">Seattle</span>',
+                timestamp: '2026-12-29T14:11:37Z',
+              },
+            ],
+          },
+          continue: { sroffset: 2 },
+        },
+        () =>
+          Response.json({
+            query: {
+              pages: [
+                {
+                  pageid: 15116,
+                  title: 'Inter Milan',
+                  description: 'Italian football club',
+                  pageprops: { wikibase_item: 'Q631' },
+                },
+                {
+                  pageid: 4997,
+                  title: 'Boeing B-17 Flying Fortress',
+                  description: 'American heavy bomber aircraft',
+                  pageprops: { wikibase_item: 'Q180220' },
+                },
+              ],
+            },
+          }),
+      );
+
+      const result = await svc.search('seattle fire', 2, 'en', createMockContext(), 0, sort);
+
+      // Zero extra requests: one list=search + one page-meta follow-up.
+      expect(http.calls).toHaveLength(2);
+      const searchCall = http.calls.find(
+        (call) => enActionParams(call.request)?.get('list') === 'search',
+      );
+      const searchParams = searchCall ? enActionParams(searchCall.request) : undefined;
+      expect(searchParams?.get('srprop')).toBe('snippet|wordcount|timestamp');
+      expect(searchParams?.get('srsort')).toBe(sort);
+
+      expect(result.results).toEqual([
+        {
+          title: 'Inter Milan',
+          pageid: 15116,
+          snippet: 'Lumen Field in Seattle',
+          wordcount: 15505,
+          last_edited: '2026-12-29T14:11:40Z',
+          description: 'Italian football club',
+          wikibase_item: 'Q631',
+        },
+        {
+          title: 'Boeing B-17 Flying Fortress',
+          pageid: 4997,
+          snippet: 'Chief Seattle',
+          wordcount: 17440,
+          last_edited: '2026-12-29T14:11:37Z',
+          description: 'American heavy bomber aircraft',
+          wikibase_item: 'Q180220',
+        },
+      ]);
+    },
+  );
+
+  it('omits last_edited when upstream omits timestamp or returns an empty string', async () => {
+    const svc = getWikipediaService();
+    stubSearchFetch(
+      {
+        query: {
+          searchinfo: { totalhits: 3 },
+          search: [
+            {
+              title: 'Populated',
+              pageid: 1,
+              snippet: 'Has timestamp',
+              wordcount: 100,
+              timestamp: '2026-12-29T14:11:40Z',
+            },
+            {
+              title: 'Missing Timestamp',
+              pageid: 2,
+              snippet: 'No timestamp key',
+              wordcount: 200,
+            },
+            {
+              title: 'Empty Timestamp',
+              pageid: 3,
+              snippet: 'Empty string timestamp',
+              wordcount: 300,
+              timestamp: '',
+            },
+          ],
+        },
+      },
+      () => Response.json({ query: { pages: [] } }),
+    );
+
+    const result = await svc.search('sparse', 3, 'en', createMockContext());
+
+    expect(result.results[0]?.last_edited).toBe('2026-12-29T14:11:40Z');
+    expect(result.results[1]).not.toHaveProperty('last_edited');
+    expect(result.results[2]).not.toHaveProperty('last_edited');
+  });
+
+  it('keeps last_edited even when the description/QID follow-up fails', async () => {
+    const svc = getWikipediaService();
+    captureWarnings();
+    const http = stubSearchFetch(
+      {
+        query: {
+          searchinfo: { totalhits: 1 },
+          search: [
+            {
+              title: 'Inter Milan',
+              pageid: 15116,
+              snippet: 'Club',
+              wordcount: 15505,
+              timestamp: '2026-12-29T14:11:40Z',
+            },
+          ],
+        },
+      },
+      () => new Response('upstream overloaded', { status: 503 }),
+    );
+
+    const result = await svc.search('seattle fire', 1, 'en', createMockContext());
+
+    expect(http.calls).toHaveLength(2);
+    expect(result.metaUnavailableCount).toBe(1);
+    expect(result.results).toEqual([
+      {
+        title: 'Inter Milan',
+        pageid: 15116,
+        snippet: 'Club',
+        wordcount: 15505,
+        last_edited: '2026-12-29T14:11:40Z',
+      },
+    ]);
+  });
+});
+
 describe('WikipediaService.search — 500-result pages and the chunked lookup (issue #84)', () => {
   beforeEach(() => {
     initService();
@@ -8155,7 +8362,7 @@ describe('WikipediaService.getArticleFull — parsed HTML full read (issues #48,
       {
         action: 'query',
         revids: '1376082128',
-        prop: 'revisions|info',
+        prop: 'revisions|info|flagged',
         rvprop: 'ids|timestamp',
         inprop: 'url',
       },
@@ -8984,9 +9191,54 @@ describe('WikipediaService — contract envelopes stay single-request (issue #55
     });
   });
 
+  it.each([
+    {
+      label: 'cirrussearch-query-too-long (#140)',
+      query: 'a'.repeat(340),
+      upstreamCode: 'cirrussearch-query-too-long',
+      info: 'Search request is longer than the maximum allowed length. (Actual: 340; allowed: 300)',
+      hint: 'Shorten the query to 300 characters or fewer.',
+    },
+    {
+      label: 'cirrussearch-query-too-long-with-exemptions (#140)',
+      query: `incategory:"History of Seattle" ${'a'.repeat(320)}`,
+      upstreamCode: 'cirrussearch-query-too-long-with-exemptions',
+      info: 'Search request is longer than the maximum allowed length. (Actual: 352, allowed: 300, not counting incategory)',
+      hint: 'Shorten the query to 300 characters or fewer.',
+    },
+    {
+      label: 'cirrussearch-query-too-complex-error',
+      query: 'a* b* c* d* e* f* g* h*',
+      upstreamCode: 'cirrussearch-query-too-complex-error',
+      info: 'Your search query is too complex. It may contain too many wildcard characters, which can generate more conditions than the server is able to process. Try simplifying your query and search again.',
+      hint: 'Simplify the query or reduce wildcard characters and try again.',
+    },
+  ])(
+    'classifies $label as invalid_query without retrying',
+    async ({ query, upstreamCode, info, hint }) => {
+      const { calls } = stubUpstream(searchRequest, envelope(upstreamCode, info));
+      const { error } = await settle(
+        getWikipediaService().search(query, 3, 'en', createMockContext()),
+      );
+      expect(calls()).toBe(1);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: `Wikipedia API error (${upstreamCode}): ${info}`,
+        data: {
+          reason: 'invalid_query',
+          upstreamCode,
+          recovery: { hint },
+        },
+      });
+    },
+  );
+
   it('invalidtitle: one request, the invalid_title reason', async () => {
     const svc = getWikipediaService();
-    const { calls } = stubUpstream(anyActionRequest, envelope('invalidtitle', 'Bad title "A{b}".'));
+    const { calls } = stubUpstream(
+      (url) => url.searchParams.get('action') === 'parse',
+      envelope('invalidtitle', 'Bad title "A{b}".'),
+    );
 
     const { error } = await settle(svc.getSections('A{b}', 'en', createMockContext()));
 
@@ -9178,6 +9430,7 @@ describe('WikipediaService — transient envelopes are retried (issue #55)', () 
       },
       run: (svc) => svc.getSections('Python', 'en', createMockContext()),
       expected: { sections: [{ index: 1, number: '1', title: 'History', level: 2 }] },
+      request: (url) => url.searchParams.get('action') === 'parse',
     },
     {
       name: 'getLanguages',
@@ -9732,12 +9985,13 @@ describe('WikipediaService.getReferences — one deadline across attempts (#72)'
 
   /** A fetch that answers after `delayMs`, or rejects when its signal aborts first. */
   function delayedFetch(delayMs: number) {
-    let requests = 0;
+    let parseRequests = 0;
+    let flaggedRequests = 0;
     const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
-      requests++;
-      expect(new URL(String(input instanceof Request ? input.url : input)).hostname).toBe(
-        'en.wikipedia.org',
-      );
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      expect(url.hostname).toBe('en.wikipedia.org');
+      if (url.searchParams.get('action') === 'parse') parseRequests++;
+      else if (url.searchParams.get('prop') === 'flagged') flaggedRequests++;
       return new Promise<Response>((resolve, reject) => {
         // An infinite delay never answers: setTimeout would clamp it to 1 ms.
         const timer = Number.isFinite(delayMs)
@@ -9756,7 +10010,7 @@ describe('WikipediaService.getReferences — one deadline across attempts (#72)'
     onTestFinished(() => {
       spy.mockRestore();
     });
-    return () => requests;
+    return { parse: () => parseRequests, flagged: () => flaggedRequests };
   }
 
   it('lets one slow full-page parse finish past the default 15 s attempt timeout', async () => {
@@ -9767,7 +10021,8 @@ describe('WikipediaService.getReferences — one deadline across attempts (#72)'
     );
     expect(error).toBeUndefined();
     expect(value?.references).toEqual([{ id: 'cite_note-1', label: '1', text: 'Source.' }]);
-    expect(requests()).toBe(1);
+    expect(requests.parse()).toBe(1);
+    expect(requests.flagged()).toBe(1);
     expect(Date.now() - startedAt).toBe(20_000);
   });
 
@@ -9778,7 +10033,8 @@ describe('WikipediaService.getReferences — one deadline across attempts (#72)'
       getWikipediaService().getReferences('Seine', 'en', createMockContext()),
     );
     expect(Date.now() - startedAt).toBeLessThanOrEqual(30_000);
-    expect(requests()).toBe(2);
+    expect(requests.parse()).toBe(2);
+    expect(requests.flagged()).toBe(1);
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.Timeout,
       data: { reason: 'retry_deadline_exceeded', deadlineMs: 30_000 },
@@ -9798,7 +10054,8 @@ describe('WikipediaService.getReferences — one deadline across attempts (#72)'
     await vi.advanceTimersByTimeAsync(5_000);
     controller.abort();
     await vi.runAllTimersAsync();
-    expect(requests()).toBe(1);
+    expect(requests.parse()).toBe(1);
+    expect(requests.flagged()).toBe(1);
     expect((await outcome).error).toMatchObject({
       code: JsonRpcErrorCode.RequestCancelled,
       message: expect.stringContaining('was aborted'),
@@ -10424,6 +10681,353 @@ describe('non-English furniture drops (#122)', () => {
   });
 });
 
+describe('noprint narrowing and Hungarian dablink restoration (#133)', () => {
+  beforeEach(() => vi.restoreAllMocks());
+
+  const loadFixture = () =>
+    JSON.parse(
+      readFileSync(
+        new URL('../../fixtures/tables/noprint-and-portals.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { cases: Record<string, string> };
+
+  it('restores English chronology/season tr.noprint rows and Hungarian table.dablink while keeping #122 drops', () => {
+    const { cases } = loadFixture();
+
+    expect(htmlSectionToPlainText(cases.en_ozymandias_infobox as string)).toBe(
+      '"Ozymandias"\n← Previous; "To\'hajiilee"; Next →; "Granite State"\nBreaking Bad season 5',
+    );
+    expect(htmlSectionToPlainText(cases.en_eras_tour_chronology as string)).toBe(
+      'The Eras Tour\nReputation Stadium Tour; (2018); The Eras Tour; (2023–2024)',
+    );
+    expect(htmlSectionToPlainText(cases.en_wimbledon_2025_chronology as string)).toBe(
+      '2025 Wimbledon Championships\n← 2024 ·; Wimbledon Championships; · 2026 →',
+    );
+    expect(htmlSectionToPlainText(cases.en_bb_season5_chronology as string)).toBe(
+      'Breaking Bad season 5\n← Previous; Season 4',
+    );
+    expect(htmlSectionToPlainText(cases.hu_budapest_s2_dablink as string)).toBe(
+      '|  | Bővebben: Budapest története |\n| --- | --- |\n\nBudapest története a római korig nyúlik vissza.',
+    );
+    expect(htmlSectionToPlainText(cases.pl_jan_pawel_ii_sister_row as string)).toBe(
+      'Imię: Karol Józef Wojtyła',
+    );
+    expect(htmlSectionToPlainText(cases.ja_westphalia_template_row as string)).toBe(
+      '条約: ヴェストファーレン条約',
+    );
+    expect(htmlSectionToPlainText(cases.pt_til_stub as string)).toBe('Til é um sinal.');
+    expect(htmlSectionToPlainText(cases.es_espana_spoken as string)).toBe('España es un país.');
+  });
+
+  it('drops tr.noprint only for plainlinks or a closed single Template: link with no other visible text', () => {
+    const dropped = [
+      '<table class="infobox"><tbody>',
+      '<tr><th>Title</th><td>Kept</td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template:%E6%9D%A1%E7%B4%84">テンプレートを表示</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/template:infobox_album#top">Edit</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template%3AInfobox_album">Edit</a></td></tr>',
+      '<tr class="noprint"><td><a href=\'/wiki/Template:Single_quoted\'>Edit</a></td></tr>',
+      '<tr class="noprint"><td><a href=/wiki/Template:Unquoted>Edit</a></td></tr>',
+      '<tr class="noprint"><td><a href="/w/index.php?title=Template:Foo&amp;action=edit&amp;redlink=1">Edit</a></td></tr>',
+      '<tr class="noprint"><td><a href="/w/index.php?action=edit&amp;title=Template%3ABar">Edit</a></td></tr>',
+      '<tr class="noprint"><td><a href="https://ja.wikipedia.org/wiki/Template:Full">Edit</a></td></tr>',
+      '<tr class="noprint"><td><a href="//ja.wikipedia.org/w/index.php?title=Template:ProtoRel&amp;action=edit">Edit</a></td></tr>',
+      '<tr class="noprint"><td>&#160;<b><a href="/wiki/Template:Wrapped"><span>テンプレートを表示</span></a></b><img width="16" height="16" alt=""></td></tr>',
+      '<tr class="noprint plainlinks"><td><table><tr><td>Sister project</td></tr></table></td></tr>',
+      '</tbody></table>',
+    ].join('');
+    expect(htmlSectionToPlainText(dropped)).toBe('Title: Kept');
+
+    const kept = [
+      '<table class="infobox"><tbody>',
+      '<tr class="noprint"><td>See <a href="/wiki/Template:Foo">Foo</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template:Foo">Foo</a> (note)</td></tr>',
+      '<tr class="noprint"><th>Template</th><td><a href="/wiki/Template:Foo">Bar</a></td></tr>',
+      '<tr class="noprint"><td><img width="16" height="16" alt="Info"><a href="/wiki/Template:Foo">IconRow</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template:Foo">One</a> <a href="/wiki/Template:Bar">Two</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template:Foo">One</a> <a href="/wiki/Article">Two</a></td></tr>',
+      '<tr class="noprint"><td><table><tr><td><a href="/wiki/Template:Nested">NestedTable</a></td></tr></table></td></tr>',
+      '<tr class="noprint"><td><a data-x-href="/wiki/Template:Foo" href="/wiki/Real">DataXHref</a></td></tr>',
+      '<tr class="noprint"><td><a data-x-href="/wiki/Template:Foo">NoHref</a></td></tr>',
+      '<tr class="noprint"><td><a title=\'href="/wiki/Template:Foo"\' href="/wiki/Real">TitleSpoof</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Real" href="/wiki/Template:Foo">FirstHrefWins</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template_talk:Foo">TalkLink</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template:">EmptyTemplateName</a></td></tr>',
+      '<tr class="noprint"><td><a href="/w/index.php?title=Article&amp;other=Template:Foo">WrongParam</a></td></tr>',
+      '<tr class="noprint"><td><a href="/w/index.php?title=Template_talk:Foo">QueryTalk</a></td></tr>',
+      '<tr class="noprint"><td><a href="https://example.org/wiki/Template:External">ExternalHost</a></td></tr>',
+      '<tr class="noprint"><td><a href="/\\example.org/wiki/Template:BackslashHost">BackslashHost</a></td></tr>',
+      '<tr class="noprint"><td><a href="/wiki/Template:Unclosed">UnclosedAnchor</td></tr>',
+      '<tr><td><a href="/wiki/Template:NormalRow">NormalRow</a></td></tr>',
+      '<tr class="plainlinks"><td>PlainlinksOnly</td></tr>',
+      '<tr class="noprint plainlist"><td>PlainlistRow</td></tr>',
+      '<tr class="noprint plainlinks-extra"><td>PlainlinksExtra</td></tr>',
+      '<tr class="noprint" data-x-class="plainlinks"><td>DataXPlainlinks</td></tr>',
+      '<tr class="noprint-extra plainlinks"><td>NoprintExtra</td></tr>',
+      '</tbody></table>',
+    ].join('');
+    const out = htmlSectionToPlainText(kept);
+    for (const expected of [
+      'See Foo',
+      'Foo (note)',
+      'Template: Bar',
+      '(Info) IconRow',
+      'One Two',
+      'NestedTable',
+      'DataXHref',
+      'NoHref',
+      'TitleSpoof',
+      'FirstHrefWins',
+      'TalkLink',
+      'EmptyTemplateName',
+      'WrongParam',
+      'QueryTalk',
+      'ExternalHost',
+      'BackslashHost',
+      'UnclosedAnchor',
+      'NormalRow',
+      'PlainlinksOnly',
+      'PlainlistRow',
+      'PlainlinksExtra',
+      'DataXPlainlinks',
+      'NoprintExtra',
+    ]) {
+      expect(out).toContain(expected);
+    }
+
+    // Unclosed tr.noprint before EOF is never dropped as a template link row.
+    expect(
+      htmlSectionToPlainText(
+        '<table class="infobox"><tr class="noprint"><td><a href="/wiki/Template:Foo">KeptEOF</a></td>',
+      ),
+    ).toBe('KeptEOF');
+  });
+
+  it('enforces whole-token dablink exemption on table.noprint without shifting table_index ordinals', async () => {
+    const html = [
+      '<table class="dablink noprint noviewer"><tbody><tr><td></td><td>Bővebben: Budapest története</td></tr></tbody></table>',
+      '<table class="dablink-extra noprint"><tbody><tr><td>DroppedExtra</td></tr></tbody></table>',
+      '<table class="noprint" data-x-class="dablink"><tbody><tr><td>DroppedDataAttr</td></tr></tbody></table>',
+      '<table class="dablink noprint metadata"><tbody><tr><td>DroppedMeta</td></tr></tbody></table>',
+      '<table class="dablink noprint ambox"><tbody><tr><td>DroppedAmbox</td></tr></tbody></table>',
+      '<table role="presentation" class="wikitable succession-box noprint"><tbody><tr><td>Succession</td></tr></tbody></table>',
+      '<table class="wikitable"><tbody><tr><th>Year</th><th>Pop</th></tr><tr><td>1900</td><td>733,358</td></tr></tbody></table>',
+    ].join('');
+
+    const rendered = htmlSectionToPlainText(html);
+    expect(rendered).toContain('|  | Bővebben: Budapest története |');
+    expect(rendered).toContain('Succession');
+    expect(rendered).toContain('| 1900 | 733,358 |');
+    for (const dropped of ['DroppedExtra', 'DroppedDataAttr', 'DroppedMeta', 'DroppedAmbox']) {
+      expect(rendered).not.toContain(dropped);
+    }
+
+    const svc = initService();
+    vi.spyOn(svc, 'fetchEditionIndex').mockResolvedValue({
+      ...TEST_EDITION_INDEX,
+      hosts: { ...TEST_EDITION_INDEX.hosts, hu: 'https://hu.wikipedia.org' },
+    });
+    const actionSpy = vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: { title: 'Budapest', revid: 29623487, text: html },
+    });
+    const ctx = createMockContext();
+    const selected = await svc.getArticleSection(
+      'Budapest',
+      2,
+      'hu',
+      ctx,
+      articleTableRead('Budapest', 'hu', 2, 1, undefined, 25, ctx),
+    );
+    expect(selected.content).toBe('| Year | Pop |\n| --- | --- |\n| 1900 | 733,358 |');
+    expect(selected.tablePage).toMatchObject({ table_index: 1, table_count: 1, table_rows: 2 });
+    // Baseline for getArticleSection: 1 action=parse + 1 parallel lookupDisambiguation (0 extra).
+    expect(actionSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores tr.noprint rows across section, table_index, and full reads with zero extra upstream requests', async () => {
+    const { cases } = loadFixture();
+    const html = `${cases.en_ozymandias_infobox as string}<p>Episode lead.</p>`;
+    const svc = initService();
+    const actionSpy = vi.spyOn(svc, 'actionGet').mockResolvedValue({
+      parse: { title: 'Ozymandias (Breaking Bad)', revid: 1389216892, text: html },
+    });
+    const ctx = createMockContext();
+
+    const section = await svc.getArticleSection('Ozymandias (Breaking Bad)', 0, 'en', ctx);
+    expect(section.content).toContain('← Previous; "To\'hajiilee"; Next →; "Granite State"');
+    expect(section.content).toContain('Breaking Bad season 5');
+    // Baseline for getArticleSection: 1 action=parse + 1 parallel lookupDisambiguation.
+    expect(actionSpy).toHaveBeenCalledTimes(2);
+
+    const table = await svc.getArticleSection(
+      'Ozymandias (Breaking Bad)',
+      0,
+      'en',
+      ctx,
+      articleTableRead('Ozymandias (Breaking Bad)', 'en', 0, 1, undefined, 25, ctx),
+    );
+    expect(table.content).toContain('← Previous; "To\'hajiilee"; Next →; "Granite State"');
+    expect(table.content).toContain('Breaking Bad season 5');
+    expect(actionSpy).toHaveBeenCalledTimes(4);
+
+    actionSpy.mockResolvedValueOnce({
+      parse: {
+        title: 'Ozymandias (Breaking Bad)',
+        pageid: 39660454,
+        revid: 1389216892,
+        text: html,
+        tocdata: { sections: [] },
+        properties: {},
+      },
+    });
+    const full = await svc.getArticleFull(
+      'Ozymandias (Breaking Bad)',
+      'en',
+      ctx,
+      undefined,
+      undefined,
+      { includeMetadata: false },
+    );
+    expect(full.content).toContain('← Previous; "To\'hajiilee"; Next →; "Granite State"');
+    expect(full.content).toContain('Breaking Bad season 5');
+    expect(actionSpy).toHaveBeenCalledTimes(5);
+  });
+
+  const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+
+  // Each tr.noprint scan stays linear across a 64x input-size span (ratio < 256).
+  it.each([
+    ['repeated unclosed tr.noprint openers', (n: number) => fill('<tr class="noprint">', n)],
+    [
+      'balanced nested tr.noprint openers',
+      (n: number) => `${fill('<tr class="noprint">', n / 2)}${fill('</tr>', n / 2)}`,
+    ],
+    [
+      'unclosed tr.noprint followed by long text',
+      (n: number) => `<tr class="noprint">${'a'.repeat(n)}`,
+    ],
+    [
+      'repeated tr.noprint with overlapping tr-custom prefix tags',
+      (n: number) => fill('<tr class="noprint"><tr-custom>x</tr-custom>', n),
+    ],
+    [
+      'unclosed anchor openers inside tr.noprint without >',
+      (n: number) => `<tr class="noprint">${fill('<a ', n)}</tr>`,
+    ],
+    [
+      'unclosed anchor openers inside tr.noprint with trailing >',
+      (n: number) => `<tr class="noprint">${fill('<a ', n)}></tr>`,
+    ],
+    [
+      'repeated data-x-href attributes inside tr.noprint anchor',
+      (n: number) =>
+        `<tr class="noprint"><a${fill(' data-x-href="/wiki/Template:X"', n)} href="/wiki/Y">y</a></tr>`,
+    ],
+    [
+      'long Template: href inside tr.noprint',
+      (n: number) => `<tr class="noprint"><a href="/wiki/Template:${'a'.repeat(n)}">t</a></tr>`,
+    ],
+    [
+      'long unquoted slash-heavy href inside tr.noprint',
+      (n: number) => `<tr class="noprint"><a href=${'/'.repeat(n)}>t</a></tr>`,
+    ],
+    [
+      'long line ending in newline inside dropped tr.noprint',
+      (n: number) =>
+        `<tr class="noprint"><td><a href="/wiki/Template:X">${fill('§1 x', n)}\ny</a></td></tr>`,
+    ],
+    [
+      'breaks throughout inside dropped tr.noprint',
+      (n: number) =>
+        `<tr class="noprint"><td><a href="/wiki/Template:X">x</a>${fill('  \r\n', n)}</td></tr>`,
+    ],
+    [
+      'long line ending in newline inside kept tr.noprint',
+      (n: number) => `<tr class="noprint"><td>${fill('§1 x', n)}\ny</td></tr>`,
+    ],
+    [
+      'breaks throughout inside kept tr.noprint',
+      (n: number) => `<tr class="noprint"><td>${fill('  \r\n', n)}</td></tr>`,
+    ],
+  ])(
+    'keeps tr.noprint scanning linear on %s (1,250 to 80,000)',
+    (_label, shape) => {
+      expectLinearGrowth(htmlSectionToPlainText, shape, 1_250);
+    },
+    0,
+  );
+
+  it('keeps repeated unclosed tr.noprint linear past 80k (5,000 to 320,000)', () => {
+    expectLinearGrowth(htmlSectionToPlainText, (n) => fill('<tr class="noprint">', n), 5_000);
+  }, 0);
+});
+
+describe('portal boxes (#142) and Italian occhiello portal-box fold-in', () => {
+  const loadFixture = () =>
+    JSON.parse(
+      readFileSync(
+        new URL('../../fixtures/tables/noprint-and-portals.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { cases: Record<string, string> };
+
+  it('drops en/zh portalbox, fr/ar bandeau-portail, and Italian itwiki-template-occhiello verbatim fixtures', () => {
+    const { cases } = loadFixture();
+
+    expect(htmlSectionToPlainText(cases.en_pulp_fiction_see_also as string)).toBe(
+      '== See also ==\n\n' +
+        '- The Killers (Hemingway short story)\n' +
+        '- The Killers (1946)\n' +
+        '- List of cult films\n' +
+        '- Plump Fiction\n' +
+        '- Pulp Friction\n' +
+        '- List of works by Quentin Tarantino',
+    );
+    expect(htmlSectionToPlainText(cases.zh_photosynthesis_portalbox as string)).toBe('光合作用。');
+    expect(htmlSectionToPlainText(cases.fr_photosynthese_portail as string)).toBe(
+      'Articles détaillés : chloroplaste et thylakoïde.\n\nLa photosynthèse.',
+    );
+    expect(htmlSectionToPlainText(cases.ar_photosynthesis_portail as string)).toBe(
+      'التركيب الضوئي.',
+    );
+    expect(htmlSectionToPlainText(cases.it_fotosintesi_occhiello as string)).toBe(
+      'La fotosintesi clorofilliana.',
+    );
+  });
+
+  it('drops portalbox, bandeau-portail, and itwiki-template-occhiello tag-agnostically and preserves negative controls', () => {
+    const html = [
+      '<p>Lead.</p>',
+      '<ul role="navigation" aria-label="Portals" class="noprint portalbox portalright"><li>Unbordered portal</li></ul>',
+      '<div class="portalbox"><p>Div portal</p></div>',
+      '<table class="portalbox"><tr><td>Table portal</td></tr></table>',
+      '<div class="bandeau-portail">Div bandeau-portail</div>',
+      '<div class="itwiki-template-occhiello itwiki-template-occhiello-progetto">Progetto Biologia</div>',
+      '<section class="itwiki-template-occhiello">Section occhiello</section>',
+      '<div class="portal-bar noprint metadata noviewer" role="navigation">Portal bar</div>',
+      '<div class="bandeau-container bandeau-section metadata bandeau-niveau-information">Article détaillé : Paris.</div>',
+      '<div class="hauptartikel" role="navigation">Hauptartikel: Photosynthese</div>',
+      '<div class="sieheauch" role="navigation">Siehe auch: Berlin</div>',
+      '<ul><li><a href="/wiki/Portal:Film">Ordinary portal link</a></li></ul>',
+      '<ul class="portalbox-extra portalbox-entry" data-x-class="portalbox"><li>KeepPortalLookalike</li></ul>',
+      '<ul class="bandeau-portail-extra bandeau-portail-element" data-x-class="bandeau-portail"><li>KeepBandeauLookalike</li></ul>',
+      '<div class="itwiki-template-occhiello-extra" data-x-class="itwiki-template-occhiello">KeepOcchielloLookalike</div>',
+    ].join('');
+
+    expect(htmlSectionToPlainText(html)).toBe(
+      'Lead.\n\n' +
+        'Article détaillé : Paris.\n\n' +
+        'Hauptartikel: Photosynthese\n\n' +
+        'Siehe auch: Berlin\n\n' +
+        '- Ordinary portal link\n\n' +
+        '- KeepPortalLookalike\n\n' +
+        '- KeepBandeauLookalike\n\n' +
+        'KeepOcchielloLookalike',
+    );
+  });
+});
+
 describe('EasyTimeline, Extension:Chart, and hyphenated tags (#126)', () => {
   beforeEach(() => vi.restoreAllMocks());
 
@@ -10849,7 +11453,7 @@ describe('WikipediaService.getArticleFull — action=parse + pinned revids metad
     const metaParams = new URL(http.calls[1]!.request.url).searchParams;
     expect(metaParams.get('action')).toBe('query');
     expect(metaParams.get('revids')).toBe('1391927279');
-    expect(metaParams.get('prop')).toBe('revisions|info');
+    expect(metaParams.get('prop')).toBe('revisions|info|flagged');
     expect(metaParams.get('rvprop')).toBe('ids|timestamp');
     expect(metaParams.get('inprop')).toBe('url');
 
@@ -11127,7 +11731,12 @@ describe('WikipediaService.getArticleFull — action=parse + pinned revids metad
           }),
       },
       {
-        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'flagged',
+        respond: () =>
+          Response.json({ batchcomplete: true, query: { pages: [{ title: 'Stubby' }] } }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.has('revids'),
         respond: () => new Response('unexpected revids lookup', { status: 500 }),
       },
     ]);
@@ -11136,6 +11745,1397 @@ describe('WikipediaService.getArticleFull — action=parse + pinned revids metad
 
     const result = await svc.getSections('Stubby', 'en', createMockContext());
     expect(result.sections).toEqual([{ index: 1, number: '1', title: 'First', level: 2 }]);
+    // Initial tocdata parse + concurrent prop=flagged + fallback text parse; 0 revids queries.
+    expect(http.calls).toHaveLength(3);
+    expect(http.calls.filter((c) => new URL(c.request.url).searchParams.has('revids'))).toEqual([]);
+  });
+});
+
+describe('WikipediaService — FlaggedRevs pending_review metadata (issue #137)', () => {
+  const FLAGGED_EDITIONS: EditionIndex = {
+    hosts: {
+      ...TEST_EDITION_INDEX.hosts,
+      ru: 'https://ru.wikipedia.org',
+      pl: 'https://pl.wikipedia.org',
+      it: 'https://it.wikipedia.org',
+    },
+    fetchedAt: '2026-12-29T00:00:00.000Z',
+  };
+
+  function initFlaggedService(baseUrl?: string): WikipediaService {
+    initWikipediaService(mockConfig, mockStorage, TEST_USER_AGENT, baseUrl);
+    const svc = getWikipediaService();
+    vi.spyOn(svc, 'fetchEditionIndex').mockResolvedValue(FLAGGED_EDITIONS);
+    return svc;
+  }
+
+  /** Live capture shape from ru:Бронетранспортёр (rev 156250599, stable 137060194). */
+  const RU_FLAGGED = {
+    stable_revid: 137060194,
+    level: 0,
+    level_text: 'stable',
+    pending_since: '2024-10-29T20:23:28Z',
+  };
+
+  it('characterizes fully reviewed (de:Berlin) and non-FlaggedRevs (es:Madrid) reads without pendingReview', async () => {
+    const svc = initFlaggedService();
+    const http = createFetchMock([
+      {
+        match: (req) =>
+          new URL(req.url).hostname === 'de.wikipedia.org' &&
+          new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Berlin',
+              pageid: 2552494,
+              revid: 273158365,
+              text: '<p>Berlin ist die Hauptstadt.</p>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) =>
+          new URL(req.url).hostname === 'de.wikipedia.org' &&
+          new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 2552494,
+                  ns: 0,
+                  title: 'Berlin',
+                  fullurl: 'https://de.wikipedia.org/wiki/Berlin',
+                  revisions: [{ revid: 273158365, timestamp: '2026-12-18T11:49:38Z' }],
+                  flagged: { stable_revid: 273158365, level: 0, level_text: 'stable' },
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: (req) =>
+          new URL(req.url).hostname === 'es.wikipedia.org' &&
+          new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Madrid',
+              pageid: 1791,
+              revid: 176792418,
+              text: '<p>Madrid es un municipio.</p>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) =>
+          new URL(req.url).hostname === 'es.wikipedia.org' &&
+          new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            warnings: { query: { warnings: 'Unrecognized value for parameter "prop": flagged' } },
+            query: {
+              pages: [
+                {
+                  pageid: 1791,
+                  ns: 0,
+                  title: 'Madrid',
+                  fullurl: 'https://es.wikipedia.org/wiki/Madrid',
+                  revisions: [{ revid: 176792418, timestamp: '2026-12-17T17:32:27Z' }],
+                },
+              ],
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const berlin = await svc.getArticleFull('Berlin', 'de', createMockContext());
+    expect(berlin.lastModified).toBe('2026-12-18T11:49:38Z');
+    expect(berlin).not.toHaveProperty('pendingReview');
+
+    const madrid = await svc.getArticleFull('Madrid', 'es', createMockContext());
+    expect(madrid.lastModified).toBe('2026-12-17T17:32:27Z');
+    expect(madrid.url).toBe('https://es.wikipedia.org/wiki/Madrid');
+    expect(madrid).not.toHaveProperty('pendingReview');
+  });
+
+  it('emits pendingReview on current full, section, sections, and references reads with expected request counts', async () => {
+    const svc = initFlaggedService();
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const p = new URL(req.url).searchParams;
+          return p.get('action') === 'parse' && p.get('prop') === 'text|revid|tocdata|properties';
+        },
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Бронетранспортёр',
+              pageid: 260543,
+              revid: 156250599,
+              text: '<p>Бронетранспортёр — боевая машина.</p>',
+              tocdata: { sections: [{ line: 'История', index: '1', number: '1', hLevel: 2 }] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => {
+          const p = new URL(req.url).searchParams;
+          return (
+            p.get('action') === 'parse' && p.get('prop') === 'tocdata|categories|properties|revid'
+          );
+        },
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Бронетранспортёр',
+              pageid: 260543,
+              revid: 156250599,
+              tocdata: { sections: [{ line: 'История', index: '1', number: '1', hLevel: 2 }] },
+              categories: [],
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => {
+          const p = new URL(req.url).searchParams;
+          return p.get('action') === 'parse' && p.get('prop') === 'text|revid';
+        },
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Бронетранспортёр',
+              pageid: 260543,
+              revid: 156250599,
+              text: '<p>Lead.<sup class="reference"><a href="#cite_note-1">[1]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="reference-text">Source 1.</span></li></ol>',
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 260543,
+                  ns: 0,
+                  title: 'Бронетранспортёр',
+                  fullurl:
+                    'https://ru.wikipedia.org/wiki/%D0%91%D1%80%D0%BE%D0%BD%D0%B5%D1%82%D1%80%D0%B0%D0%BD%D1%81%D0%BF%D0%BE%D1%80%D1%82%D1%91%D1%80',
+                  revisions: [{ revid: 156250599, timestamp: '2026-11-18T01:15:20Z' }],
+                  flagged: RU_FLAGGED,
+                },
+              ],
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const expected = {
+      since: '2024-10-29T20:23:28Z',
+      reviewedRevisionId: '137060194',
+      reviewedRevisionUrl: 'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+    };
+
+    const full = await svc.getArticleFull('Бронетранспортёр', 'ru', createMockContext());
+    expect(full).toMatchObject({ pendingReview: expected });
     expect(http.calls).toHaveLength(2);
+    expect(new URL(http.calls[1]!.request.url).searchParams.get('prop')).toBe(
+      'revisions|info|flagged',
+    );
+
+    const section = await svc.getArticleSection('Бронетранспортёр', 0, 'ru', createMockContext());
+    expect(section).toMatchObject({ pendingReview: expected });
+    expect(http.calls).toHaveLength(4);
+    expect(new URL(http.calls[3]!.request.url).searchParams.get('prop')).toBe('pageprops|flagged');
+
+    const sections = await svc.getSections('Бронетранспортёр', 'ru', createMockContext());
+    expect(sections).toMatchObject({ pendingReview: expected });
+    expect(http.calls).toHaveLength(6);
+    expect(
+      http.calls
+        .slice(4, 6)
+        .map((c) => new URL(c.request.url).searchParams.get('prop'))
+        .sort(),
+    ).toEqual(['flagged', 'tocdata|categories|properties|revid']);
+
+    const refs = await svc.getReferences('Бронетранспортёр', 'ru', createMockContext());
+    expect(refs).toMatchObject({ pendingReview: expected });
+    expect(http.calls).toHaveLength(8);
+    expect(
+      http.calls
+        .slice(6, 8)
+        .map((c) => new URL(c.request.url).searchParams.get('prop'))
+        .sort(),
+    ).toEqual(['flagged', 'text|revid']);
+  });
+
+  it.each([
+    {
+      label: 'numeric comparison (100 > 99, where string compare would fail)',
+      revid: 100,
+      flagged: { stable_revid: 99, pending_since: '2026-12-01T00:00:00Z' },
+      expected: {
+        since: '2026-12-01T00:00:00Z',
+        reviewedRevisionId: '99',
+        reviewedRevisionUrl: 'https://ru.wikipedia.org/w/index.php?oldid=99',
+      },
+    },
+    {
+      label: 'returned revid equal to stable_revid (concurrent review race)',
+      revid: 137060194,
+      flagged: RU_FLAGGED,
+      expected: undefined,
+    },
+    {
+      label: 'returned revid older than stable_revid (stale parse)',
+      revid: 137060193,
+      flagged: RU_FLAGGED,
+      expected: undefined,
+    },
+    {
+      label: 'fully reviewed page (pending_since absent)',
+      revid: 273158365,
+      flagged: { stable_revid: 273158365, level: 0, level_text: 'stable' },
+      expected: undefined,
+    },
+    {
+      label: 'blank pending_since string',
+      revid: 156250599,
+      flagged: { stable_revid: 137060194, pending_since: '   ' },
+      expected: undefined,
+    },
+    {
+      label: 'empty pending_since string',
+      revid: 156250599,
+      flagged: { stable_revid: 137060194, pending_since: '' },
+      expected: undefined,
+    },
+    {
+      label: 'non-positive stable_revid (0)',
+      revid: 156250599,
+      flagged: { stable_revid: 0, pending_since: '2024-10-29T20:23:28Z' },
+      expected: undefined,
+    },
+    {
+      label: 'negative stable_revid',
+      revid: 156250599,
+      flagged: { stable_revid: -5, pending_since: '2024-10-29T20:23:28Z' },
+      expected: undefined,
+    },
+    {
+      label: 'fractional stable_revid',
+      revid: 156250599,
+      flagged: { stable_revid: 137060.5, pending_since: '2024-10-29T20:23:28Z' },
+      expected: undefined,
+    },
+    {
+      label: 'unsafe integer stable_revid',
+      revid: 156250599,
+      flagged: { stable_revid: Number.MAX_SAFE_INTEGER + 2, pending_since: '2024-10-29T20:23:28Z' },
+      expected: undefined,
+    },
+    {
+      label: 'string stable_revid',
+      revid: 156250599,
+      flagged: { stable_revid: '137060194', pending_since: '2024-10-29T20:23:28Z' },
+      expected: undefined,
+    },
+    {
+      label: 'never-reviewed page (flagged absent)',
+      revid: 156250599,
+      flagged: undefined,
+      expected: undefined,
+    },
+    {
+      label: 'malformed flagged null',
+      revid: 156250599,
+      flagged: null,
+      expected: undefined,
+    },
+    {
+      label: 'malformed flagged string',
+      revid: 156250599,
+      flagged: 'corrupt',
+      expected: undefined,
+    },
+    {
+      label: 'malformed flagged array',
+      revid: 156250599,
+      flagged: [],
+      expected: undefined,
+    },
+    {
+      label: 'parse omits revid',
+      revid: undefined,
+      flagged: RU_FLAGGED,
+      expected: undefined,
+    },
+  ])('enforces the emission guard for $label', async ({ revid, flagged, expected }) => {
+    const svc = initFlaggedService();
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Бронетранспортёр',
+              pageid: 260543,
+              ...(revid !== undefined && { revid }),
+              text: '<p>Body.</p>',
+              tocdata: { sections: [{ line: 'История', index: '1', number: '1', hLevel: 2 }] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 260543,
+                  title: 'Бронетранспортёр',
+                  fullurl: 'https://ru.wikipedia.org/wiki/Test',
+                  ...(revid !== undefined && {
+                    revisions: [{ revid, timestamp: '2026-11-18T01:15:20Z' }],
+                  }),
+                  ...(flagged !== undefined && { flagged }),
+                },
+              ],
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const full = await svc.getArticleFull('Бронетранспортёр', 'ru', createMockContext());
+    expect(full.pendingReview).toEqual(expected);
+    if (revid !== undefined) {
+      // Malformed flagged must never degrade lastModified or url on full reads.
+      expect(full.lastModified).toBe('2026-11-18T01:15:20Z');
+      expect(full.url).toBe('https://ru.wikipedia.org/wiki/Test');
+    }
+
+    const section = await svc.getArticleSection('Бронетранспортёр', 0, 'ru', createMockContext());
+    expect(section.pendingReview).toEqual(expected);
+    // Malformed flagged must never degrade disambiguation on section reads.
+    expect(section.disambiguation).toBe(false);
+
+    const sections = await svc.getSections('Бронетранспортёр', 'ru', createMockContext());
+    expect(sections.pendingReview).toEqual(expected);
+  });
+
+  it('preserves disambiguation: true when pageprops is valid and flagged is malformed or non-FlaggedRevs warns (it:Roma)', async () => {
+    const svc = initFlaggedService();
+    for (const queryBody of [
+      {
+        batchcomplete: true,
+        query: {
+          pages: [
+            {
+              pageid: 2318427,
+              title: 'Roma',
+              pageprops: { disambiguation: '' },
+              flagged: { stable_revid: 'bad', pending_since: 42 },
+            },
+          ],
+        },
+      },
+      {
+        batchcomplete: true,
+        warnings: { query: { warnings: 'Unrecognized value for parameter "prop": flagged' } },
+        query: {
+          pages: [{ pageid: 2318427, title: 'Roma', pageprops: { disambiguation: '' } }],
+        },
+      },
+    ]) {
+      const http = createFetchMock([
+        {
+          match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+          respond: () =>
+            Response.json({
+              parse: { title: 'Roma', pageid: 2318427, revid: 900, text: '<p>Roma.</p>' },
+            }),
+        },
+        {
+          match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+          respond: () => Response.json(queryBody),
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+
+      const section = await svc.getArticleSection('Roma', 0, 'it', createMockContext());
+      expect(section.disambiguation).toBe(true);
+      expect(section.pendingReview).toBeUndefined();
+    }
+  });
+
+  it('derives reviewedRevisionUrl from resolved edition origin (gsw → als.wikipedia.org) and omits it under WIKIPEDIA_BASE_URL', async () => {
+    const makeMock = (host: string) =>
+      createFetchMock([
+        {
+          match: (req) =>
+            new URL(req.url).hostname === host &&
+            new URL(req.url).searchParams.get('action') === 'parse',
+          respond: () =>
+            Response.json({
+              parse: {
+                title: 'Züri',
+                pageid: 10,
+                revid: 500,
+                text: '<p>Lead.<sup class="reference"><a href="#cite_note-1">[1]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="reference-text">Ref.</span></li></ol>',
+                tocdata: { sections: [{ line: 'Gschicht', index: '1', number: '1', hLevel: 2 }] },
+                properties: {},
+              },
+            }),
+        },
+        {
+          match: (req) =>
+            new URL(req.url).hostname === host &&
+            new URL(req.url).searchParams.get('action') === 'query',
+          respond: () =>
+            Response.json({
+              batchcomplete: true,
+              query: {
+                pages: [
+                  {
+                    pageid: 10,
+                    title: 'Züri',
+                    revisions: [{ revid: 500, timestamp: '2026-12-20T00:00:00Z' }],
+                    flagged: { stable_revid: 400, pending_since: '2026-12-19T12:00:00Z' },
+                  },
+                ],
+              },
+            }),
+        },
+      ]);
+
+    const gswSvc = initFlaggedService();
+    const gswHttp = makeMock('als.wikipedia.org');
+    gswHttp.install();
+    onTestFinished(() => gswHttp.restore());
+    const expectedAls = {
+      since: '2026-12-19T12:00:00Z',
+      reviewedRevisionId: '400',
+      reviewedRevisionUrl: 'https://als.wikipedia.org/w/index.php?oldid=400',
+    };
+    expect((await gswSvc.getArticleFull('Züri', 'gsw', createMockContext())).pendingReview).toEqual(
+      expectedAls,
+    );
+    expect(
+      (await gswSvc.getArticleSection('Züri', 0, 'gsw', createMockContext())).pendingReview,
+    ).toEqual(expectedAls);
+    expect((await gswSvc.getSections('Züri', 'gsw', createMockContext())).pendingReview).toEqual(
+      expectedAls,
+    );
+    expect((await gswSvc.getReferences('Züri', 'gsw', createMockContext())).pendingReview).toEqual(
+      expectedAls,
+    );
+    gswHttp.restore();
+
+    const fixedSvc = initFlaggedService('https://wiki.internal.example');
+    const fixedHttp = makeMock('wiki.internal.example');
+    fixedHttp.install();
+    onTestFinished(() => fixedHttp.restore());
+    const expectedFixed = {
+      since: '2026-12-19T12:00:00Z',
+      reviewedRevisionId: '400',
+    };
+    for (const pr of [
+      (await fixedSvc.getArticleFull('Züri', 'gsw', createMockContext())).pendingReview,
+      (await fixedSvc.getArticleSection('Züri', 0, 'gsw', createMockContext())).pendingReview,
+      (await fixedSvc.getSections('Züri', 'gsw', createMockContext())).pendingReview,
+      (await fixedSvc.getReferences('Züri', 'gsw', createMockContext())).pendingReview,
+    ]) {
+      expect(pr).toEqual(expectedFixed);
+      expect(pr).not.toHaveProperty('reviewedRevisionUrl');
+    }
+  });
+
+  it('snapshots pendingReview across multi-page table and references cursors at +0 extra queries, honors WIKIPEDIA_BASE_URL, and skips on explicit revision_id or legacy cursors', async () => {
+    const svc = initFlaggedService();
+    const ctx = createMockContext();
+    const html = [
+      '<table class="wikitable"><tr><th>Col</th></tr><tr><td>r1</td></tr><tr><td>r2</td></tr><tr><td>r3</td></tr></table>',
+      '<p><sup class="reference"><a href="#cite_note-1">[1]</a></sup><sup class="reference"><a href="#cite_note-2">[2]</a></sup><sup class="reference"><a href="#cite_note-3">[3]</a></sup></p>',
+      '<ol class="references">',
+      '<li id="cite_note-1"><span class="reference-text">One.</span></li>',
+      '<li id="cite_note-2"><span class="reference-text">Two.</span></li>',
+      '<li id="cite_note-3"><span class="reference-text">Three.</span></li>',
+      '</ol>',
+    ].join('');
+
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'properties|revid',
+        respond: () => Response.json({ parse: { revid: 156250599, properties: {} } }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: { title: 'Бронетранспортёр', pageid: 260543, revid: 156250599, text: html },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: { pages: [{ pageid: 260543, title: 'Бронетранспортёр', flagged: RU_FLAGGED }] },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const expected = {
+      since: '2024-10-29T20:23:28Z',
+      reviewedRevisionId: '137060194',
+      reviewedRevisionUrl: 'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+    };
+
+    // 3-page table walk: 1 pageprops|flagged query on page 1, 0 on pages 2 and 3.
+    const t1 = await svc.getArticleSection(
+      'Бронетранспортёр',
+      1,
+      'ru',
+      ctx,
+      articleTableRead('Бронетранспортёр', 'ru', 1, 1, undefined, 2, ctx),
+    );
+    expect(t1.pendingReview).toEqual(expected);
+    const decodedT1 = decodeCursor(t1.tablePage!.next_cursor!, ctx) as Record<string, unknown>;
+    expect(decodedT1.pendingReview).toEqual({
+      since: '2024-10-29T20:23:28Z',
+      reviewedRevisionId: '137060194',
+    });
+    // Cursor must not store reviewedRevisionUrl (URL is derived from origin on read).
+    expect(decodedT1.pendingReview).not.toHaveProperty('reviewedRevisionUrl');
+
+    const queriesAfterT1 = http.calls.filter(
+      (c) => new URL(c.request.url).searchParams.get('action') === 'query',
+    ).length;
+    expect(queriesAfterT1).toBe(1);
+
+    const t2 = await svc.getArticleSection(
+      'Бронетранспортёр',
+      1,
+      'ru',
+      ctx,
+      articleTableRead('Бронетранспортёр', 'ru', 1, 1, t1.tablePage!.next_cursor, 1, ctx),
+    );
+    expect(t2.pendingReview).toEqual(expected);
+    const t3 = await svc.getArticleSection(
+      'Бронетранспортёр',
+      1,
+      'ru',
+      ctx,
+      articleTableRead('Бронетранспортёр', 'ru', 1, 1, t2.tablePage!.next_cursor, 1, ctx),
+    );
+    expect(t3.pendingReview).toEqual(expected);
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).searchParams.get('action') === 'query'),
+    ).toHaveLength(1);
+
+    // Explicit revision_id alongside a cursor carrying pendingReview omits pendingReview.
+    const tExplicit = await svc.getArticleSection(
+      'Бронетранспортёр',
+      1,
+      'ru',
+      ctx,
+      articleTableRead(
+        'Бронетранспортёр',
+        'ru',
+        1,
+        1,
+        t1.tablePage!.next_cursor,
+        1,
+        ctx,
+        156250599,
+      ),
+      undefined,
+      156250599,
+    );
+    expect(tExplicit.pendingReview).toBeUndefined();
+    expect(
+      (decodeCursor(tExplicit.tablePage!.next_cursor!, ctx) as Record<string, unknown>)
+        .pendingReview,
+    ).toBeUndefined();
+
+    // Legacy table cursor without pendingReview omits it cleanly.
+    const legacyTableCursor = encodeCursor({
+      kind: 'wikipedia_table_v1',
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      sectionIndex: 1,
+      tableIndex: 1,
+      revisionId: 156250599,
+      offset: 2,
+      limit: 2,
+    });
+    const tLegacy = await svc.getArticleSection(
+      'Бронетранспортёр',
+      1,
+      'ru',
+      ctx,
+      articleTableRead('Бронетранспортёр', 'ru', 1, 1, legacyTableCursor, 2, ctx),
+    );
+    expect(tLegacy.pendingReview).toBeUndefined();
+
+    // 3-page references walk: 1 prop=flagged query on page 1, 0 on pages 2 and 3.
+    const r1 = await svc.getReferences('Бронетранспортёр', 'ru', ctx);
+    expect(r1.pendingReview).toEqual(expected);
+    const refQueriesAfterP1 = http.calls.filter(
+      (c) => new URL(c.request.url).searchParams.get('prop') === 'flagged',
+    ).length;
+    expect(refQueriesAfterP1).toBe(1);
+
+    const refC1 = encodeCursor({
+      kind: 'wikipedia_references_v1',
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      revisionId: 156250599,
+      offset: 1,
+      limit: 1,
+      redirect: null,
+      pendingReview: { since: '2024-10-29T20:23:28Z', reviewedRevisionId: '137060194' },
+    });
+    const r2 = await svc.getReferences(
+      'Бронетранспортёр',
+      'ru',
+      ctx,
+      referencesContinuation('Бронетранспортёр', 'ru', refC1, ctx),
+    );
+    expect(r2.pendingReview).toEqual(expected);
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).searchParams.get('prop') === 'flagged'),
+    ).toHaveLength(1);
+
+    // Explicit revision_id alongside references cursor omits pendingReview.
+    const rExplicit = await svc.getReferences(
+      'Бронетранспортёр',
+      'ru',
+      ctx,
+      referencesContinuation('Бронетранспортёр', 'ru', refC1, ctx, 156250599),
+      undefined,
+      156250599,
+    );
+    expect(rExplicit.pendingReview).toBeUndefined();
+
+    // Legacy references cursor without pendingReview omits it cleanly.
+    const legacyRefCursor = encodeCursor({
+      kind: 'wikipedia_references_v1',
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      revisionId: 156250599,
+      offset: 1,
+      limit: 1,
+    });
+    const rLegacy = await svc.getReferences(
+      'Бронетранспортёр',
+      'ru',
+      ctx,
+      referencesContinuation('Бронетранспортёр', 'ru', legacyRefCursor, ctx),
+    );
+    expect(rLegacy.pendingReview).toBeUndefined();
+  });
+
+  it('skips flagged lookups completely on historical reads (revisionId set) across all 4 paths (+0 requests)', async () => {
+    const svc = initFlaggedService();
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Бронетранспортёр',
+              pageid: 260543,
+              revid: 137060194,
+              text: '<p>Reviewed.<sup class="reference"><a href="#cite_note-1">[1]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="reference-text">Ref.</span></li></ol>',
+              tocdata: { sections: [{ line: 'История', index: '1', number: '1', hLevel: 2 }] },
+              categories: [],
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () => new Response('unexpected query on historical read', { status: 500 }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const ctx = createMockContext();
+    expect(
+      (await svc.getArticleFull('Бронетранспортёр', 'ru', ctx, undefined, 137060194)).pendingReview,
+    ).toBeUndefined();
+    expect(
+      (
+        await svc.getArticleSection(
+          'Бронетранспортёр',
+          0,
+          'ru',
+          ctx,
+          undefined,
+          undefined,
+          137060194,
+        )
+      ).pendingReview,
+    ).toBeUndefined();
+    expect(
+      (await svc.getSections('Бронетранспортёр', 'ru', ctx, undefined, 137060194)).pendingReview,
+    ).toBeUndefined();
+    expect(
+      (await svc.getReferences('Бронетранспортёр', 'ru', ctx, undefined, undefined, 137060194))
+        .pendingReview,
+    ).toBeUndefined();
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).searchParams.get('action') === 'query'),
+    ).toEqual([]);
+  });
+
+  it.each([
+    { label: 'HTTP 400', respond: () => new Response('Bad Request', { status: 400 }) },
+    { label: 'HTTP 403', respond: () => new Response('Forbidden', { status: 403 }) },
+    { label: 'HTTP 404', respond: () => new Response('Not Found', { status: 404 }) },
+    {
+      label: 'HTTP 429 with Retry-After',
+      respond: () =>
+        new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '60' } }),
+    },
+    { label: 'HTTP 500', respond: () => new Response('Server Error', { status: 500 }) },
+    { label: 'HTTP 503', respond: () => new Response('Unavailable', { status: 503 }) },
+    {
+      label: 'HTML error body',
+      respond: () =>
+        new Response('<!DOCTYPE html><html><body>Error</body></html>', {
+          headers: { 'Content-Type': 'text/html' },
+        }),
+    },
+    { label: 'non-JSON body', respond: () => new Response('not json') },
+    { label: 'JSON null', respond: () => Response.json(null) },
+    { label: 'omitted query', respond: () => Response.json({ batchcomplete: true }) },
+    { label: 'malformed pages', respond: () => Response.json({ query: { pages: 'bad' } }) },
+    {
+      label: 'API error envelope',
+      respond: () =>
+        Response.json({ error: { code: 'internal_api_error_DBQueryError', info: 'DB error' } }),
+    },
+    {
+      label: 'transient ratelimited envelope',
+      respond: () => Response.json({ error: { code: 'ratelimited', info: 'Slow down' } }),
+    },
+    {
+      label: 'missing page',
+      respond: () => Response.json({ query: { pages: [{ title: 'Paris', missing: true }] } }),
+    },
+    {
+      label: 'network failure',
+      respond: (): Response => {
+        throw new TypeError('fetch failed');
+      },
+    },
+  ])(
+    'degrades lookupFlagged cleanly in 1 attempt (0 retries) on $label across getSections and getReferences',
+    async ({ respond }) => {
+      const svc = initFlaggedService();
+      const http = createFetchMock([
+        {
+          match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+          respond: () =>
+            Response.json({
+              parse: {
+                title: 'Paris',
+                pageid: 681159,
+                revid: 900,
+                text: '<p>Lead.<sup class="reference"><a href="#cite_note-1">[1]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="reference-text">Ref.</span></li></ol>',
+                tocdata: { sections: [{ line: 'History', index: '1', number: '1', hLevel: 2 }] },
+                categories: [],
+                properties: {},
+              },
+            }),
+        },
+        {
+          match: (req) => new URL(req.url).searchParams.get('prop') === 'flagged',
+          respond,
+        },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
+
+      const sections = await svc.getSections('Paris', 'fr', createMockContext());
+      expect(sections.sections).toHaveLength(1);
+      expect(sections.pendingReview).toBeUndefined();
+
+      const refs = await svc.getReferences('Paris', 'fr', createMockContext());
+      expect(refs.references).toHaveLength(1);
+      expect(refs.pendingReview).toBeUndefined();
+
+      // Strictly 1 flagged attempt per read (0 retries).
+      expect(
+        http.calls.filter((c) => new URL(c.request.url).searchParams.get('prop') === 'flagged'),
+      ).toHaveLength(2);
+    },
+  );
+
+  it('bounds stalled lookupFlagged at 5 s (0 retries), aborts it immediately when parse fails, and propagates caller cancellation', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const svc = initFlaggedService();
+
+    // 1. Stalled lookupFlagged times out at 5 s without failing getSections.
+    let flaggedAttempts = 0;
+    const stallHttp = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Paris',
+              pageid: 681159,
+              revid: 900,
+              tocdata: { sections: [{ line: 'History', index: '1', number: '1', hLevel: 2 }] },
+              categories: [],
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'flagged',
+        respond: (req) => {
+          flaggedAttempts++;
+          return new Promise<Response>((_, reject) => {
+            req.signal.addEventListener('abort', () => reject(req.signal.reason), { once: true });
+          });
+        },
+      },
+    ]);
+    stallHttp.install();
+    const startStall = Date.now();
+    const stallPromise = svc.getSections('Paris', 'fr', createMockContext());
+    await vi.runAllTimersAsync();
+    const stallResult = await stallPromise;
+    expect(stallResult.pendingReview).toBeUndefined();
+    expect(flaggedAttempts).toBe(1);
+    expect(Date.now() - startStall).toBe(5_000);
+    stallHttp.restore();
+
+    // 2. Failing parse aborts hanging lookupFlagged immediately (0 ms, not 5 s).
+    let flaggedAborted = false;
+    const failHttp = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () => Response.json({ error: { code: 'invalidtitle', info: 'Bad title' } }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'flagged',
+        respond: (req) =>
+          new Promise<Response>((_, reject) => {
+            req.signal.addEventListener(
+              'abort',
+              () => {
+                flaggedAborted = true;
+                reject(req.signal.reason);
+              },
+              { once: true },
+            );
+          }),
+      },
+    ]);
+    failHttp.install();
+    const startFail = Date.now();
+    await expect(svc.getSections('BadTitle', 'fr', createMockContext())).rejects.toMatchObject({
+      data: { reason: 'invalid_title' },
+    });
+    expect(flaggedAborted).toBe(true);
+    expect(Date.now() - startFail).toBe(0);
+    failHttp.restore();
+
+    // 3. Caller cancellation during lookupFlagged propagates RequestCancelled on both getSections and getReferences.
+    const runs: Array<(signal: AbortSignal) => Promise<unknown>> = [
+      (signal) => svc.getSections('Paris', 'fr', createMockContext({ signal })),
+      (signal) => svc.getReferences('Paris', 'fr', createMockContext({ signal })),
+    ];
+    for (const run of runs) {
+      const caller = new AbortController();
+      const abortHttp = createFetchMock([
+        {
+          match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+          respond: () =>
+            Response.json({
+              parse: {
+                title: 'Paris',
+                pageid: 681159,
+                revid: 900,
+                text: '<p>Lead.</p>',
+                tocdata: { sections: [{ line: 'History', index: '1', number: '1', hLevel: 2 }] },
+                categories: [],
+                properties: {},
+              },
+            }),
+        },
+        {
+          match: (req) => new URL(req.url).searchParams.get('prop') === 'flagged',
+          respond: (req) =>
+            new Promise<Response>((_, reject) => {
+              req.signal.addEventListener('abort', () => reject(req.signal.reason), { once: true });
+              setTimeout(() => caller.abort(new Error('Caller stopped')), 10);
+            }),
+        },
+      ]);
+      abortHttp.install();
+      const pending = capture(run(caller.signal));
+      await vi.runAllTimersAsync();
+      expect((await pending).error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      abortHttp.restore();
+    }
+  });
+
+  it('reuses concurrent lookupFlagged across zero-TOC getSections fallback and retries on near-match', async () => {
+    const svc = initFlaggedService();
+    const http = createFetchMock([
+      {
+        match: (req) => {
+          const p = new URL(req.url).searchParams;
+          return p.get('action') === 'parse' && p.get('page') === 'великий пожар';
+        },
+        respond: () => Response.json({ error: { code: 'missingtitle' } }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('srwhat') === 'nearmatch',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: { search: [{ ns: 0, title: 'Великий Пожар', pageid: 260543 }] },
+          }),
+      },
+      {
+        match: (req) => {
+          const p = new URL(req.url).searchParams;
+          return (
+            p.get('action') === 'parse' &&
+            p.get('page') === 'Великий Пожар' &&
+            p.get('prop') === 'tocdata|categories|properties|revid'
+          );
+        },
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Великий Пожар',
+              pageid: 260543,
+              revid: 156250599,
+              tocdata: { sections: [] },
+              categories: [],
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => {
+          const p = new URL(req.url).searchParams;
+          return (
+            p.get('action') === 'parse' &&
+            p.get('page') === 'Великий Пожар' &&
+            p.get('prop') === 'text|revid|tocdata|properties'
+          );
+        },
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Великий Пожар',
+              pageid: 260543,
+              revid: 156250599,
+              text: '<p>Lead.</p><h2>История</h2><p>Body.</p>',
+              tocdata: { sections: [] },
+              properties: {},
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'flagged',
+        respond: (req) => {
+          const t = new URL(req.url).searchParams.get('titles');
+          if (t === 'Великий Пожар') {
+            return Response.json({
+              batchcomplete: true,
+              query: {
+                pages: [{ pageid: 260543, title: 'Великий Пожар', flagged: RU_FLAGGED }],
+              },
+            });
+          }
+          return Response.json({
+            batchcomplete: true,
+            query: { pages: [{ title: t, missing: true }] },
+          });
+        },
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: { pages: [{ title: 'великий пожар', missing: true }] },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await svc.getSections('великий пожар', 'ru', createMockContext());
+    expect(result.matchedTitle).toBe('Великий Пожар');
+    expect(result.sections).toEqual([{ index: 1, number: '1', title: 'История', level: 2 }]);
+    expect(result.pendingReview).toEqual({
+      since: '2024-10-29T20:23:28Z',
+      reviewedRevisionId: '137060194',
+      reviewedRevisionUrl: 'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+    });
+    // Zero revids queries during the zero-TOC getArticleFull fallback.
+    expect(http.calls.filter((c) => new URL(c.request.url).searchParams.has('revids'))).toEqual([]);
+  });
+});
+
+describe('inline formatting — stacked spans (#134), CSS display cascade (#135), overlines and roots (#136)', () => {
+  const inlineFixture = JSON.parse(
+    readFileSync(
+      new URL('../../fixtures/formulas/inline-formatting.json', import.meta.url),
+      'utf8',
+    ),
+  ) as { cases: Record<string, string> };
+
+  describe('stacked inline-block spans (#134)', () => {
+    it('flattens live nuclide, ion, particle, and uncertainty stacks without line-break or cell splits', () => {
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_uranium235_lead!)).toContain(
+        'Uranium-235 (²³⁵U or U-235)',
+      );
+      const water = htmlSectionToPlainText(inlineFixture.cases.en_water_autoionization!);
+      expect(water).toContain('2 H₂O ⇌ H₃O⁺ + OH⁻');
+      expect(water).toContain('(OH⁻)');
+      expect(water).toContain('(H⁺)');
+
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_trappist1_gravity_row!)).toBe(
+        'Surface gravity (log g); 5.14 +0.09 −0.08 cgs',
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.fr_uranium235_symbol_row!)).toBe(
+        '| Symbole | 235 92U 143 |\n| --- | --- |',
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_proton_symbol_row!)).toBe(
+        'Symbol: p, p⁺, N⁺, ¹₁H⁺',
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_template_val_nested_span!)).toContain(
+        '1.23456 +0.00007 −0.00008×10⁻⁹ m/s',
+      );
+    });
+
+    it('handles both sup/sub orders, br variants, block boundaries, headings, footnotes, and negative controls', () => {
+      // Both </sup><br><sub and </sub><br><sup with whitespace and <br>/<br/>/<br /> variants.
+      expect(
+        htmlSectionToPlainText(
+          '<p>X<span style="display:inline-block;margin-bottom:-0.3em;"><sup>2</sup> <br> <sub>1</sub></span> Y<span style="display:inline-block;margin-bottom:-0.3em;"><sub>3</sub><br/><sup>+</sup></span> Z<span style="display:inline-block;margin-bottom:-0.3em;"><sup></sup><br /><sub>4</sub></span></p>',
+        ),
+      ).toBe('X²₁ Y₃⁺ Z₄');
+
+      // Block boundary before a stacked uncertainty does not inherit a digit from an earlier cell.
+      expect(
+        htmlSectionToPlainText(
+          '<table class="wikitable"><tr><td>5</td><td><span style="display:inline-block;margin-bottom:-0.3em;">+1<br />−2</span></td></tr></table>',
+        ),
+      ).toBe('| 5 | +1 −2 |\n| --- | --- |');
+
+      // Negative controls: no negative margin-bottom (including -0 / -0px / positive), and {{chem2}}.
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_fastest_computers_inline_block!)).toBe(
+        'Performance figures for computers prior to 1983 represent nominal operation rates or peak instruction throughput.\nAn asterisk (*) denotes R_(max) – the highest sustained performance measured using the LINPACK benchmarks suite.',
+      );
+      expect(
+        htmlSectionToPlainText(
+          '<p>5<span style="display:inline-block;margin-bottom:-0px;">a<br />b</span> 6<span style="display:inline-block;margin-bottom:0.3em;">c<br />d</span> <span class="chemf nowrap">SO<sub class="template-chem2-sub">4</sub><sup>2−</sup></span></p>',
+        ),
+      ).toBe('5a\nb 6c\nd SO₄²⁻');
+
+      // Heading/TOC and footnote parity through prepareInlineHtml.
+      expect(
+        tocLineToPlainText(
+          '<span style="display:inline-block;margin-bottom:-0.3em;"><sup>235</sup><br /><sub></sub></span>U decay',
+        ),
+      ).toBe('²³⁵U decay');
+      const { references } = extractReferences(
+        '<ol class="references"><li id="cite_note-1"><span class="reference-text">5.14<span style="margin-left:0.3em;"><span style="display:inline-block;margin-bottom:-0.3em;">+0.09<br />−0.08</span></span> cgs.</span></li></ol>',
+      );
+      expect(references[0]?.text).toBe('5.14 +0.09 −0.08 cgs.');
+    });
+  });
+
+  describe('CSS display cascade and restored overset/underset (#135)', () => {
+    it('restores Photosynthesis underset equations (including nested #134 stacked ions), Gold reactions, and Repeating decimal dots', () => {
+      const photo = htmlSectionToPlainText(inlineFixture.cases.en_photosynthesis_equations!);
+      expect(photo).toContain(
+        'CO₂ carbon dioxide + 2H₂A electron donor + photons light energy → [CH₂O] carbohydrate + 2A oxidized electron donor + H₂O water',
+      );
+      expect(photo).toContain(
+        'CO₂ carbon dioxide + H₂O water + photons light energy → [CH₂O] carbohydrate + O₂ oxygen',
+      );
+      expect(photo).toContain(
+        'CO₂ carbon dioxide + (AsO³⁻₃) arsenite + photons light energy → (AsO³⁻₄) arsenate + CO carbon monoxide(used to build other compounds in subsequent reactions)',
+      );
+
+      const gold = htmlSectionToPlainText(inlineFixture.cases.en_gold_halides!);
+      expect(gold).toBe(
+        'As of 2020, reactions:\n\nAu + O₃ <100 °C → (no reaction)\n\n2 Au + 3 Cl₂ 180 °C → 2 AuCl₃',
+      );
+      expect(gold).not.toContain('Chemical element with atomic number 79');
+      expect(gold).not.toContain('[update]');
+
+      const repDec = htmlSectionToPlainText(inlineFixture.cases.en_repeating_decimal_table!);
+      expect(repDec).toContain('| 0.1̅ | 0.1̇ | 0.(1) | 0.1 |');
+      expect(repDec).toContain('| 0.8̅1̅ | 0.8̇1̇ | 0.(81) | 0.81 |');
+      expect(repDec).toContain('| 0.1̅4̅2̅8̅5̅7̅ | 0.1̇42857̇ | 0.(142857) | 0.142857 |');
+      expect(repDec).toContain(
+        '| 11.1̅8̅8̅6̅7̅9̅2̅4̅5̅2̅8̅3̅0̅ | 11.1̇886792452830̇ | 11.(1886792452830) | 11.1886792452830 |',
+      );
+
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_template_overset_dots!)).toBe(
+        'ṙ, ċ, ·· z',
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_template_underset_dot!)).toBe('c •');
+    });
+
+    it('enforces CSS display cascade in isDropped and iconAlt, preserves ordinary display:block spans, and keeps entities single-decoded', () => {
+      // Cascade in elements: truly hidden stays dropped; overridden and custom properties survive.
+      expect(
+        htmlSectionToPlainText(
+          [
+            '<p>',
+            '<span style="display:none">drop-plain</span>',
+            '<span style="display:none; padding:0">drop-padded</span>',
+            '<span style="display:none !important; display:inline-block">drop-imp</span>',
+            "<span style='display:none'>drop-single</span>",
+            '<span style="display&#58;none">drop-entity</span>',
+            '<span style="display:none; display: ;">drop-empty-override</span>',
+            '<span style="display:none; display:inline-block">keep-override</span> ',
+            '<span style="display:none !important; display:inline-block !important">keep-imp-override</span> ',
+            '<span style="display:inline-block !important; display:none">keep-imp-first</span> ',
+            '<span style="--x-display:none">keep-custom</span> ',
+            '<span style="/* display:none; */ display:inline">keep-comment</span>',
+            '</p>',
+          ].join(''),
+        ),
+      ).toBe('keep-override keep-imp-override keep-imp-first keep-custom keep-comment');
+
+      // Cascade in iconAlt.
+      expect(
+        htmlSectionToPlainText(
+          '<p><img width="13" height="13" alt="Hidden" style="display:none !important; display:inline-block"><img width="13" height="13" alt="Visible" style="display:none; display:inline-block"></p>',
+        ),
+      ).toBe('Visible');
+
+      // Single-dot overset boundaries: entity-safe, rejects multi-char and sup/sub; ordinary display:block stays untouched.
+      expect(
+        htmlSectionToPlainText(
+          [
+            '<p>',
+            '<span style="display:none;display:inline-block;"><span style="display:block;">˙</span><span style="display:block;">&lt;</span></span> ',
+            '<span style="display:none;display:inline-block;"><span style="display:block;">.</span><span style="display:block;">12</span></span> ',
+            '<span style="display:none;display:inline-block;"><span style="display:block;">.</span><span style="display:block;">x<sup>2</sup></span></span> ',
+            '<span style="display:block;">A</span><span style="display:block;">B</span>',
+            '</p>',
+          ].join(''),
+        ),
+      ).toBe('<̇ . 12 . x² AB');
+
+      // Heading/TOC and footnote parity.
+      expect(
+        tocLineToPlainText(
+          '0.<span style="display:none; display:inline-block;"><span style="display:block;">.</span><span style="display:block;">1</span></span>',
+        ),
+      ).toBe('0.1̇');
+      const { references } = extractReferences(
+        '<ol class="references"><li id="cite_note-1"><span class="reference-text"><span style="display:none; display:inline-block;"><span style="display:block;">180&#160;°C</span><span style="display:block;">→</span></span></span></li></ol>',
+      );
+      expect(references[0]?.text).toBe('180 °C →');
+    });
+  });
+
+  describe('overlines, Roman vincula, and {{radic}} root spans (#136)', () => {
+    it('renders live Kaon antiparticles (en and de <u>), Roman vincula, and {{radic}} roots', () => {
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_kaon_infobox_rows!)).toBe(
+        [
+          'Symbol: K⁺, K⁰, K̅⁰, K⁻',
+          'Antiparticle: K⁺: K⁻; K⁰: K̅⁰; K̅⁰: K⁰; K⁻: K⁺',
+          'Composition: K⁺: us̅; K⁰: ds̅; K̅⁰: sd̅; K⁻: su̅',
+        ].join('\n'),
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.de_kaon_u_overline!)).toBe(
+        '|  | K⁻ | K̅⁰ | K⁰ | K⁺ |\n| --- | --- | --- | --- | --- |',
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_roman_numerals_vinculum!)).toBe(
+        [
+          '- I̅V̅ = 4,000',
+          '- X̅X̅V̅ = 25,000',
+          '',
+          '- |X̅I̅I̅I̅| X̅X̅X̅I̅I̅ p. = 1,332,000 paces (1,332 Roman miles).',
+        ].join('\n'),
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_equation_of_time_radic!)).toContain(
+        'e = √(1 − (b/a)²)',
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_magnitude_astronomy_radic!)).toContain(
+        '⁵√(100)',
+      );
+      expect(htmlSectionToPlainText(inlineFixture.cases.en_musical_note_radic!)).toBe(
+        '¹²√(2) and ¹²⁰⁰√(2)',
+      );
+    });
+
+    it('handles entity/script safety, CSS decoration cascade, radic variants, nested spans, negative controls, and cross-path parity', () => {
+      // Entity- and script-safety, combining marks, pre-existing U+0305, non-en kaon forms.
+      expect(
+        htmlSectionToPlainText(
+          '<p><span style="text-decoration:overline;">&lt;x&nbsp;y&gt;</span> <span style="text-decoration:overline;">&nu;</span> <span style="text-decoration:overline;">&#957;</span><sub>e</sub> <span style="text-decoration:overline;">K<sup>0</sup></span> <span style="text-decoration:overline;">K\u0305 K&#773; e\u0301</span></p>',
+        ),
+      ).toBe('<̅x̅ y̅>̅ &nu;̅ ν̅_e K̅⁰ K̅ K̅ e\u0301\u0305');
+
+      // CSS text-decoration / text-decoration-line cascade and negative controls.
+      expect(
+        htmlSectionToPlainText(
+          [
+            '<p>',
+            '<span style="text-decoration: underline overline;">a</span> ',
+            '<span style="text-decoration-line: overline;">b</span> ',
+            '<span style="text-decoration: overline !important; text-decoration: none;">c</span> ',
+            '<span style="text-decoration: overline; text-decoration: none;">d</span> ',
+            '<span style="text-decoration: overline; text-decoration-line: none;">e</span> ',
+            '<span style="text-decoration-line: overline; text-decoration: none;">f</span> ',
+            '<span style="text-decoration: underline;">g</span> ',
+            '<span class="roman-numeral">IV</span>',
+            '</p>',
+          ].join(''),
+        ),
+      ).toBe('a̅ b̅ c̅ d e f g IV');
+
+      // Radical sign variants (literal √, &#8730;, &#x221a;, &radic;), nested spans, nested radic, and negative controls.
+      expect(
+        htmlSectionToPlainText(
+          [
+            '<p>',
+            '√<span style="border-top:1px solid;">a + <span>b</span></span>, ',
+            '&#x221a; <span style="border-top:1px solid;">1 + &#8730;<span style="border-top:1px solid;">2</span></span>, ',
+            '&radic;<span style="border-top:1px solid;">x</span>, ',
+            '<span style="border-top:1px solid;">no-radical</span>, ',
+            '&#8730;<span style="border-top:none;">n</span>, ',
+            '&#8730;<span style="border-top:0px;">z</span>, ',
+            '&#8730;<span style="border-top:0em;">e</span>, ',
+            '&#8730;<span style="border-top-color:black;">c</span>',
+            '</p>',
+          ].join(''),
+        ),
+      ).toBe('√(a + b), √(1 + √(2)), √(x), no-radical, √n, √z, √e, √c');
+
+      // Heading/TOC and footnote parity.
+      expect(
+        tocLineToPlainText(
+          '<span style="text-decoration:overline;">K</span><sup>0</sup> and &#8730;<span style="border-top:1px solid;">2</span>',
+        ),
+      ).toBe('K̅⁰ and √(2)');
+      const { references } = extractReferences(
+        '<ol class="references"><li id="cite_note-1"><span class="reference-text"><span class="roman-numeral roman-numeral-tv">XIII</span> = 1,300,000.</span></li></ol>',
+      );
+      expect(references[0]?.text).toBe('|X̅I̅I̅I̅| = 1,300,000.');
+    });
+  });
+
+  describe('linear-time bounds (#134, #135, #136)', () => {
+    const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+
+    it.each([
+      [
+        'repeated unclosed stacked spans (#134)',
+        (n: number) => fill('<span style="display:inline-block;margin-bottom:-0.3em;">', n),
+      ],
+      [
+        'nested balanced stacked spans (#134)',
+        (n: number) =>
+          `${fill('<span style="display:inline-block;margin-bottom:-0.3em;">', n / 2)}a<br>b${fill('</span>', n / 2)}`,
+      ],
+      [
+        'empty stacked spans after plain spans (#134)',
+        (n: number) =>
+          `${fill('<span>', n / 2)}${fill('<span style="display:inline-block;margin-bottom:-0.3em;"></span>', n / 2)}`,
+      ],
+      [
+        'repeated unclosed restored elements (#135)',
+        (n: number) => fill('<span style="display:none;display:inline-block;">', n),
+      ],
+      [
+        'nested balanced restored elements (#135)',
+        (n: number) =>
+          `${fill('<span style="display:none;display:inline-block;">', n / 2)}<span style="display:block;">.</span><span style="display:block;">1</span>${fill('</span>', n / 2)}`,
+      ],
+      [
+        'repeated unclosed overlined spans (#136)',
+        (n: number) => fill('<span style="text-decoration:overline;">', n),
+      ],
+      [
+        'nested balanced overlined spans (#136)',
+        (n: number) =>
+          `${fill('<span style="text-decoration:overline;">', n / 2)}x${fill('</span>', n / 2)}`,
+      ],
+      [
+        'repeated unclosed radic spans (#136)',
+        (n: number) => fill('&#8730;<span style="border-top:1px solid;">', n),
+      ],
+      [
+        'nested balanced radic spans (#136)',
+        (n: number) =>
+          `${fill('&#8730;<span style="border-top:1px solid;">', n / 2)}2${fill('</span>', n / 2)}`,
+      ],
+      [
+        'unclosed tag openers with trailing close',
+        (n: number) => `${fill('<span style="text-decoration:overline;" ', n)}>`,
+      ],
+      [
+        'long line ending in break inside overlined/restored span',
+        (n: number) =>
+          `<span style="display:none;display:inline-block;"><span style="text-decoration:overline;">${fill('§1 x', n)}\ny</span></span>`,
+      ],
+      [
+        'repeated CRLF breaks inside restored/overlined span',
+        (n: number) =>
+          `<span style="display:none;display:inline-block;"><span style="text-decoration:overline;">${fill('  \r\n', n)}x</span></span>`,
+      ],
+    ])(
+      'stays linear on %s (1,250 to 80,000)',
+      (_label, shape) => {
+        expectLinearGrowth(htmlSectionToPlainText, shape, 1_250);
+      },
+      0,
+    );
+
+    it('handles deeply nested restored display:none spans iteratively without stack overflow', () => {
+      const depth = 5_000;
+      const html = `${'<span style="display:none;display:inline-block;">'.repeat(depth)}core${'</span>'.repeat(depth)}`;
+      expect(htmlSectionToPlainText(html)).toBe('core');
+    });
   });
 });

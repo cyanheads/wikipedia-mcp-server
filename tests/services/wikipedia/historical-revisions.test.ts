@@ -774,10 +774,16 @@ describe('wikipedia_get_sections — revision_id output and historical reads', (
     expect(parseInlineText(contentText(historical))).toEqual(
       expect.arrayContaining([expect.stringContaining(String(GSF_REV))]),
     );
-    const histParams = new URL(http.calls[1]!.request.url).searchParams;
+    const parses = http.calls.filter(({ request }) => actionIs('parse')(request));
+    expect(parses).toHaveLength(2);
+    const histParams = new URL(parses[1]!.request.url).searchParams;
     expect(histParams.get('oldid')).toBe(String(GSF_REV));
     expect(histParams.has('page')).toBe(false);
     expect(histParams.get('prop')).toBe('tocdata|categories|properties|revid');
+    // Current sections read runs one concurrent prop=flagged lookup; historical read runs none.
+    const queries = http.calls.filter(({ request }) => actionIs('query')(request));
+    expect(queries).toHaveLength(1);
+    expect(new URL(queries[0]!.request.url).searchParams.get('prop')).toBe('flagged');
   });
 
   it('never falls back to current getArticleFull when revision_id has empty tocdata (fails no_sections)', async () => {
@@ -1016,9 +1022,9 @@ describe('historical ownership verification and revision_id error mapping', () =
           expect(Boolean(cursor)).toBe(i < 2);
         }
       }
-      expect(http.calls.filter(({ request }) => actionIs('query')(request))).toHaveLength(
-        historical ? 2 : 1,
-      );
+      // Historical reads verify ownership once per walk (2 queries, no prop=flagged); current walks
+      // run page-1 flagged/pageprops lookups once per walk (2 queries, 0 on continuations).
+      expect(http.calls.filter(({ request }) => actionIs('query')(request))).toHaveLength(2);
     },
   );
 

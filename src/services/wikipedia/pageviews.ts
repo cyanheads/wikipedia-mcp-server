@@ -7,7 +7,9 @@
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type {
   ActionMoveLogEventRaw,
+  AnalyticsMostViewedArticleRaw,
   AnalyticsPageviewItemRaw,
+  MostViewedArticle,
   PageviewAccess,
   PageviewAgent,
   PageviewGranularity,
@@ -18,8 +20,20 @@ import type {
 export const ANALYTICS_PAGEVIEWS_BASE =
   'https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article';
 
+/** Base URL for the Wikimedia Analytics top-viewed articles API. */
+export const ANALYTICS_TOP_BASE = 'https://wikimedia.org/api/rest_v1/metrics/pageviews/top';
+
 /** Earliest date covered by the Wikimedia Analytics Pageviews dataset (inclusive). */
 export const PAGEVIEW_EARLIEST_DATE = '2015-07-01';
+
+/** Earliest month covered by the Wikimedia Analytics Pageviews dataset (inclusive). */
+export const PAGEVIEW_EARLIEST_MONTH = '2015-07';
+
+/** Maximum ranked articles Wikimedia Analytics returns per day or month. */
+export const MOST_VIEWED_MAX_LIMIT = 1000;
+
+/** Default page size for `wikipedia_get_most_viewed`. */
+export const MOST_VIEWED_DEFAULT_LIMIT = 25;
 
 /** Valid granularity values for the Wikimedia Analytics Pageviews API. */
 export const PAGEVIEW_GRANULARITIES: readonly [PageviewGranularity, ...PageviewGranularity[]] = [
@@ -44,6 +58,7 @@ export const PAGEVIEW_AGENTS: readonly [PageviewAgent, ...PageviewAgent[]] = [
 ];
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_MONTH_RE = /^(\d{4})-(\d{2})$/;
 const ANALYTICS_TIMESTAMP_RE = /^(\d{4})(\d{2})(\d{2})00$/;
 const WIKIPEDIA_DOMAIN_SUFFIX = '.wikipedia.org';
 
@@ -250,4 +265,117 @@ export function findRecentMoveDate(
     if (parseCalendarDate(date) && date >= start) return date;
   }
   return undefined;
+}
+
+/** Result of parsing an explicit `wikipedia_get_most_viewed` date (`YYYY-MM-DD` or `YYYY-MM`). */
+export type MostViewedDateParse =
+  | {
+      ok: true;
+      kind: 'daily' | 'monthly';
+      date: string;
+      pathSegment: string;
+    }
+  | { ok: false; message: string };
+
+/**
+ * Parse and validate an explicit `date` for Wikimedia Analytics `metrics/pageviews/top`:
+ * `YYYY-MM-DD` (daily, earliest `2015-07-01`) or `YYYY-MM` (completed month → `YYYY/MM/all-days`,
+ * earliest `2015-07`). Rejects malformed/non-existent calendar dates, pre-dataset dates, and
+ * strictly future UTC days/months pre-fetch; today UTC and the current month pass through so
+ * upstream 404 handles publication status without local clock-skew false negatives.
+ */
+export function parseMostViewedDate(rawDate: string, now = Date.now()): MostViewedDateParse {
+  const date = rawDate.trim();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const currentMonth = today.slice(0, 7);
+
+  const parsedDay = parseCalendarDate(date);
+  if (parsedDay) {
+    if (date < PAGEVIEW_EARLIEST_DATE) {
+      return {
+        ok: false,
+        message: `Date "${date}" is before ${PAGEVIEW_EARLIEST_DATE}, the earliest date available in the Wikimedia Analytics Pageviews dataset.`,
+      };
+    }
+    if (date > today) {
+      return {
+        ok: false,
+        message: `Date "${date}" is in the future (current UTC date is ${today}). Pass a past UTC day (YYYY-MM-DD) or completed month (YYYY-MM).`,
+      };
+    }
+    return {
+      ok: true,
+      kind: 'daily',
+      date,
+      pathSegment: date.replaceAll('-', '/'),
+    };
+  }
+
+  const monthMatch = ISO_MONTH_RE.exec(date);
+  if (monthMatch) {
+    const month = Number(monthMatch[2]);
+    if (month >= 1 && month <= 12) {
+      if (date < PAGEVIEW_EARLIEST_MONTH) {
+        return {
+          ok: false,
+          message: `Month "${date}" is before ${PAGEVIEW_EARLIEST_MONTH}, the earliest month available in the Wikimedia Analytics Pageviews dataset.`,
+        };
+      }
+      if (date > currentMonth) {
+        return {
+          ok: false,
+          message: `Month "${date}" is in the future (current UTC month is ${currentMonth}). Pass a completed month in YYYY-MM format.`,
+        };
+      }
+      return {
+        ok: true,
+        kind: 'monthly',
+        date,
+        pathSegment: `${monthMatch[1]}/${monthMatch[2]}/all-days`,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    message: `Invalid date "${rawDate}". Use a real calendar date in YYYY-MM-DD format (earliest ${PAGEVIEW_EARLIEST_DATE}) or a completed month in YYYY-MM format (earliest ${PAGEVIEW_EARLIEST_MONTH}).`,
+  };
+}
+
+/**
+ * Normalize raw Wikimedia Analytics `metrics/pageviews/top` `articles[]` entries into
+ * `{ rank, title, views }`. Converts underscores to spaces while preserving raw UTF-8, unfiltered
+ * entries, and upstream ranks (including ties). Throws `ServiceUnavailable` on malformed items.
+ */
+export function normalizeMostViewedArticles(
+  rawArticles: readonly AnalyticsMostViewedArticleRaw[],
+): MostViewedArticle[] {
+  const articles: MostViewedArticle[] = [];
+  for (const raw of rawArticles) {
+    if (!raw || typeof raw !== 'object') {
+      throw serviceUnavailable(
+        'Wikimedia Analytics top-articles API returned a malformed article entry.',
+      );
+    }
+    const title = typeof raw.article === 'string' ? raw.article.replaceAll('_', ' ') : '';
+    if (!title.trim()) {
+      throw serviceUnavailable(
+        'Wikimedia Analytics top-articles API returned an entry with a missing or invalid article title.',
+      );
+    }
+    const rank = raw.rank;
+    if (typeof rank !== 'number' || !Number.isInteger(rank) || rank < 1) {
+      throw serviceUnavailable(
+        'Wikimedia Analytics top-articles API returned an entry with a missing or invalid rank.',
+      );
+    }
+    const views = raw.views;
+    if (typeof views !== 'number' || !Number.isInteger(views) || views < 0) {
+      throw serviceUnavailable(
+        'Wikimedia Analytics top-articles API returned an entry with a missing or invalid views count.',
+      );
+    }
+    articles.push({ rank, title, views });
+  }
+  return articles;
 }

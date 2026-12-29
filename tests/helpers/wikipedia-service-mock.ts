@@ -56,6 +56,16 @@ export function mockWikipediaService(methods: Record<string, unknown> = {}): voi
       noViews: true,
       partialMonthlyEdges: false,
     }),
+    getMostViewed: async () => ({
+      project: 'en.wikipedia',
+      language: 'en',
+      date: '2026-12-26',
+      access: 'all-access',
+      articles: [],
+      total: 0,
+      requestedLimit: 25,
+      appliedLimit: 25,
+    }),
     getRevisions: async () => ({
       title: 'Test',
       language: 'en',

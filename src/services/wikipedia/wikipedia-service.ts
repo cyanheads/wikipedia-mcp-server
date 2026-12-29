@@ -26,22 +26,43 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { type ContentWarning, extractContentWarnings } from './content-warnings.js';
+import {
+  hasCssOverline,
+  hasOverriddenDisplayNone,
+  hasVisibleBorderTop,
+  isBlockDisplay,
+  isHiddenByInlineStyle,
+  isNegativeMarginInlineBlock,
+} from './inline-style.js';
 import { linearizeMathml } from './mathml.js';
 import {
   ANALYTICS_PAGEVIEWS_BASE,
+  ANALYTICS_TOP_BASE,
   encodePageviewsArticle,
   findRecentMoveDate,
   isWikimediaWikipediaHost,
+  MOST_VIEWED_MAX_LIMIT,
+  normalizeMostViewedArticles,
   normalizePageviewsItems,
+  PAGEVIEW_EARLIEST_DATE,
+  PAGEVIEW_EARLIEST_MONTH,
+  parseMostViewedDate,
   projectFromBaseUrl,
   validatePageviewDateRange,
 } from './pageviews.js';
 import {
+  accumulateRevisionCounts,
+  type DecodedRevisionsCountCursor,
+  decodeRevisionsCountCursor,
   decodeRevisionsCursor,
+  encodeRevisionsCountCursor,
   encodeRevisionsCursor,
+  mapCountRevisionBounds,
   mapRevisionBounds,
   normalizeRevisionEntries,
   parseRevisionDateRange,
+  periodResumeBoundary,
+  REVISION_COUNT_MAX_REQUESTS,
 } from './revisions.js';
 import { normalizeSearchQuery } from './search-query.js';
 import { fenceCodeBlock, listLine, tableDelimiterRow, tableRow } from './text-blocks.js';
@@ -66,10 +87,15 @@ import type {
   ActionSearchRaw,
   ActionSectionsRaw,
   ActionTitleResolveRaw,
+  AnalyticsMostViewedRaw,
   AnalyticsPageviewsRaw,
+  MostViewedQuery,
+  MostViewedResult,
   PageviewsQuery,
   PageviewsResult,
+  PendingReview,
   RestSummaryRaw,
+  RevisionCountBucket,
   RevisionsQuery,
   RevisionsResult,
   SiteMatrixLanguage,
@@ -161,8 +187,17 @@ function dataTableKind(openTag: string): 'grid' | 'infobox' | undefined {
 /** The parser's marker for an element that points elsewhere rather than carrying prose. */
 const NAVIGATION_ROLE = /(?<=\s)role\s*=\s*"navigation"/i;
 
-/** Sister-project boxes (Commons, Wikiquote, Wikinews, etc.) are furniture on any tag. */
-const isSisterSiteBox = hasClass('sistersitebox');
+/**
+ * Sister-project boxes (`sistersitebox`) and portal boxes — English/Chinese `portalbox`,
+ * French/Arabic `bandeau-portail`, and Italian `itwiki-template-occhiello` — are furniture on any
+ * tag without requiring `metadata`.
+ */
+const isUnconditionalFurniture = hasClass(
+  'sistersitebox',
+  'portalbox',
+  'bandeau-portail',
+  'itwiki-template-occhiello',
+);
 
 /**
  * Container families whose entire body is furniture when paired with {@link NOT_CONTENT} on tags
@@ -181,20 +216,18 @@ const FURNITURE_BOX = hasClass('side-box', 'ambox', 'mbox', 'fmbox');
  * maintenance banners of the same `bandeau-container … metadata` shape, so dropping every element
  * carrying the marker deletes several times more content there than furniture.
  *
- * `sistersitebox` is always furniture on any tag (`div` and `table`). Elsewhere, {@link NOT_CONTENT}
- * must pair with one of the {@link FURNITURE_BOX} families or `role="navigation"` (`{{Portal bar}}`,
- * `{{Sister bar}}`). A hatnote is `role="note"` (or `role="navigation"` without `metadata`, as on
- * German `div.hauptartikel`/`div.sieheauch`) and keeps its text either way.
+ * `sistersitebox`, `portalbox`, `bandeau-portail`, and `itwiki-template-occhiello` are always
+ * furniture on any tag. Elsewhere, {@link NOT_CONTENT} must pair with one of the
+ * {@link FURNITURE_BOX} families or `role="navigation"` (`{{Portal bar}}`, `{{Sister bar}}`). A
+ * hatnote is `role="note"` (or `role="navigation"` without `metadata`, as on German
+ * `div.hauptartikel`/`div.sieheauch`) and keeps its text either way.
  */
 function isFurniture(openTag: string): boolean {
   return (
-    isSisterSiteBox(openTag) ||
+    isUnconditionalFurniture(openTag) ||
     (NOT_CONTENT.test(openTag) && (FURNITURE_BOX(openTag) || NAVIGATION_ROLE.test(openTag)))
   );
 }
-
-/** An element MediaWiki hides from the rendered page with an inline style. */
-const HIDDEN_BY_STYLE = /(?<=\s)style\s*=\s*"[^"]*display\s*:\s*none/i;
 
 /**
  * Single-pass attribute scanner for an HTML open tag: reads each attribute name and quoted or
@@ -202,7 +235,7 @@ const HIDDEN_BY_STYLE = /(?<=\s)style\s*=\s*"[^"]*display\s*:\s*none/i;
  * attribute values are never mistaken for `width`, `height`, `alt`, or `href`.
  */
 const TAG_ATTRIBUTE =
-  /(?<=\s)([a-z][a-z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+)))?/gi;
+  /(?<=\s)([a-z][a-z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|((?:[^\s"'<>/]|\/(?!>))+)))?/gi;
 
 /** Fast pre-check so non-Wikidata `<a>` tags skip attribute scanning. */
 const WIKIDATA_STATEMENT_HINT = /wikidata\.org\/wiki\/Q\d/i;
@@ -253,6 +286,8 @@ const HIDDEN_VISIBILITY =
   /(?<=\s)style\s*=\s*"(?:[^"]*;)?\s*visibility\s*:\s*hidden\s*(?:!important\s*)?[;"]/i;
 
 const isNoprint = hasClass('noprint');
+const isPlainlinks = hasClass('plainlinks');
+const isDablink = hasClass('dablink');
 const isSideBox = hasClass('side-box');
 const isListen = hasClass('listen');
 const isDroppedTableClass = hasClass(
@@ -299,9 +334,11 @@ const isDroppedDivClass = hasClass(
  * message boxes (`ambox`, `mbox`, `fmbox` on `table` and `div` without requiring `metadata`),
  * `metadata` tables (whole-token on `<table>` only, leaving French `div.bandeau-container.metadata`
  * hatnotes intact), non-`listen` `div.side-box` panels (keeping `{{Listen}}` audio prose),
- * non-layout/non-data `table.noprint` stub boxes (keeping `role="presentation"` succession boxes
- * and `wikitable`/`infobox` tables), `tr.noprint` infobox template/sister rows, and `div.barbox`
- * bar charts. Any other table survives for {@link renderDataTables} — as a data table, a clade
+ * non-layout/non-data/non-`dablink` `table.noprint` stub boxes (keeping `role="presentation"`
+ * succession boxes, Hungarian `table.dablink.noprint` hatnotes, and `wikitable`/`infobox` tables),
+ * `tr.noprint.plainlinks` infobox sister-project rows (plus Japanese single-`Template:`-link
+ * `tr.noprint` footer rows checked in {@link dropElements}), and `div.barbox` bar charts. Any other
+ * table survives for {@link renderDataTables} — as a data table, a clade
  * tree, an ancestry/tree chart, a layout wrapper when it holds nested tables, or a leaf pipe-row
  * table. `div.spoken-wikipedia` is `{{Spoken Wikipedia}}`, whose body is a duration, the revision
  * date the recording was read from, and a disclaimer that later edits are not reflected — claims
@@ -311,7 +348,7 @@ const isDroppedDivClass = hasClass(
  * the same reason `figure` is: it describes a picture the text cannot carry. `span.cs1-maint` and
  * `span.cs1-hidden-error` are Citation Style 1's editor-facing messages ("{{cite book}}: CS1 maint:
  * ignored ISBN errors"), which the page hides through TemplateStyles CSS rather than an inline
- * style, so {@link HIDDEN_BY_STYLE} never sees them. `span.cs1-visible-error` stays: readers see
+ * style, so {@link isHiddenByInlineStyle} never sees them. `span.cs1-visible-error` stays: readers see
  * it.
  *
  * The rest are artifacts of asking the parser for one section in isolation: for a section that cites
@@ -334,10 +371,13 @@ const DROP_RULES: ReadonlyMap<string, (openTag: string) => boolean> = new Map<
     'table',
     (openTag) =>
       isDroppedTableClass(openTag) ||
-      (isNoprint(openTag) && !isLayoutTable(openTag) && !dataTableKind(openTag)),
+      (isNoprint(openTag) &&
+        !isDablink(openTag) &&
+        !isLayoutTable(openTag) &&
+        !dataTableKind(openTag)),
   ],
   ['div', (openTag) => isDroppedDivClass(openTag) || (isSideBox(openTag) && !isListen(openTag))],
-  ['tr', isNoprint],
+  ['tr', (openTag) => isNoprint(openTag) && isPlainlinks(openTag)],
   ['a', isWikidataEditAnchor],
   ['sup', hasClass('reference')],
   ['ol', hasClass('references')],
@@ -430,7 +470,7 @@ function iconDimension(raw: string | undefined): number | undefined {
  * or `undefined` if the image stays dropped.
  */
 function iconAlt(openTag: string): string | undefined {
-  if (HIDDEN_BY_STYLE.test(openTag) || isFurniture(openTag) || isEditLinks(openTag)) return;
+  if (isHiddenByInlineStyle(openTag) || isFurniture(openTag) || isEditLinks(openTag)) return;
   const attr = new RegExp(TAG_ATTRIBUTE.source, 'gi');
   let width: string | undefined;
   let height: string | undefined;
@@ -567,8 +607,98 @@ function elementEnd(
  * a `<table>` on another.
  */
 function isDropped(openTag: string, tagName: string): boolean {
-  if (HIDDEN_BY_STYLE.test(openTag) || isFurniture(openTag) || isEditLinks(openTag)) return true;
+  if (isHiddenByInlineStyle(openTag) || isFurniture(openTag) || isEditLinks(openTag)) return true;
   return DROP_RULES.get(tagName)?.(openTag) ?? false;
+}
+
+/** Fast pre-check so non-template `href` values skip URL parsing. */
+const TEMPLATE_HREF_HINT = /template(?::|%3a)/i;
+
+/** Canonical MediaWiki `/wiki/Template:<name>` path (percent-encoded colon allowed). */
+const TEMPLATE_WIKI_PATH = /^\/wiki\/template(?::|%3a)./i;
+
+/** Query `title=Template:<name>` parameter on `/w/index.php`. */
+const TEMPLATE_TITLE = /^template:./i;
+
+/** First row boundary after a `<tr class="noprint">` open tag: its close or a nested row/table. */
+const TR_NOPRINT_BOUNDARY = /<\/tr\s*>|<tr(?=[\s/>])|<table(?=[\s/>])/gi;
+
+/** Closed `<a>` open or close tag inside a row body; stops at `<` as well as `>` to stay linear. */
+const ANCHOR_BOUNDARY = /<(\/?)a(?=[\s/>])[^<>]*>/gi;
+
+/** Any `<a` open-tag start (closed or unclosed) for rejecting extra or malformed anchors. */
+const ANCHOR_OPENER_START = /<a(?=[\s/>])/i;
+
+/** Whether `rawHref` targets a `Template:` page via `/wiki/Template:` or `/w/index.php?title=Template:`. */
+function isTemplateLinkHref(rawHref: string): boolean {
+  const decoded = decodeEntities(rawHref).trim();
+  if (!TEMPLATE_HREF_HINT.test(decoded)) return false;
+  const parsed = URL.parse(decoded, 'https://wikipedia.invalid');
+  if (!parsed) return false;
+  if (
+    (parsed.origin !== 'https://wikipedia.invalid' || !decoded.startsWith('/')) &&
+    projectFromBaseUrl(parsed.origin) === undefined
+  ) {
+    return false;
+  }
+  if (TEMPLATE_WIKI_PATH.test(parsed.pathname)) return true;
+  if (parsed.pathname === '/w/index.php') {
+    const title = parsed.searchParams.get('title');
+    return title !== null && TEMPLATE_TITLE.test(title);
+  }
+  return false;
+}
+
+/** Whether an `<a>` open tag's first `href` attribute points to a `Template:` page. */
+function isTemplateAnchor(openTag: string): boolean {
+  const attr = new RegExp(TAG_ATTRIBUTE.source, 'gi');
+  for (let match = attr.exec(openTag); match; match = attr.exec(openTag)) {
+    if ((match[1] as string).toLowerCase() === 'href') {
+      const href = match[2] ?? match[3] ?? match[4];
+      return href !== undefined && isTemplateLinkHref(href);
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a closed, flat `<tr class="noprint">` body holds only a single `Template:` link with no
+ * other visible text (Japanese infobox `テンプレートを表示` footer rows).
+ */
+function isSingleTemplateLinkBody(body: string): boolean {
+  const anchor = new RegExp(ANCHOR_BOUNDARY.source, 'gi');
+  const first = anchor.exec(body);
+  if (!first || first[1] === '/' || first[0].endsWith('/>')) return false;
+  if (!isTemplateAnchor(first[0])) return false;
+
+  const firstEnd = first.index + first[0].length;
+  const second = anchor.exec(body);
+  if (second?.[1] !== '/') return false;
+  if (ANCHOR_OPENER_START.test(body.slice(firstEnd, second.index))) return false;
+
+  const after = body.slice(second.index + second[0].length);
+  if (anchor.exec(body) || ANCHOR_OPENER_START.test(after)) return false;
+
+  const before = body.slice(0, first.index);
+  if (ANCHOR_OPENER_START.test(before)) return false;
+  return renderHtmlLine(before) === '' && renderHtmlLine(after) === '';
+}
+
+/**
+ * End index (past `</tr>`) when a `<tr class="noprint">` closes before any nested `<tr>`/`<table>`
+ * with only a single `Template:` link, or `undefined` to keep the row. Scans only up to the first
+ * `</tr>`, `<tr`, or `<table`, so repeated or unclosed openers stay linear.
+ */
+function templateLinkRowEnd(
+  tagged: string,
+  bodyStart: number,
+  boundary: RegExp,
+): number | undefined {
+  boundary.lastIndex = bodyStart;
+  const stop = boundary.exec(tagged);
+  if (!stop?.[0].startsWith('</')) return undefined;
+  const body = tagged.slice(bodyStart, stop.index);
+  return isSingleTemplateLinkBody(body) ? stop.index + stop[0].length : undefined;
 }
 
 /**
@@ -581,6 +711,7 @@ function isDropped(openTag: string, tagName: string): boolean {
  */
 function dropElements(html: string, hiddenUntil = 0): string {
   const openTag = new RegExp(OPEN_TAG.source, 'gi');
+  const trBoundary = new RegExp(TR_NOPRINT_BOUNDARY.source, 'gi');
   const tagged = html.slice(0, html.lastIndexOf('>') + 1);
   let kept = '';
   let cursor = 0;
@@ -596,6 +727,11 @@ function dropElements(html: string, hiddenUntil = 0): string {
     if (isDropped(open[0], tagName)) {
       kept += html.slice(cursor, open.index);
       cursor = elementEnd(tagged, tagName, bodyStart, html.length);
+    } else if (tagName === 'tr' && isNoprint(open[0])) {
+      const end = templateLinkRowEnd(tagged, bodyStart, trBoundary);
+      if (end === undefined) continue;
+      kept += html.slice(cursor, open.index);
+      cursor = end;
     } else if (isChartElement(open[0], tagName)) {
       kept += html.slice(cursor, open.index);
       if (open.index >= hiddenUntil) kept += '<div>[chart omitted]</div>';
@@ -758,6 +894,18 @@ export const PAGE_DEFAULT_LIMIT = 25;
  */
 export const PAGE_MAX_LIMIT = 500;
 
+/** Snapshot of pending-review state carried across pages of a pinned table/references walk. */
+const cursorPendingReviewSchema = z.strictObject({
+  since: z.string().refine((value) => value.trim().length > 0),
+  reviewedRevisionId: z
+    .string()
+    .regex(/^[1-9]\d*$/)
+    .refine((value) => {
+      const n = Number(value);
+      return Number.isSafeInteger(n) && n > 0;
+    }),
+});
+
 /**
  * A cursor's `limit` records the limit the page that issued it applied. The call's own `limit` sizes
  * every page and is never compared with it, so a walk may change its page size, and any positive
@@ -780,7 +928,20 @@ const cursorPosition = {
     })
     .nullable()
     .exactOptional(),
+  // Snapshotted from page 1 when the read had pending edits; omitted otherwise and on legacy cursors.
+  pendingReview: cursorPendingReviewSchema.exactOptional(),
 };
+
+/** Snapshot pending-review fields into a cursor (URL is derived from edition origin on read). */
+function cursorPendingReview(pendingReview: PendingReview | undefined) {
+  if (!pendingReview) return {};
+  return {
+    pendingReview: {
+      since: pendingReview.since,
+      reviewedRevisionId: pendingReview.reviewedRevisionId,
+    },
+  };
+}
 
 /** Preserve the upstream spelling, which may differ from the caller's after title conversion. */
 function cursorRedirect(
@@ -799,12 +960,17 @@ function cursorRedirect(
 }
 
 /** Revision and row position bound to the exact selected-table request. */
-const TableCursorSchema = z.strictObject({
-  kind: z.literal('wikipedia_table_v1'),
-  ...cursorPosition,
-  sectionIndex: z.number().int().nonnegative(),
-  tableIndex: z.number().int().positive(),
-});
+const TableCursorSchema = z
+  .strictObject({
+    kind: z.literal('wikipedia_table_v1'),
+    ...cursorPosition,
+    sectionIndex: z.number().int().nonnegative(),
+    tableIndex: z.number().int().positive(),
+  })
+  .refine(
+    (cursor) =>
+      !cursor.pendingReview || Number(cursor.pendingReview.reviewedRevisionId) < cursor.revisionId,
+  );
 
 type TableCursor = z.infer<typeof TableCursorSchema>;
 
@@ -886,10 +1052,15 @@ export function articleTableRead(
 }
 
 /** Revision and entry position bound to the exact references request. */
-const ReferencesCursorSchema = z.strictObject({
-  kind: z.literal('wikipedia_references_v1'),
-  ...cursorPosition,
-});
+const ReferencesCursorSchema = z
+  .strictObject({
+    kind: z.literal('wikipedia_references_v1'),
+    ...cursorPosition,
+  })
+  .refine(
+    (cursor) =>
+      !cursor.pendingReview || Number(cursor.pendingReview.reviewedRevisionId) < cursor.revisionId,
+  );
 
 /** A validated references continuation: the pinned revision and the first entry of the next page. */
 export type ReferencesCursor = z.infer<typeof ReferencesCursorSchema>;
@@ -929,7 +1100,7 @@ export function referencesContinuation(
 export function referencesCursor(
   title: string,
   language: string,
-  result: { revisionId: number; redirect?: RedirectInfo },
+  result: { revisionId: number; redirect?: RedirectInfo; pendingReview?: PendingReview },
   offset: number,
   limit: number,
   continuation?: ReferencesCursor,
@@ -942,6 +1113,7 @@ export function referencesCursor(
     offset,
     limit,
     ...cursorRedirect(result.redirect, continuation),
+    ...cursorPendingReview(result.pendingReview),
   } satisfies ReferencesCursor);
 }
 
@@ -1536,7 +1708,666 @@ export function htmlSectionToPlainText(
   );
 }
 
-/** Preserve formulas and scripts before any caller strips tags or decodes entities. */
+/** One HTML tag token in document order with its matched close-tag index (when balanced). */
+interface TagToken {
+  close: boolean;
+  closeIdx: number;
+  end: number;
+  raw: string;
+  start: number;
+  tagName: string;
+}
+
+/** Single-pass open/close tag scanner stopping at `<` as well as `>`. */
+const INLINE_HTML_TAG = /<(\/?)([a-z][a-z0-9-]*)(?=[\s/>])[^<>]*>/gi;
+
+/** Pair every balanced non-void element in `html` with its close tag in one linear stack pass. */
+function scanBalancedTags(html: string): TagToken[] {
+  const tagged = taggedPrefix(html);
+  if (!tagged) return [];
+  const re = new RegExp(INLINE_HTML_TAG.source, 'gi');
+  const tokens: TagToken[] = [];
+  const stacks = new Map<string, number[]>();
+
+  for (let match = re.exec(tagged); match; match = re.exec(tagged)) {
+    const close = match[1] === '/';
+    const tagName = (match[2] as string).toLowerCase();
+    const raw = match[0];
+    const idx = tokens.length;
+    tokens.push({
+      close,
+      closeIdx: -1,
+      end: match.index + raw.length,
+      raw,
+      start: match.index,
+      tagName,
+    });
+
+    if (close) {
+      const openIdx = stacks.get(tagName)?.pop();
+      if (openIdx !== undefined) {
+        const openTok = tokens[openIdx];
+        if (openTok) openTok.closeIdx = idx;
+      }
+    } else if (!VOID_TAGS.has(tagName) && !raw.endsWith('/>')) {
+      let stack = stacks.get(tagName);
+      if (!stack) {
+        stack = [];
+        stacks.set(tagName, stack);
+      }
+      stack.push(idx);
+    }
+  }
+  return tokens;
+}
+
+/** `<br>` (and surrounding whitespace) joining a stacked `<sup>`/`<sub>` pair in either order. */
+const SCRIPT_PAIR_BREAK =
+  /(<\/sup\s*>)\s*<br\s*\/?>\s*(<sub(?=[\s/>]))|(<\/sub\s*>)\s*<br\s*\/?>\s*(<sup(?=[\s/>]))/gi;
+
+/** Block/break tags that reset the preceding-digit check for stacked uncertainty spans. */
+const STACKED_BLOCK_BOUNDARY = new Set([
+  'blockquote',
+  'br',
+  'caption',
+  'dd',
+  'div',
+  'dl',
+  'dt',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'hr',
+  'li',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'tbody',
+  'td',
+  'tfoot',
+  'th',
+  'thead',
+  'tr',
+  'ul',
+]);
+
+/**
+ * Flatten `<br>` breaks inside stacked `inline-block` spans with negative `margin-bottom`
+ * (`{{nuclide}}`, `{{chem}}`, `{{su}}`, `{{subatomic particle}}`, `{{val}}`, French `{{Nucléide}}`).
+ *
+ * Uses linear stack-paired `<span>` bounds so nested digit-grouping spans inside `{{val}}` close
+ * at the outer span, removes `<br>` between `<sup>`/`<sub>` pairs in either order, turns any other
+ * `<br>` into a space, and prepends a space before script-free spans that follow a digit (skipping
+ * adjacent inline wrapper tags such as `<span style="margin-left:0.3em;">` and `</span>`).
+ */
+function flattenStackedSpans(html: string): string {
+  if (!/margin-bottom/i.test(html)) return html;
+  const tokens = scanBalancedTags(html);
+  const stackedClose = new Map<number, number>();
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i] as TagToken;
+    if (!tok.close && tok.closeIdx !== -1 && tok.tagName === 'span') {
+      if (isNegativeMarginInlineBlock(tok.raw)) stackedClose.set(i, tok.closeIdx);
+    }
+  }
+  if (stackedClose.size === 0) return html;
+
+  const out: string[] = [];
+  let cursor = 0;
+  let textCursor = 0;
+  let afterDigit = false;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i] as TagToken;
+    if (tok.start > textCursor) {
+      const code = html.charCodeAt(tok.start - 1);
+      afterDigit = code >= 0x30 && code <= 0x39;
+    }
+
+    const closeIdx = stackedClose.get(i);
+    if (closeIdx !== undefined) {
+      const closeTok = tokens[closeIdx] as TagToken;
+      const body = html.slice(tok.end, closeTok.start);
+      const hasScript = /<\/?(?:sup|sub)(?=[\s/>])/i.test(body);
+      const flattened = body.replace(SCRIPT_PAIR_BREAK, '$1$2$3$4').replace(/<br\s*\/?>/gi, ' ');
+
+      out.push(html.slice(cursor, tok.start));
+      if (!hasScript && afterDigit) out.push(' ');
+      out.push(tok.raw, flattened, closeTok.raw);
+      cursor = closeTok.end;
+      textCursor = closeTok.end;
+
+      const plain = stripTags(flattened);
+      if (plain.length > 0) {
+        const code = plain.charCodeAt(plain.length - 1);
+        afterDigit = code >= 0x30 && code <= 0x39;
+      }
+      i = closeIdx;
+    } else {
+      if (STACKED_BLOCK_BOUNDARY.has(tok.tagName)) afterDigit = false;
+      textCursor = tok.end;
+    }
+  }
+  out.push(html.slice(cursor));
+  return out.join('');
+}
+
+/** Single-dot markers in `{{overset}}` first child that combine onto a single base char as U+0307. */
+const OVER_DOT_CHARS = new Set(['.', '·', '•', '˙']);
+
+/** Combining dot above (`U+0307`) and combining overline (`U+0305`). */
+const COMBINING_DOT_ABOVE = '\u0307';
+const COMBINING_OVERLINE = '\u0305';
+
+/** Sticky HTML entity matcher at the current index, matching `decodeEntities`. */
+const INLINE_ENTITY_AT = /&(?:#\d+|#x[0-9a-f]+|[a-z]+);/iy;
+
+/** Characters skipped by combining-mark insertion: whitespace, combining marks, format/control. */
+const SKIP_COMBINING_BASE = /[\s\p{M}\p{Cf}\p{Cc}]/u;
+
+/** Any Unicode combining mark. */
+const COMBINING_MARK_CHAR = /\p{M}/u;
+
+/** Read one HTML entity or full Unicode code point starting at `pos` in `text`. */
+function readInlineToken(
+  text: string,
+  pos: number,
+): { decoded: string; isEntity: boolean; next: number; raw: string } {
+  if (text[pos] === '&') {
+    INLINE_ENTITY_AT.lastIndex = pos;
+    const match = INLINE_ENTITY_AT.exec(text);
+    if (match) {
+      return {
+        decoded: decodeEntities(match[0]),
+        isEntity: true,
+        next: pos + match[0].length,
+        raw: match[0],
+      };
+    }
+  }
+  const codePoint = text.codePointAt(pos) as number;
+  const raw = String.fromCodePoint(codePoint);
+  return { decoded: raw, isEntity: false, next: pos + raw.length, raw };
+}
+
+/**
+ * If `body` contains exactly one visible base character (skipping tags, whitespace, and combining
+ * marks, and keeping HTML entities escaped for single-pass decoding), append U+0307 after that
+ * character (and its existing combining marks) unless U+0307 is already present.
+ */
+function appendOverDotIfSingleBaseChar(body: string): string | undefined {
+  let baseCount = 0;
+  let insertPos = -1;
+  let hasOverDot = false;
+  let i = 0;
+
+  while (i < body.length) {
+    if (body[i] === '<') {
+      const close = body.indexOf('>', i + 1);
+      if (close >= 0) {
+        i = close + 1;
+        continue;
+      }
+    }
+    const tok = readInlineToken(body, i);
+    i = tok.next;
+    const unrecognizedEntity = tok.isEntity && tok.decoded === tok.raw;
+    if (!unrecognizedEntity && COMBINING_MARK_CHAR.test(tok.decoded)) {
+      if (baseCount === 0) return undefined;
+      if (tok.decoded === COMBINING_DOT_ABOVE) hasOverDot = true;
+      insertPos = tok.next;
+      continue;
+    }
+    if (!unrecognizedEntity && SKIP_COMBINING_BASE.test(tok.decoded)) continue;
+    baseCount++;
+    if (baseCount > 1) return undefined;
+    insertPos = tok.next;
+  }
+
+  if (baseCount !== 1 || insertPos < 0) return undefined;
+  return hasOverDot
+    ? body
+    : `${body.slice(0, insertPos)}${COMBINING_DOT_ABOVE}${body.slice(insertPos)}`;
+}
+
+/**
+ * Format elements whose inline style declared `display:none` and then overrode it to a visible
+ * display value (`{{overset}}`, `{{underset}}`, and their non-English equivalents).
+ *
+ * When a restored element has exactly two direct `display:block` children whose first child's
+ * visible text is a lone dot in `{'.', '·', '•', '˙'}` and whose second child has no `<sup>`/`<sub>`
+ * and one visible base character, render that character with U+0307. Otherwise separate
+ * `display:block` children with one space and replace remaining `<br>` tags inside the restored
+ * element with one space while leaving entities escaped and ordinary `display:block` spans outside
+ * restored elements untouched. Runs in linear O(n) time.
+ */
+function formatRestoredHiddenElements(html: string): string {
+  if (!/style\s*=/i.test(html)) return html;
+  const tokens = scanBalancedTags(html);
+  const isRestored = new Array<boolean>(tokens.length).fill(false);
+  let restoredCount = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i] as TagToken;
+    if (!tok.close && tok.closeIdx !== -1 && hasOverriddenDisplayNone(tok.raw)) {
+      isRestored[i] = true;
+      restoredCount++;
+    }
+  }
+  if (restoredCount === 0) return html;
+
+  // Mark restored elements that wrap another restored element so single-dot checks only scan
+  // pairwise-disjoint innermost restored elements, keeping total work strictly linear.
+  const hasInnerRestored = new Array<boolean>(tokens.length).fill(false);
+  const activeRestored: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    while (activeRestored.length > 0) {
+      const top = activeRestored[activeRestored.length - 1] as number;
+      if ((tokens[top] as TagToken).closeIdx <= i) activeRestored.pop();
+      else break;
+    }
+    if (isRestored[i]) {
+      if (activeRestored.length > 0) {
+        hasInnerRestored[activeRestored[activeRestored.length - 1] as number] = true;
+      }
+      activeRestored.push(i);
+    }
+  }
+
+  const trySingleDot = (openIdx: number, closeIdx: number): string | undefined => {
+    const openTok = tokens[openIdx] as TagToken;
+    const closeTok = tokens[closeIdx] as TagToken;
+    const blocks: Array<{ bodyEnd: number; bodyStart: number }> = [];
+    let pos = openTok.end;
+
+    for (let k = openIdx + 1; k < closeIdx; k++) {
+      const tok = tokens[k] as TagToken;
+      if (/\S/.test(html.slice(pos, tok.start))) return undefined;
+      if (!tok.close && tok.closeIdx !== -1 && tok.closeIdx < closeIdx) {
+        if (!isBlockDisplay(tok.raw) || blocks.length >= 2) return undefined;
+        const childClose = tokens[tok.closeIdx] as TagToken;
+        blocks.push({ bodyEnd: childClose.start, bodyStart: tok.end });
+        pos = childClose.end;
+        k = tok.closeIdx;
+      } else if (tok.tagName === 'link' || tok.tagName === 'wbr') {
+        pos = tok.end;
+      } else {
+        return undefined;
+      }
+    }
+    if (/\S/.test(html.slice(pos, closeTok.start)) || blocks.length !== 2) return undefined;
+
+    const first = blocks[0] as { bodyEnd: number; bodyStart: number };
+    const second = blocks[1] as { bodyEnd: number; bodyStart: number };
+    const dot = decodeEntities(stripTags(html.slice(first.bodyStart, first.bodyEnd))).trim();
+    if (!OVER_DOT_CHARS.has(dot)) return undefined;
+
+    const secondBody = html.slice(second.bodyStart, second.bodyEnd);
+    if (/<\/?(?:sup|sub)(?=[\s/>])/i.test(secondBody)) return undefined;
+    return appendOverDotIfSingleBaseChar(secondBody);
+  };
+
+  const out: string[] = [];
+
+  type EmitFrame =
+    | {
+        kind: 'range';
+        endPos: number;
+        k: number;
+        pos: number;
+        restoredDepth: number;
+        tokEnd: number;
+      }
+    | {
+        kind: 'restored';
+        closeIdx: number;
+        hasPriorContent: boolean;
+        k: number;
+        pos: number;
+        prevWasBlock: boolean;
+        restoredDepth: number;
+      };
+
+  const pushRestored = (openIdx: number, restoredDepth: number): void => {
+    const openTok = tokens[openIdx] as TagToken;
+    const closeIdx = openTok.closeIdx;
+    if (!hasInnerRestored[openIdx]) {
+      const dotted = trySingleDot(openIdx, closeIdx);
+      if (dotted !== undefined) {
+        out.push(dotted);
+        return;
+      }
+    }
+    out.push(openTok.raw);
+    stack.push({
+      kind: 'restored',
+      closeIdx,
+      hasPriorContent: false,
+      k: openIdx + 1,
+      pos: openTok.end,
+      prevWasBlock: false,
+      restoredDepth,
+    });
+  };
+
+  const stack: EmitFrame[] = [
+    {
+      kind: 'range',
+      endPos: html.length,
+      k: 0,
+      pos: 0,
+      restoredDepth: 0,
+      tokEnd: tokens.length,
+    },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1] as EmitFrame;
+    if (frame.kind === 'range') {
+      if (frame.k >= frame.tokEnd) {
+        out.push(html.slice(frame.pos, frame.endPos));
+        stack.pop();
+        continue;
+      }
+      const k = frame.k;
+      const tok = tokens[k] as TagToken;
+      out.push(html.slice(frame.pos, tok.start));
+      if (isRestored[k]) {
+        const closeTok = tokens[tok.closeIdx] as TagToken;
+        frame.pos = closeTok.end;
+        frame.k = tok.closeIdx + 1;
+        pushRestored(k, frame.restoredDepth);
+      } else if (frame.restoredDepth > 0 && !tok.close && tok.tagName === 'br') {
+        out.push(' ');
+        frame.pos = tok.end;
+        frame.k = k + 1;
+      } else {
+        out.push(tok.raw);
+        frame.pos = tok.end;
+        frame.k = k + 1;
+      }
+    } else {
+      if (frame.k >= frame.closeIdx) {
+        const closeTok = tokens[frame.closeIdx] as TagToken;
+        const tail = html.slice(frame.pos, closeTok.start);
+        if (/\S/.test(tail) && frame.prevWasBlock) out.push(' ');
+        out.push(tail, closeTok.raw);
+        stack.pop();
+        continue;
+      }
+      const k = frame.k;
+      const tok = tokens[k] as TagToken;
+      const gap = html.slice(frame.pos, tok.start);
+      if (/\S/.test(gap)) {
+        if (frame.prevWasBlock) out.push(' ');
+        frame.prevWasBlock = false;
+        frame.hasPriorContent = true;
+      }
+      out.push(gap);
+
+      if (!tok.close && tok.closeIdx !== -1 && tok.closeIdx < frame.closeIdx) {
+        const childClose = tokens[tok.closeIdx] as TagToken;
+        const childIsBlock = isBlockDisplay(tok.raw);
+        if (childIsBlock) {
+          if (frame.hasPriorContent) out.push(' ');
+        } else if (frame.prevWasBlock) {
+          out.push(' ');
+        }
+        frame.hasPriorContent = true;
+        frame.prevWasBlock = childIsBlock;
+        frame.pos = childClose.end;
+        frame.k = tok.closeIdx + 1;
+        if (isRestored[k]) {
+          pushRestored(k, frame.restoredDepth + 1);
+        } else {
+          stack.push({
+            kind: 'range',
+            endPos: childClose.end,
+            k,
+            pos: tok.start,
+            restoredDepth: frame.restoredDepth + 1,
+            tokEnd: tok.closeIdx + 1,
+          });
+        }
+      } else if (!tok.close && tok.tagName === 'br') {
+        out.push(' ');
+        frame.pos = tok.end;
+        frame.k = k + 1;
+      } else {
+        out.push(tok.raw);
+        frame.pos = tok.end;
+        frame.k = k + 1;
+      }
+    }
+  }
+
+  return out.join('');
+}
+
+/** Fast hint for a radical sign preceding a `{{radic}}` `border-top` span. */
+const RADICAL_HINT = /(?:√|&#0*8730;|&#x0*221a;|&radic;)/i;
+
+/** HTML entity forms of the radical sign `√`. */
+const RADICAL_ENTITY = /^&(?:#0*8730|#x0*221a|radic);$/i;
+
+/**
+ * Wrap the body of each `{{radic}}` radical `<span>` (`√` / `&#8730;` / `&#x221a;` / `&radic;`
+ * followed by optional whitespace and a balanced `<span>` carrying a visible `border-top`) in
+ * parentheses (`√(1 − (b/a)²)`, `⁵√(100)`). Runs in linear O(n) time, including nested roots.
+ */
+function wrapRadicalSpans(html: string): string {
+  if (!RADICAL_HINT.test(html)) return html;
+  const tagged = taggedPrefix(html);
+  if (!tagged) return html;
+  const re = /<(\/?)span(?=[\s/>])[^<>]*>/gi;
+  const stack: Array<{ bodyStart: number; openStart: number; openTag: string }> = [];
+  const edits: Array<{ end: number; start: number; text: string }> = [];
+
+  for (let match = re.exec(tagged); match; match = re.exec(tagged)) {
+    const raw = match[0];
+    if (match[1] === '/') {
+      const open = stack.pop();
+      if (!open || !hasVisibleBorderTop(open.openTag) || match.index <= open.bodyStart) continue;
+
+      let wsEnd = open.openStart;
+      while (wsEnd > 0 && /\s/.test(html[wsEnd - 1] as string)) wsEnd--;
+
+      let radStart = -1;
+      if (wsEnd > 0 && html[wsEnd - 1] === '√') {
+        radStart = wsEnd - 1;
+      } else if (wsEnd > 0 && html[wsEnd - 1] === ';') {
+        let amp = wsEnd - 2;
+        while (amp >= 0) {
+          const ch = html[amp] as string;
+          if (ch === '&') break;
+          if (ch === '<' || ch === '>' || ch === ';' || /\s/.test(ch)) {
+            amp = -1;
+            break;
+          }
+          amp--;
+        }
+        if (amp >= 0 && RADICAL_ENTITY.test(html.slice(amp, wsEnd))) radStart = amp;
+      }
+      if (radStart < 0) continue;
+
+      edits.push(
+        { end: open.openStart, start: radStart, text: '√' },
+        { end: open.bodyStart, start: open.bodyStart, text: '(' },
+        { end: match.index, start: match.index, text: ')' },
+      );
+    } else if (!raw.endsWith('/>')) {
+      stack.push({ bodyStart: match.index + raw.length, openStart: match.index, openTag: raw });
+    }
+  }
+
+  if (edits.length === 0) return html;
+  edits.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const out: string[] = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    out.push(html.slice(cursor, edit.start), edit.text);
+    cursor = edit.end;
+  }
+  out.push(html.slice(cursor));
+  return out.join('');
+}
+
+/** `Template:Roman numeral` classes for overline (`-t`) and top+side frame (`-tv`). */
+const isRomanNumeralT = hasClass('roman-numeral-t');
+const isRomanNumeralTV = hasClass('roman-numeral-tv');
+
+/**
+ * Append U+0305 after each visible base character in raw HTML text `segment`, keeping HTML entities
+ * escaped for the single decode pass, skipping whitespace/combining/format characters, and avoiding
+ * duplicate U+0305 when already present.
+ */
+function overlineTextSegment(segment: string): { sawVisible: boolean; text: string } {
+  let out = '';
+  let sawVisible = false;
+  let i = 0;
+
+  while (i < segment.length) {
+    const tok = readInlineToken(segment, i);
+    i = tok.next;
+    const unrecognizedEntity = tok.isEntity && tok.decoded === tok.raw;
+    if (!unrecognizedEntity && SKIP_COMBINING_BASE.test(tok.decoded)) {
+      out += tok.raw;
+      continue;
+    }
+
+    sawVisible = true;
+    let cluster = tok.raw;
+    let hasOverline = false;
+    while (i < segment.length) {
+      const peek = readInlineToken(segment, i);
+      const peekUnrecognized = peek.isEntity && peek.decoded === peek.raw;
+      if (peekUnrecognized || !COMBINING_MARK_CHAR.test(peek.decoded)) break;
+      if (peek.decoded === COMBINING_OVERLINE) hasOverline = true;
+      cluster += peek.raw;
+      i = peek.next;
+    }
+    out += hasOverline ? cluster : `${cluster}${COMBINING_OVERLINE}`;
+  }
+
+  return { sawVisible, text: out };
+}
+
+/**
+ * Apply combining overlines (U+0305) to elements styled with CSS `overline` (any tag, including
+ * German `<u>`) and `<span>` elements carrying whole class token `roman-numeral-t` or
+ * `roman-numeral-tv` (wrapping `roman-numeral-tv` in literal `|...|`). Skips nested `<sup>`/`<sub>`
+ * elements and runs in linear O(n) time.
+ */
+function applyOverlines(html: string): string {
+  if (!/(?:overline|roman-numeral-t)/i.test(html)) return html;
+  const tokens = scanBalancedTags(html);
+  const isOverlined = new Array<boolean>(tokens.length).fill(false);
+  const isTv = new Array<boolean>(tokens.length).fill(false);
+  const closeOverAt = new Set<number>();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i] as TagToken;
+    if (tok.close || tok.closeIdx === -1) continue;
+    const tv = tok.tagName === 'span' && isRomanNumeralTV(tok.raw);
+    const over =
+      tv || (tok.tagName === 'span' && isRomanNumeralT(tok.raw)) || hasCssOverline(tok.raw);
+    if (over) {
+      isOverlined[i] = true;
+      isTv[i] = tv;
+      closeOverAt.add(tok.closeIdx);
+    }
+  }
+  if (closeOverAt.size === 0) return html;
+
+  const out: string[] = [];
+  let cursor = 0;
+  let overlineDepth = 0;
+  let supSubDepth = 0;
+  let activeTvCloseIdx = -1;
+  let tvParts: string[] = [];
+  let tvSawVisible = false;
+
+  const emitText = (segment: string): void => {
+    if (!segment) return;
+    if (overlineDepth > 0 && supSubDepth === 0) {
+      const rendered = overlineTextSegment(segment);
+      if (activeTvCloseIdx !== -1) {
+        tvParts.push(rendered.text);
+        if (rendered.sawVisible) tvSawVisible = true;
+      } else {
+        out.push(rendered.text);
+      }
+    } else if (activeTvCloseIdx !== -1) {
+      tvParts.push(segment);
+    } else {
+      out.push(segment);
+    }
+  };
+
+  const emitTag = (raw: string): void => {
+    if (activeTvCloseIdx !== -1) tvParts.push(raw);
+    else out.push(raw);
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i] as TagToken;
+    emitText(html.slice(cursor, tok.start));
+    cursor = tok.end;
+
+    if (i === activeTvCloseIdx) {
+      const body = tvParts.join('');
+      if (tvSawVisible) {
+        const leadLen = (/^\s*/.exec(body)?.[0] ?? '').length;
+        const trailLen = (/\s*$/.exec(body)?.[0] ?? '').length;
+        const coreEnd = Math.max(leadLen, body.length - trailLen);
+        out.push(
+          body.slice(0, leadLen),
+          '|',
+          body.slice(leadLen, coreEnd),
+          '|',
+          body.slice(coreEnd),
+        );
+      } else {
+        out.push(body);
+      }
+      tvParts = [];
+      tvSawVisible = false;
+      activeTvCloseIdx = -1;
+      if (closeOverAt.has(i)) {
+        overlineDepth = Math.max(0, overlineDepth - 1);
+        if (overlineDepth === 0) supSubDepth = 0;
+      }
+      out.push(tok.raw);
+    } else if (isOverlined[i]) {
+      emitTag(tok.raw);
+      overlineDepth++;
+      if (isTv[i] && activeTvCloseIdx === -1) {
+        activeTvCloseIdx = tok.closeIdx;
+        tvParts = [];
+        tvSawVisible = false;
+      }
+    } else if (closeOverAt.has(i)) {
+      overlineDepth = Math.max(0, overlineDepth - 1);
+      if (overlineDepth === 0) supSubDepth = 0;
+      emitTag(tok.raw);
+    } else if (overlineDepth > 0 && (tok.tagName === 'sup' || tok.tagName === 'sub')) {
+      if (!tok.close && !tok.raw.endsWith('/>')) supSubDepth++;
+      else if (tok.close) supSubDepth = Math.max(0, supSubDepth - 1);
+      emitTag(tok.raw);
+    } else {
+      emitTag(tok.raw);
+    }
+  }
+  emitText(html.slice(cursor));
+  return out.join('');
+}
+
+/** Preserve formulas, stacked spans, restored boxes, roots, overlines, and scripts before tag stripping. */
 function prepareInlineHtml(html: string): string {
   let text = dropComments(html);
 
@@ -1571,7 +2402,12 @@ function prepareInlineHtml(html: string): string {
         ),
       ) + text.slice(end);
 
-  return renderScripts(dropElements(text));
+  text = dropElements(text);
+  text = flattenStackedSpans(text);
+  text = formatRestoredHiddenElements(text);
+  text = wrapRadicalSpans(text);
+  text = applyOverlines(text);
+  return renderScripts(text);
 }
 
 /** Share the preparation and table walk between inline rendering and selected-table reads. */
@@ -2990,28 +3826,42 @@ function searchWindowError(offset: number): McpError {
   );
 }
 
+const REGEX_QUERY_HINT =
+  'Correct or simplify the regex, or remove the insource:/…/ or intitle:/…/ operator and try again.';
+const TOO_LONG_QUERY_HINT = 'Shorten the query to 300 characters or fewer.';
+const TOO_COMPLEX_QUERY_HINT = 'Simplify the query or reduce wildcard characters and try again.';
+
+/**
+ * CirrusSearch caller-input refusals that map to `invalid_query` (`ValidationError`, non-retryable),
+ * paired with their code-specific recovery hint.
+ */
+const INVALID_QUERY_HINTS: ReadonlyMap<string, string> = new Map([
+  ['cirrussearch-regex-syntax-error', REGEX_QUERY_HINT],
+  ['cirrussearch-regex-too-complex-error', REGEX_QUERY_HINT],
+  ['cirrussearch-query-too-long', TOO_LONG_QUERY_HINT],
+  ['cirrussearch-query-too-long-with-exemptions', TOO_LONG_QUERY_HINT],
+  ['cirrussearch-query-too-complex-error', TOO_COMPLEX_QUERY_HINT],
+]);
+
 /**
  * Translate the Action API's top-level `error` envelope into this server's typed failures.
  *
  * `title` is passed by the page-addressed endpoints, whose `missingtitle`, `invalidtitle`, and
  * `pagecannotexist` codes map onto declared tool contracts — the last is `action=parse`'s answer
- * for a Special: or Media: title, on every edition. Regex syntax and complexity refusals are
- * invalid queries; other codes surface as service failures carrying the API's `info` text. The
- * {@link TRANSIENT_ENVELOPE_CODES} never reach here unless their retries ran out —
+ * for a Special: or Media: title, on every edition. CirrusSearch caller-input refusals in
+ * {@link INVALID_QUERY_HINTS} (regex syntax/complexity, over-long queries, overly complex queries)
+ * map to `invalid_query`; other codes surface as service failures carrying the API's `info` text.
+ * The {@link TRANSIENT_ENVELOPE_CODES} never reach here unless their retries ran out —
  * {@link transientEnvelopeError} throws them inside the retry.
  */
 function actionApiError(error: ActionApiErrorRaw, language: string, title?: string): McpError {
   const code = error.code ?? '';
-  if (
-    code === 'cirrussearch-regex-syntax-error' ||
-    code === 'cirrussearch-regex-too-complex-error'
-  ) {
+  const queryHint = INVALID_QUERY_HINTS.get(code);
+  if (queryHint) {
     return validationError(`Wikipedia API error (${code}): ${error.info ?? code}`, {
       reason: 'invalid_query',
       upstreamCode: code,
-      recovery: {
-        hint: 'Correct or simplify the regex, or remove the insource:/…/ or intitle:/…/ operator and try again.',
-      },
+      recovery: { hint: queryHint },
     });
   }
   if (title !== undefined) {
@@ -3295,9 +4145,41 @@ function editionCodeFromUrl(url: string): string | undefined {
  */
 type ServiceContext = RequestContext & { signal?: AbortSignal };
 
+/** Whether `err` represents a caller abort or framework request cancellation. */
+function isCancellationError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === 'AbortError') ||
+    (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled)
+  );
+}
+
+/** Validated FlaggedRevs metadata extracted from a `prop=flagged` page entry. */
+type FlaggedMeta = { stableRevid: number; pendingSince: string };
+
+const FlaggedPropSchema = z.object({
+  stable_revid: z.number().int().positive().refine(Number.isSafeInteger),
+  pending_since: z.string().refine((value) => value.trim().length > 0),
+});
+
 /**
- * The section read's `prop=pageprops&ppprop=disambiguation` response, parsed rather than cast: a
- * body of any other shape is an unavailable lookup, never an unflagged page.
+ * Parse `page.flagged` leniently and independently of sibling props so a malformed `flagged`
+ * payload never degrades `disambiguation`, `lastModified`, or `fullurl`.
+ */
+function parseFlaggedMeta(raw: unknown): FlaggedMeta | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = FlaggedPropSchema.safeParse(raw);
+  if (!parsed.success) return undefined;
+  return {
+    stableRevid: parsed.data.stable_revid,
+    pendingSince: parsed.data.pending_since,
+  };
+}
+
+/**
+ * The section read's `prop=pageprops|flagged&ppprop=disambiguation` response, parsed rather than
+ * cast: a body of any other shape is an unavailable lookup, never an unflagged page. `flagged` is
+ * typed `unknown` here and parsed independently via {@link parseFlaggedMeta} so a malformed
+ * `flagged` payload cannot degrade `disambiguation`.
  */
 const PagePropsLookupSchema = z.object({
   error: z.object({ code: z.string().optional(), info: z.string().optional() }).optional(),
@@ -3308,6 +4190,7 @@ const PagePropsLookupSchema = z.object({
           missing: z.boolean().optional(),
           invalid: z.boolean().optional(),
           pageprops: z.record(z.string(), z.unknown()).optional(),
+          flagged: z.unknown().optional(),
         }),
       ),
     })
@@ -3324,9 +4207,10 @@ const RevisionPropsLookupSchema = z.object({
 });
 
 /**
- * Pinned `revids` metadata response for current full reads (`prop=revisions|info`), parsed rather
- * than cast so a missing, malformed, or mismatched body degrades cleanly without fabricating a
- * timestamp or URL.
+ * Pinned `revids` metadata response for current full reads (`prop=revisions|info|flagged`), parsed
+ * rather than cast so a missing, malformed, or mismatched body degrades cleanly without fabricating
+ * a timestamp or URL. `flagged` stays `unknown` here and is parsed independently via
+ * {@link parseFlaggedMeta} so a malformed `flagged` value never degrades `lastModified` or `url`.
  */
 const RevisionMetaLookupSchema = z.object({
   error: z.object({ code: z.string().optional(), info: z.string().optional() }).optional(),
@@ -3346,9 +4230,30 @@ const RevisionMetaLookupSchema = z.object({
                 }),
               )
               .optional(),
+            flagged: z.unknown().optional(),
           }),
         )
         .optional(),
+    })
+    .optional(),
+});
+
+/**
+ * Standalone `prop=flagged` query response for current `getSections` and page-1 `getReferences`
+ * reads. Non-FlaggedRevs editions return a `warnings` block with no `flagged` key, which parses
+ * cleanly and yields `undefined`.
+ */
+const FlaggedLookupSchema = z.object({
+  error: z.object({ code: z.string().optional(), info: z.string().optional() }).optional(),
+  query: z
+    .object({
+      pages: z.array(
+        z.object({
+          missing: z.boolean().optional(),
+          invalid: z.boolean().optional(),
+          flagged: z.unknown().optional(),
+        }),
+      ),
     })
     .optional(),
 });
@@ -3629,6 +4534,7 @@ export class WikipediaService {
     options: {
       timeoutMs?: number;
       maxRetries?: number;
+      deadlineMs?: number;
       skipTitleConversion?: boolean;
     } = {},
   ): Promise<T> {
@@ -3662,7 +4568,8 @@ export class WikipediaService {
     }
 
     const budgetMs =
-      options.maxRetries === 0 && options.timeoutMs ? options.timeoutMs : REQUEST_DEADLINE_MS;
+      options.deadlineMs ??
+      (options.maxRetries === 0 && options.timeoutMs ? options.timeoutMs : REQUEST_DEADLINE_MS);
     const remainingMs = () => {
       ctx.signal?.throwIfAborted();
       const left = startedAt + budgetMs - Date.now();
@@ -4362,7 +5269,13 @@ export class WikipediaService {
     sort: (typeof SEARCH_SORTS)[number] = 'relevance',
   ): Promise<{
     results: Array<
-      { title: string; pageid: number; snippet: string; wordcount: number } & PageMeta
+      {
+        title: string;
+        pageid: number;
+        snippet: string;
+        wordcount: number;
+        last_edited?: string;
+      } & PageMeta
     >;
     totalResults: number;
     nextOffset: number | undefined;
@@ -4379,7 +5292,7 @@ export class WikipediaService {
         srsort: sort,
         srlimit: String(Math.min(limit, SEARCH_MAX_LIMIT)),
         sroffset: String(offset),
-        srprop: 'snippet|wordcount',
+        srprop: 'snippet|wordcount|timestamp',
       },
       ctx,
     );
@@ -4395,6 +5308,7 @@ export class WikipediaService {
         pageid: r.pageid,
         snippet: stripMarkup(r.snippet),
         wordcount: r.wordcount ?? 0,
+        ...(typeof r.timestamp === 'string' && r.timestamp ? { last_edited: r.timestamp } : {}),
       })) ?? [];
 
     const { meta, unavailable } =
@@ -4517,6 +5431,46 @@ export class WikipediaService {
   }
 
   /**
+   * Build {@link PendingReview} only when `flagged` carries a valid `pending_since` and
+   * `stable_revid` strictly older than the returned revision ID.
+   */
+  private buildPendingReview(
+    flagged: FlaggedMeta | undefined,
+    returnedRevisionId: number | string | undefined,
+    origin: string,
+  ): PendingReview | undefined {
+    if (!flagged || returnedRevisionId === undefined) return undefined;
+    const revNum =
+      typeof returnedRevisionId === 'number'
+        ? returnedRevisionId
+        : /^[1-9]\d*$/.test(returnedRevisionId)
+          ? Number(returnedRevisionId)
+          : Number.NaN;
+    if (!Number.isSafeInteger(revNum) || revNum <= 0) return undefined;
+    if (revNum <= flagged.stableRevid) return undefined;
+    const { revisionUrl } = this.revisionLink(origin, flagged.stableRevid);
+    return {
+      since: flagged.pendingSince,
+      reviewedRevisionId: String(flagged.stableRevid),
+      ...(revisionUrl && { reviewedRevisionUrl: revisionUrl }),
+    };
+  }
+
+  /** Re-derive `reviewedRevisionUrl` from the resolved edition origin for a cursor snapshot. */
+  private hydrateCursorPendingReview(
+    snapshot: { since: string; reviewedRevisionId: string } | undefined,
+    origin: string,
+  ): PendingReview | undefined {
+    if (!snapshot) return undefined;
+    const { revisionUrl } = this.revisionLink(origin, snapshot.reviewedRevisionId);
+    return {
+      since: snapshot.since,
+      reviewedRevisionId: snapshot.reviewedRevisionId,
+      ...(revisionUrl && { reviewedRevisionUrl: revisionUrl }),
+    };
+  }
+
+  /**
    * Verify that a historical `action=parse&oldid` response belongs to `requestedTitle`.
    *
    * Fast path (0 extra requests): `parse.title` matches `requestedTitle` under MediaWiki title
@@ -4613,21 +5567,25 @@ export class WikipediaService {
   }
 
   /**
-   * Best-effort revision metadata for a current full read: fetches the exact `revid`'s timestamp
-   * and canonical `fullurl` (`prop=revisions|info&rvprop=ids|timestamp&inprop=url`) in one attempt
-   * under {@link PAGE_META_TIMEOUT_MS} and no retries.
+   * Best-effort revision metadata for a current full read: fetches the exact `revid`'s timestamp,
+   * canonical `fullurl`, and FlaggedRevs state
+   * (`prop=revisions|info|flagged&rvprop=ids|timestamp&inprop=url`) in one attempt under
+   * {@link PAGE_META_TIMEOUT_MS} and no retries.
    *
-   * Accepts `timestamp` and `fullurl` only when `revisions[0].revid === revid`; any upstream
-   * failure, malformed body, missing page, or `revid` mismatch logs a warning and returns `{}` so
-   * the full read degrades cleanly (omitting `lastModified` and falling back to
-   * {@link composeArticleUrl}). Caller cancellation propagates untouched.
+   * Accepts `timestamp`, `fullurl`, and `flagged` only when `revisions[0].revid === revid`; any
+   * upstream failure, malformed body, missing page, or `revid` mismatch logs a warning and returns
+   * `{}` so the full read degrades cleanly (omitting `lastModified` and `flagged`, falling back to
+   * {@link composeArticleUrl}). A malformed `flagged` field alone is ignored without affecting
+   * `lastModified` or `url`. Caller cancellation propagates untouched.
    */
   private async lookupRevisionMeta(
     revid: number,
     language: string,
     ctx: ServiceContext,
-  ): Promise<{ lastModified?: string; url?: string }> {
-    const degrade = (detail: string): { lastModified?: string; url?: string } => {
+  ): Promise<{ lastModified?: string; url?: string; flagged?: FlaggedMeta }> {
+    const degrade = (
+      detail: string,
+    ): { lastModified?: string; url?: string; flagged?: FlaggedMeta } => {
       logger.warning(
         'Wikipedia revision metadata lookup failed; returning full article without last_modified.',
         withExtra(ctx, { revid, error: detail }),
@@ -4642,7 +5600,7 @@ export class WikipediaService {
         {
           action: 'query',
           revids: String(revid),
-          prop: 'revisions|info',
+          prop: 'revisions|info|flagged',
           rvprop: 'ids|timestamp',
           inprop: 'url',
         },
@@ -4650,7 +5608,7 @@ export class WikipediaService {
         { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
       );
     } catch (err) {
-      if (ctx.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+      if (ctx.signal?.aborted || isCancellationError(err)) throw err;
       if (err instanceof McpError) return degrade(err.message);
       throw err;
     }
@@ -4665,9 +5623,11 @@ export class WikipediaService {
     if (revision?.revid !== revid) {
       return degrade(`The lookup did not match revision ${revid}.`);
     }
+    const flagged = parseFlaggedMeta(page.flagged);
     return {
       ...(revision.timestamp && { lastModified: revision.timestamp }),
       ...(page.fullurl && { url: page.fullurl }),
+      ...(flagged && { flagged }),
     };
   }
 
@@ -4682,8 +5642,9 @@ export class WikipediaService {
    * same response without an extra `getArticleToc` request.
    *
    * Current reads additionally run a best-effort pinned {@link lookupRevisionMeta} for
-   * `lastModified` and `fullurl` (unless `options.includeMetadata` is `false`, as in
-   * {@link getSections}'s zero-TOC fallback); historical reads omit `lastModified`.
+   * `lastModified`, `fullurl`, and `pendingReview` (unless `options.includeMetadata` is `false`, as
+   * in {@link getSections}'s zero-TOC fallback); historical reads omit `lastModified` and
+   * `pendingReview`.
    */
   async getArticleFull(
     title: string,
@@ -4700,6 +5661,7 @@ export class WikipediaService {
     revisionId: string | undefined;
     revisionUrl?: string;
     lastModified: string | undefined;
+    pendingReview?: PendingReview;
     url: string | undefined;
     disambiguation: boolean;
     redirect?: RedirectInfo;
@@ -4815,6 +5777,7 @@ export class WikipediaService {
       includeMetadata && typeof revid === 'number' && Number.isInteger(revid) && revid > 0
         ? await this.lookupRevisionMeta(revid, language, ctx)
         : {};
+    const pendingReview = this.buildPendingReview(meta.flagged, revid, origin);
     const redirects = raw.parse.redirects;
     return {
       title: resolvedTitle ?? matchedTitle ?? title,
@@ -4824,6 +5787,7 @@ export class WikipediaService {
       revisionId: revid?.toString(),
       ...this.revisionLink(origin, revid),
       lastModified: meta.lastModified,
+      ...(pendingReview && { pendingReview }),
       url: meta.url ?? this.composeArticleUrl(origin, resolvedTitle),
       disambiguation: raw.parse.properties?.disambiguation !== undefined,
       ...(redirects?.length && {
@@ -4875,6 +5839,7 @@ export class WikipediaService {
     content: string;
     revisionId: string | undefined;
     revisionUrl?: string;
+    pendingReview?: PendingReview;
     url: string | undefined;
     redirect?: RedirectInfo;
     tablePage?: TablePage;
@@ -4935,7 +5900,7 @@ export class WikipediaService {
 
     const stopLookup = new AbortController();
     let raw: ActionParseTextRaw;
-    let disambiguation: boolean | undefined;
+    let lookupResult: { disambiguation: boolean | undefined; flagged?: FlaggedMeta };
     let matchedTitle: string | undefined;
     try {
       const parsePromise = (async () => {
@@ -4951,7 +5916,7 @@ export class WikipediaService {
         return mapParseError(body.error, title);
       })();
 
-      [raw, disambiguation] = await Promise.all([
+      [raw, lookupResult] = await Promise.all([
         parsePromise,
         this.lookupDisambiguation(title, language, ctx, stopLookup.signal, oldid),
       ]);
@@ -4959,9 +5924,14 @@ export class WikipediaService {
       stopLookup.abort();
     }
 
-    if (oldid === undefined && matchedTitle !== undefined && disambiguation === undefined) {
-      disambiguation = await this.lookupDisambiguation(matchedTitle, language, ctx);
+    if (
+      oldid === undefined &&
+      matchedTitle !== undefined &&
+      lookupResult.disambiguation === undefined
+    ) {
+      lookupResult = await this.lookupDisambiguation(matchedTitle, language, ctx);
     }
+    const disambiguation = lookupResult.disambiguation;
 
     if (isExplicitRevision) {
       if (raw.parse?.revid !== revisionId || typeof raw.parse.text !== 'string') {
@@ -5002,6 +5972,12 @@ export class WikipediaService {
           return '';
         })
       : htmlSectionToPlainText(rawHtml);
+    const pendingReview = isExplicitRevision
+      ? undefined
+      : tableRead?.continuation
+        ? this.hydrateCursorPendingReview(tableRead.continuation.pendingReview, origin)
+        : this.buildPendingReview(lookupResult.flagged, raw.parse?.revid, origin);
+
     let content = sectionContent;
     let tablePage: TablePage | undefined;
     if (tableRead) {
@@ -5031,6 +6007,7 @@ export class WikipediaService {
             offset: page.nextOffset,
             limit: tableRead.limit,
             ...cursorRedirect(redirect, tableRead.continuation),
+            ...cursorPendingReview(pendingReview),
           }),
         }),
       };
@@ -5056,6 +6033,7 @@ export class WikipediaService {
       ...(tablePage && { tablePage }),
       revisionId: raw.parse?.revid?.toString(),
       ...this.revisionLink(origin, raw.parse?.revid),
+      ...(pendingReview && { pendingReview }),
       ...(redirect && { redirect }),
       // Only the title MediaWiki resolved names the article's URL — the caller's input may be an alias.
       url: this.composeArticleUrl(origin, resolvedTitle),
@@ -5065,16 +6043,18 @@ export class WikipediaService {
   }
 
   /**
-   * Best-effort `disambiguation` page property for a section read: `true` or `false`, or
-   * `undefined` when the lookup was unavailable.
+   * Best-effort `disambiguation` page property (and on current reads, FlaggedRevs state) for a
+   * section or page-1 table read: `disambiguation` is `true`, `false`, or `undefined` when the
+   * lookup was unavailable; `flagged` is parsed independently so malformed `flagged` never degrades
+   * `disambiguation`.
    *
    * A `section=N` parse cannot answer it — the property comes from a template at the foot of the
    * page, which only a whole-page parse or the stored page props see. Pinned reads parse those
-   * properties at the same oldid. Current reads follow redirects by title. One attempt under
-   * {@link PAGE_META_TIMEOUT_MS} and no retries; an upstream failure of any shape (a status, a
-   * timeout, an HTML or malformed body, an error envelope, a page reported missing) returns
-   * `undefined`, so the read never fails on the lookup or waits past that budget for it. A caller
-   * cancellation propagates, and `stop` ends a lookup whose read has already settled.
+   * properties at the same oldid (and omit `flagged`). Current reads follow redirects by title
+   * (`prop=pageprops|flagged`). One attempt under {@link PAGE_META_TIMEOUT_MS} and no retries; an
+   * upstream failure of any shape returns `{ disambiguation: undefined }` so the read never fails
+   * on the lookup or waits past that budget for it. Caller cancellation propagates, and `stop`
+   * ends a lookup whose read has already settled.
    */
   private async lookupDisambiguation(
     title: string,
@@ -5082,13 +6062,13 @@ export class WikipediaService {
     ctx: ServiceContext,
     stop?: AbortSignal,
     oldid?: number,
-  ): Promise<boolean | undefined> {
-    const degrade = (detail: string): undefined => {
+  ): Promise<{ disambiguation: boolean | undefined; flagged?: FlaggedMeta }> {
+    const degrade = (detail: string): { disambiguation: undefined } => {
       logger.warning(
         'Wikipedia page-property lookup failed; returning the section without the disambiguation flag.',
         withExtra(ctx, { error: detail }),
       );
-      return;
+      return { disambiguation: undefined };
     };
 
     let body: unknown;
@@ -5100,7 +6080,7 @@ export class WikipediaService {
           : {
               action: 'query',
               titles: title,
-              prop: 'pageprops',
+              prop: 'pageprops|flagged',
               ppprop: 'disambiguation',
               redirects: 'true',
             },
@@ -5109,7 +6089,8 @@ export class WikipediaService {
       );
     } catch (err) {
       if (ctx.signal?.aborted) throw err;
-      if (stop?.aborted) return;
+      if (stop?.aborted) return { disambiguation: undefined };
+      if (isCancellationError(err)) throw err;
       // apiGet reports every upstream failure, a body that is not JSON included, as an McpError.
       if (err instanceof McpError) return degrade(err.message);
       throw err;
@@ -5119,7 +6100,7 @@ export class WikipediaService {
       const pinned = RevisionPropsLookupSchema.safeParse(body);
       if (!pinned.success || pinned.data.parse.revid !== oldid)
         return degrade('The lookup did not return properties for the requested revision.');
-      return Object.hasOwn(pinned.data.parse.properties, 'disambiguation');
+      return { disambiguation: Object.hasOwn(pinned.data.parse.properties, 'disambiguation') };
     }
 
     const parsed = PagePropsLookupSchema.safeParse(body);
@@ -5128,7 +6109,118 @@ export class WikipediaService {
     if (error) return degrade(error.info ?? error.code ?? 'unknown API error');
     const page = query?.pages[0];
     if (!page || page.missing || page.invalid) return degrade('The lookup returned no page.');
-    return page.pageprops?.disambiguation !== undefined;
+    const flagged = parseFlaggedMeta(page.flagged);
+    return {
+      disambiguation: page.pageprops?.disambiguation !== undefined,
+      ...(flagged && { flagged }),
+    };
+  }
+
+  /**
+   * Best-effort FlaggedRevs lookup for current `getSections` and page-1 `getReferences` reads:
+   * `action=query&titles=…&prop=flagged&redirects=true` in one attempt under
+   * {@link PAGE_META_TIMEOUT_MS} and no retries, bypassing any shared pacer.
+   *
+   * Non-FlaggedRevs editions return HTTP 200 with a warning and no `flagged` field; any HTTP
+   * error, timeout, malformed JSON, or error envelope degrades to `undefined`. Caller cancellation
+   * propagates untouched; `stop` aborts a lookup whose sibling parse has already settled or missed.
+   */
+  private async lookupFlagged(
+    title: string,
+    language: string,
+    ctx: ServiceContext,
+    stop?: AbortSignal,
+  ): Promise<FlaggedMeta | undefined> {
+    const degrade = (detail: string): undefined => {
+      logger.warning(
+        'Wikipedia flagged-revision lookup failed; omitting pending_review.',
+        withExtra(ctx, { error: detail }),
+      );
+      return;
+    };
+
+    let body: unknown;
+    try {
+      body = await this.actionGet<unknown>(
+        language,
+        {
+          action: 'query',
+          titles: title,
+          prop: 'flagged',
+          redirects: 'true',
+        },
+        stop ? { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, stop]) : stop } : ctx,
+        { timeoutMs: PAGE_META_TIMEOUT_MS, maxRetries: 0 },
+      );
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      if (stop?.aborted) return undefined;
+      if (isCancellationError(err)) throw err;
+      if (err instanceof McpError) return degrade(err.message);
+      throw err;
+    }
+
+    const parsed = FlaggedLookupSchema.safeParse(body);
+    if (!parsed.success) return degrade('The lookup response had an unexpected shape.');
+    const { error, query } = parsed.data;
+    if (error) return degrade(error.info ?? error.code ?? 'unknown API error');
+    if (!query) return degrade('The lookup response omitted query.');
+    const page = query.pages[0];
+    if (!page || page.missing || page.invalid) return undefined;
+    return parseFlaggedMeta(page.flagged);
+  }
+
+  /**
+   * Run a current-revision `action=parse` alongside a best-effort {@link lookupFlagged} query,
+   * aborting the initial flagged lookup if the parse misses so a near-match fallback can re-query
+   * on the matched title.
+   */
+  private async parseCurrentWithFlagged<T extends { error?: ActionApiErrorRaw }>(
+    title: string,
+    language: string,
+    parseParams: (lookupTitle: string) => Record<string, string>,
+    ctx: ServiceContext,
+    options?: { timeoutMs?: number },
+  ): Promise<{ raw: T; flagged?: FlaggedMeta; matchedTitle?: string }> {
+    const stopLookup = new AbortController();
+    let matchedTitle: string | undefined;
+    let raw: T;
+    let flagged: FlaggedMeta | undefined;
+    try {
+      const parsePromise = (async () => {
+        const body = options
+          ? await this.actionGet<T>(language, parseParams(title), ctx, options)
+          : await this.actionGet<T>(language, parseParams(title), ctx);
+        if (!body.error) return body;
+        if (body.error.code === 'missingtitle') {
+          stopLookup.abort();
+          const retry = await this.retryParseWithNearMatch(
+            body,
+            title,
+            language,
+            parseParams,
+            ctx,
+            options,
+          );
+          matchedTitle = retry.matchedTitle;
+          if (!retry.raw.error) return retry.raw;
+          if (retry.raw.error.code === 'missingtitle') throw articleNotFoundError(title, language);
+          throw actionApiError(retry.raw.error, language, retry.matchedTitle);
+        }
+        throw actionApiError(body.error, language, title);
+      })();
+
+      [raw, flagged] = await Promise.all([
+        parsePromise,
+        this.lookupFlagged(title, language, ctx, stopLookup.signal),
+      ]);
+    } finally {
+      stopLookup.abort();
+    }
+    if (matchedTitle !== undefined && flagged === undefined) {
+      flagged = await this.lookupFlagged(matchedTitle, language, ctx);
+    }
+    return { raw, ...(flagged && { flagged }), ...(matchedTitle && { matchedTitle }) };
   }
 
   /**
@@ -5157,6 +6249,7 @@ export class WikipediaService {
     pageid: number | undefined;
     revisionId: number;
     revisionUrl?: string;
+    pendingReview?: PendingReview;
     url: string | undefined;
     redirect?: RedirectInfo;
     references: ReferenceEntry[];
@@ -5181,31 +6274,27 @@ export class WikipediaService {
     });
 
     let matchedTitle: string | undefined;
-    let raw = await this.actionGet<ActionParseTextRaw>(language, parseParams(title), ctx, {
-      timeoutMs: REFERENCES_PARSE_TIMEOUT_MS,
-    });
-
-    if (raw.error) {
-      if (isCursorOnly && continuation) {
-        throw pinnedRevisionError('references', continuation.revisionId, raw.error);
-      }
-      if (isExplicitRevision) throw explicitRevisionError(revisionId, raw.error, hasCursor);
-      if (raw.error.code === 'missingtitle') {
-        ({ raw, matchedTitle } = await this.retryParseWithNearMatch(
-          raw,
-          title,
-          language,
-          parseParams,
-          ctx,
-          { timeoutMs: REFERENCES_PARSE_TIMEOUT_MS },
-        ));
-        if (raw.error) {
-          if (raw.error.code === 'missingtitle') throw articleNotFoundError(title, language);
-          throw actionApiError(raw.error, language, matchedTitle);
+    let raw: ActionParseTextRaw;
+    let flagged: FlaggedMeta | undefined;
+    if (oldid !== undefined) {
+      raw = await this.actionGet<ActionParseTextRaw>(language, parseParams(title), ctx, {
+        timeoutMs: REFERENCES_PARSE_TIMEOUT_MS,
+      });
+      if (raw.error) {
+        if (isCursorOnly && continuation) {
+          throw pinnedRevisionError('references', continuation.revisionId, raw.error);
         }
-      } else {
+        if (isExplicitRevision) throw explicitRevisionError(revisionId, raw.error, hasCursor);
         throw actionApiError(raw.error, language, title);
       }
+    } else {
+      ({ raw, flagged, matchedTitle } = await this.parseCurrentWithFlagged<ActionParseTextRaw>(
+        title,
+        language,
+        parseParams,
+        ctx,
+        { timeoutMs: REFERENCES_PARSE_TIMEOUT_MS },
+      ));
     }
 
     const resolvedRevId = raw.parse?.revid;
@@ -5245,6 +6334,12 @@ export class WikipediaService {
       );
     }
 
+    const pendingReview = isExplicitRevision
+      ? undefined
+      : continuation
+        ? this.hydrateCursorPendingReview(continuation.pendingReview, origin)
+        : this.buildPendingReview(flagged, resolvedRevId, origin);
+
     const resolvedTitle = raw.parse?.title;
     return {
       title: resolvedTitle ?? matchedTitle ?? title,
@@ -5252,6 +6347,7 @@ export class WikipediaService {
       pageid: raw.parse?.pageid,
       revisionId: resolvedRevId,
       ...this.revisionLink(origin, resolvedRevId),
+      ...(pendingReview && { pendingReview }),
       url: this.composeArticleUrl(origin, resolvedTitle),
       ...(redirect && { redirect }),
       references,
@@ -5370,6 +6466,7 @@ export class WikipediaService {
     pageid: number | undefined;
     revisionId: string | undefined;
     revisionUrl?: string;
+    pendingReview?: PendingReview;
     sections: Array<{ index: number; number: string; title: string; level: number }>;
     unindexedHeadings: number;
     categories: string[];
@@ -5388,25 +6485,18 @@ export class WikipediaService {
     });
 
     let matchedTitle: string | undefined;
-    let raw = await this.actionGet<ActionSectionsRaw>(language, parseParams(title), ctx);
-
-    if (raw.error) {
-      if (revisionId !== undefined) throw explicitRevisionError(revisionId, raw.error);
-      if (raw.error.code === 'missingtitle') {
-        ({ raw, matchedTitle } = await this.retryParseWithNearMatch(
-          raw,
-          title,
-          language,
-          parseParams,
-          ctx,
-        ));
-        if (raw.error) {
-          if (raw.error.code === 'missingtitle') throw articleNotFoundError(title, language);
-          throw actionApiError(raw.error, language, matchedTitle);
-        }
-      } else {
-        throw actionApiError(raw.error, language, title);
-      }
+    let raw: ActionSectionsRaw;
+    let flagged: FlaggedMeta | undefined;
+    if (revisionId !== undefined) {
+      raw = await this.actionGet<ActionSectionsRaw>(language, parseParams(title), ctx);
+      if (raw.error) throw explicitRevisionError(revisionId, raw.error);
+    } else {
+      ({ raw, flagged, matchedTitle } = await this.parseCurrentWithFlagged<ActionSectionsRaw>(
+        title,
+        language,
+        parseParams,
+        ctx,
+      ));
     }
 
     let ownership: { redirect?: RedirectInfo; matchedTitle?: string } | undefined;
@@ -5472,12 +6562,14 @@ export class WikipediaService {
         return [{ index: i, number: String(i), title: headingTitle, level }];
       });
       const reportedId = resolvedRevisionId ?? fullArticle.revisionId;
+      const pendingReview = this.buildPendingReview(flagged, reportedId, origin);
       return {
         title: fullArticle.title,
         ...(matchedTitle && { matchedTitle }),
         pageid: fullArticle.pageid,
         revisionId: reportedId,
         ...this.revisionLink(origin, reportedId),
+        ...(pendingReview && { pendingReview }),
         sections: fallbackSections,
         unindexedHeadings: 0,
         ...pageFacts,
@@ -5500,12 +6592,17 @@ export class WikipediaService {
       ];
     });
 
+    const pendingReview =
+      revisionId === undefined
+        ? this.buildPendingReview(flagged, resolvedRevisionId, origin)
+        : undefined;
     return {
       title: resolvedTitle,
       ...(matchedTitle && { matchedTitle }),
       pageid: raw.parse?.pageid,
       revisionId: resolvedRevisionId,
       ...this.revisionLink(origin, resolvedRevisionId),
+      ...(pendingReview && { pendingReview }),
       sections,
       unindexedHeadings: rawSections.length - sections.length,
       ...pageFacts,
@@ -5930,16 +7027,169 @@ export class WikipediaService {
   }
 
   /**
-   * List revision history metadata for a Wikipedia article via the Action API `prop=revisions|info`.
+   * Fetch the most-viewed pages for a day (`YYYY-MM-DD`) or completed month (`YYYY-MM`) from the
+   * Wikimedia Analytics Pageviews `metrics/pageviews/top` endpoint.
    *
-   * Validates `language`, `title`, date bounds, and opaque `wikipedia_revisions_v1` cursors before
-   * fetching, clamps `limit` to {@link PAGE_MAX_LIMIT}, follows redirects, and maps upstream
-   * `badcontinue` / `badtimestamp` errors to typed validation reasons.
+   * Shares host gating (`pageviews_unavailable`) and edition project derivation with
+   * {@link getPageviews}. An explicit `date` is pre-validated and makes 1 upstream request,
+   * mapping 404 (including today UTC or an incomplete current month) to `invalid_date_range`. An
+   * omitted or blank `date` tries yesterday UTC and steps back 1 day on 404 at most twice (≤3
+   * requests total under one shared {@link REQUEST_DEADLINE_MS} budget), failing retryable
+   * `ServiceUnavailable` if all three days return 404.
+   */
+  async getMostViewed(query: MostViewedQuery, ctx: ServiceContext): Promise<MostViewedResult> {
+    if (this.baseUrl && !isWikimediaWikipediaHost(this.baseUrl)) {
+      throw invalidRequest(
+        'Most-viewed rankings are unavailable for the configured WIKIPEDIA_BASE_URL because Wikimedia Analytics only serves *.wikipedia.org editions.',
+        { reason: 'pageviews_unavailable' },
+      );
+    }
+
+    const { language, access, offset } = query;
+    const requestedLimit = query.limit;
+    const appliedLimit = Math.min(requestedLimit, MOST_VIEWED_MAX_LIMIT);
+    const rawDate = query.date || undefined;
+
+    if (!this.baseUrl) assertStructuralLanguage(language);
+
+    const now = Date.now();
+    const parsedExplicit = rawDate !== undefined ? parseMostViewedDate(rawDate, now) : undefined;
+    if (parsedExplicit && !parsedExplicit.ok) {
+      throw validationError(parsedExplicit.message, {
+        reason: 'invalid_date_range',
+        date: rawDate,
+      });
+    }
+
+    const base = await this.resolveBaseUrl(language, ctx);
+    const project = projectFromBaseUrl(base);
+    if (!project) {
+      throw invalidRequest(
+        'Most-viewed rankings are unavailable for this host because Wikimedia Analytics only serves *.wikipedia.org editions.',
+        { reason: 'pageviews_unavailable' },
+      );
+    }
+
+    let analytics: AnalyticsMostViewedRaw | undefined;
+    let resolvedDate: string | undefined;
+    const skippedDates: string[] = [];
+
+    if (parsedExplicit?.ok) {
+      resolvedDate = parsedExplicit.date;
+      const analyticsUrl = `${ANALYTICS_TOP_BASE}/${project}/${access}/${parsedExplicit.pathSegment}`;
+      try {
+        analytics = await this.apiGet<AnalyticsMostViewedRaw>(
+          analyticsUrl,
+          'WikipediaService.getMostViewed',
+          'Analytics Pageviews API',
+          ctx,
+          { expectedStatuses: [404] },
+        );
+      } catch (err) {
+        ctx.signal?.throwIfAborted();
+        if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+          const detail =
+            parsedExplicit.kind === 'monthly'
+              ? `No most-viewed ranking is available for ${project} (${access}) for month "${parsedExplicit.date}". Wikimedia Analytics only publishes monthly rankings after a month has ended (earliest ${PAGEVIEW_EARLIEST_MONTH}).`
+              : `No most-viewed ranking is available for ${project} (${access}) on "${parsedExplicit.date}". Today (UTC) and very recent days may not be published yet, or this edition has no ranked data for that date (earliest ${PAGEVIEW_EARLIEST_DATE}).`;
+          throw validationError(detail, {
+            reason: 'invalid_date_range',
+            date: parsedExplicit.date,
+          });
+        }
+        throw err;
+      }
+    } else {
+      const candidates = [1, 2, 3].map((daysAgo) => {
+        const iso = new Date(now - daysAgo * 86_400_000).toISOString().slice(0, 10);
+        return { date: iso, pathSegment: iso.replaceAll('-', '/') };
+      });
+      const startedAt = Date.now();
+
+      for (const candidate of candidates) {
+        ctx.signal?.throwIfAborted();
+        const left = startedAt + REQUEST_DEADLINE_MS - Date.now();
+        if (left <= 0) {
+          throw timeout('Wikimedia Analytics top-articles lookup exceeded the request deadline.');
+        }
+        const analyticsUrl = `${ANALYTICS_TOP_BASE}/${project}/${access}/${candidate.pathSegment}`;
+        try {
+          analytics = await this.apiGet<AnalyticsMostViewedRaw>(
+            analyticsUrl,
+            'WikipediaService.getMostViewed',
+            'Analytics Pageviews API',
+            ctx,
+            { expectedStatuses: [404], deadlineMs: left },
+          );
+          resolvedDate = candidate.date;
+          break;
+        } catch (err) {
+          ctx.signal?.throwIfAborted();
+          if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+            skippedDates.push(candidate.date);
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!analytics || !resolvedDate) {
+        throw serviceUnavailable(
+          `Wikimedia Analytics has not published most-viewed rankings for ${project} (${access}) for the last three UTC days (${skippedDates.join(', ')}).`,
+          {
+            project,
+            access,
+            triedDates: skippedDates,
+            retryable: true,
+            recovery: {
+              hint: 'Retry later once daily Analytics data is published, or pass an explicit historical date (YYYY-MM-DD) or completed month (YYYY-MM).',
+            },
+          },
+        );
+      }
+    }
+
+    const firstItem = Array.isArray(analytics.items) ? analytics.items[0] : undefined;
+    if (!firstItem || typeof firstItem !== 'object' || !Array.isArray(firstItem.articles)) {
+      throw serviceUnavailable(
+        'Unexpected response shape from Wikimedia Analytics top-articles API.',
+      );
+    }
+
+    const allArticles = normalizeMostViewedArticles(firstItem.articles);
+    const total = allArticles.length;
+    const articles = allArticles.slice(offset, offset + appliedLimit);
+    const nextOffset = offset + articles.length < total ? offset + articles.length : undefined;
+
+    return {
+      project,
+      language,
+      date: resolvedDate,
+      access,
+      articles,
+      total,
+      ...(nextOffset !== undefined && { nextOffset }),
+      requestedLimit,
+      appliedLimit,
+      ...(skippedDates.length > 0 && { skippedDates }),
+    };
+  }
+
+  /**
+   * List revision history metadata or UTC period edit counts for a Wikipedia article via the
+   * Action API `prop=revisions|info`.
+   *
+   * Validates `language`, `title`, date bounds, and opaque cursors before fetching, follows
+   * redirects and near-match fallback, and maps upstream `badcontinue` / `badtimestamp` errors to
+   * typed validation reasons. When `countBy` is set, ignores `limit` and pages up to
+   * {@link REVISION_COUNT_MAX_REQUESTS} timestamp requests (500 revisions/page) under a shared
+   * deadline and `ctx.signal`, holding back any partial trailing period when ≥2 periods exist so
+   * no period splits across cursor pages.
    */
   async getRevisions(query: RevisionsQuery, ctx: ServiceContext): Promise<RevisionsResult> {
-    const { title, language, direction } = query;
+    const { title, language, direction, countBy } = query;
     const requestedLimit = query.limit;
-    const appliedLimit = Math.min(requestedLimit, PAGE_MAX_LIMIT);
+    const appliedLimit = countBy ? PAGE_MAX_LIMIT : Math.min(requestedLimit, PAGE_MAX_LIMIT);
 
     this.assertTitleAndLanguage(title, language);
 
@@ -5953,19 +7203,31 @@ export class WikipediaService {
     }
 
     const cursor = query.cursor || undefined;
-    const rvcontinue = cursor
-      ? decodeRevisionsCursor(
-          cursor,
-          {
-            title,
-            language,
-            direction,
-            start: range.start,
-            end: range.end,
-          },
-          ctx,
+    let decodedCountCursor: DecodedRevisionsCountCursor | undefined;
+    let rowRvContinue: string | undefined;
+    if (cursor) {
+      const binding = { title, language, direction, start: range.start, end: range.end };
+      if (countBy) {
+        decodedCountCursor = decodeRevisionsCountCursor(cursor, { ...binding, countBy }, ctx);
+      } else {
+        rowRvContinue = decodeRevisionsCursor(cursor, binding, ctx);
+      }
+    }
+
+    const bounds = countBy
+      ? mapCountRevisionBounds(
+          direction,
+          range.start,
+          range.end,
+          decodedCountCursor?.mode === 'boundary' ? decodedCountCursor.resumeAt : undefined,
         )
-      : undefined;
+      : mapRevisionBounds(direction, range.start, range.end);
+
+    const initialRvContinue = countBy
+      ? decodedCountCursor?.mode === 'continue'
+        ? decodedCountCursor.rvcontinue
+        : undefined
+      : rowRvContinue;
 
     const params: Record<string, string> = {
       action: 'query',
@@ -5974,11 +7236,11 @@ export class WikipediaService {
       inprop: 'url',
       redirects: 'true',
       ...(!range.empty && {
-        rvprop: 'ids|timestamp|user|comment|size|flags|tags',
+        rvprop: countBy ? 'timestamp' : 'ids|timestamp|user|comment|size|flags|tags',
         rvdir: direction,
         rvlimit: String(appliedLimit),
-        ...mapRevisionBounds(direction, range.start, range.end),
-        ...(rvcontinue && { rvcontinue }),
+        ...bounds,
+        ...(initialRvContinue && { rvcontinue: initialRvContinue }),
       }),
     };
 
@@ -5999,7 +7261,18 @@ export class WikipediaService {
       throw actionApiError(rawBody.error, language, title);
     };
 
-    let raw = await this.actionGet<ActionRevisionsRaw>(language, params, ctx);
+    const deadlineAt = countBy && !range.empty ? Date.now() + REQUEST_DEADLINE_MS : undefined;
+    const nextRequestOptions = (): { deadlineMs?: number } => {
+      ctx.signal?.throwIfAborted();
+      if (deadlineAt === undefined) return {};
+      const left = deadlineAt - Date.now();
+      if (left <= 0) {
+        throw timeout('Wikipedia revisions count exceeded the request deadline.');
+      }
+      return { deadlineMs: left };
+    };
+
+    let raw = await this.actionGet<ActionRevisionsRaw>(language, params, ctx, nextRequestOptions());
     checkRevisionsError(raw);
     if (!raw.query) {
       throw serviceUnavailable('Unexpected response shape from Wikipedia revisions API.');
@@ -6015,6 +7288,7 @@ export class WikipediaService {
         language,
         { ...params, titles: matched },
         ctx,
+        nextRequestOptions(),
       );
       checkRevisionsError(retryRaw);
       if (!retryRaw.query) {
@@ -6031,22 +7305,7 @@ export class WikipediaService {
 
     const resolvedTitle = page.title ?? ((matchedTitle ?? title).split('#', 1)[0] ?? title).trim();
     const redirect = redirectInfo(rawQuery.redirects);
-    const revisions = normalizeRevisionEntries(page.revisions ?? []);
-    const nextRvContinue = raw.continue?.rvcontinue;
-    const nextCursor = nextRvContinue
-      ? encodeRevisionsCursor({
-          title,
-          ...(resolvedTitle !== title && { resolvedTitle }),
-          language,
-          direction,
-          ...(range.start && { start: range.start }),
-          ...(range.end && { end: range.end }),
-          rvcontinue: nextRvContinue,
-          limit: appliedLimit,
-        })
-      : undefined;
-
-    return {
+    const baseResult = {
       title: resolvedTitle,
       ...(matchedTitle && { matchedTitle }),
       ...(page.pageid !== undefined && { pageid: page.pageid }),
@@ -6056,11 +7315,138 @@ export class WikipediaService {
       direction,
       ...(range.start && { start: range.start }),
       ...(range.end && { end: range.end }),
-      revisions,
-      ...(nextCursor && { nextCursor }),
       language,
       requestedLimit,
       appliedLimit,
+    };
+    const cursorTarget = {
+      title,
+      ...(resolvedTitle !== title && { resolvedTitle }),
+      language,
+      direction,
+      ...(range.start && { start: range.start }),
+      ...(range.end && { end: range.end }),
+    };
+
+    if (countBy) {
+      if (range.empty) {
+        return {
+          ...baseResult,
+          countBy,
+          totalEdits: 0,
+          counts: [],
+          revisions: [],
+        };
+      }
+
+      const buckets = new Map<string, number>();
+      accumulateRevisionCounts(page.revisions ?? [], countBy, buckets);
+
+      let nextRvContinue = raw.continue?.rvcontinue;
+      let prevRvContinue = initialRvContinue;
+      if (nextRvContinue && nextRvContinue === prevRvContinue) {
+        throw serviceUnavailable(
+          'Wikipedia revisions API returned a duplicate continuation token.',
+        );
+      }
+      let requestsMade = 1;
+
+      while (nextRvContinue && requestsMade < REVISION_COUNT_MAX_REQUESTS) {
+        prevRvContinue = nextRvContinue;
+        const followUpParams: Record<string, string> = {
+          action: 'query',
+          titles: resolvedTitle,
+          prop: 'revisions',
+          redirects: 'true',
+          rvprop: 'timestamp',
+          rvdir: direction,
+          rvlimit: String(PAGE_MAX_LIMIT),
+          ...bounds,
+          rvcontinue: nextRvContinue,
+        };
+
+        const nextRaw = await this.actionGet<ActionRevisionsRaw>(
+          language,
+          followUpParams,
+          ctx,
+          nextRequestOptions(),
+        );
+        checkRevisionsError(nextRaw);
+        if (!nextRaw.query) {
+          throw serviceUnavailable('Unexpected response shape from Wikipedia revisions API.');
+        }
+        const nextPage = nameablePageEntry(resolvedTitle, nextRaw.query);
+        if (!nextPage || isPageMissing(nextPage)) {
+          throw articleNotFoundError(title, language);
+        }
+        accumulateRevisionCounts(nextPage.revisions ?? [], countBy, buckets);
+        nextRvContinue = nextRaw.continue?.rvcontinue;
+        if (nextRvContinue && nextRvContinue === prevRvContinue) {
+          throw serviceUnavailable(
+            'Wikipedia revisions API returned a duplicate continuation token.',
+          );
+        }
+        requestsMade += 1;
+      }
+
+      const counts: RevisionCountBucket[] = [];
+      let totalEdits = 0;
+      for (const [date, edits] of buckets) {
+        counts.push({ date, edits });
+        totalEdits += edits;
+      }
+
+      let nextCursor: string | undefined;
+      let countPeriodPartial: boolean | undefined;
+
+      if (nextRvContinue) {
+        if (counts.length >= 2) {
+          const trailing = counts.pop();
+          if (trailing) {
+            totalEdits -= trailing.edits;
+            nextCursor = encodeRevisionsCountCursor({
+              ...cursorTarget,
+              countBy,
+              resumeAt: periodResumeBoundary(trailing.date, countBy, direction),
+              limit: PAGE_MAX_LIMIT,
+            });
+          }
+        } else {
+          countPeriodPartial = counts.length === 1;
+          nextCursor = encodeRevisionsCountCursor({
+            ...cursorTarget,
+            countBy,
+            rvcontinue: nextRvContinue,
+            limit: PAGE_MAX_LIMIT,
+          });
+        }
+      }
+
+      return {
+        ...baseResult,
+        countBy,
+        totalEdits,
+        counts,
+        ...(countPeriodPartial && { countPeriodPartial }),
+        revisions: [],
+        ...(nextCursor && { nextCursor }),
+      };
+    }
+
+    const revisions = normalizeRevisionEntries(page.revisions ?? []);
+    const nextRvContinue = raw.continue?.rvcontinue;
+    const nextCursor = nextRvContinue
+      ? encodeRevisionsCursor({
+          ...cursorTarget,
+          rvcontinue: nextRvContinue,
+          limit: appliedLimit,
+        })
+      : undefined;
+
+    return {
+      ...baseResult,
+      revisions,
+      ...(nextCursor && { nextCursor }),
     };
   }
 }

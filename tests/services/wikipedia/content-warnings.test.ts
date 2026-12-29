@@ -223,6 +223,33 @@ describe('extractContentWarnings', () => {
     ]);
   });
 
+  it('honors CSS display cascade, !important, quotes, entities, comments, and custom properties (#135)', () => {
+    const html = [
+      // Restored heading and banner survive when display:none is overridden.
+      '<h2 style="display:none; display:block">Restored <span style="display:none; display:inline-block">Section</span></h2>',
+      '<table class="ambox ambox-content" style="display:none; display:table"><tr><td class="mbox-text"><div class="mbox-text-span">Overridden <span style="display:none !important; display:inline-block !important">important</span> <span style="display:inline-block !important; display:none">plain-later</span> <span style="--x-display:none">custom-prop</span> <span style="/* display:none; */ display:inline">commented</span>. <span class="date-container"><span class="date" style=\'display:none; display:inline\'>April 2026</span></span></div></td></tr></table>',
+      // Truly hidden banners and elements stay dropped.
+      '<table class="ambox ambox-delete" style="display:none; padding:0"><tr><td class="mbox-text">Still hidden plain.</td></tr></table>',
+      '<table class="ambox ambox-delete" style="display:none !important; display:table"><tr><td class="mbox-text">Still hidden important.</td></tr></table>',
+      '<table class="ambox ambox-delete" style=\'display:none\'><tr><td class="mbox-text">Still hidden single-quoted.</td></tr></table>',
+      '<table class="ambox ambox-delete" style="display&#58;none"><tr><td class="mbox-text">Still hidden entity-encoded.</td></tr></table>',
+      '<table class="ambox ambox-content" style="display&#58;none; display&#58;table"><tr><td class="mbox-text">Entity restored <span style="display:none; display: ;">empty-override-hidden</span>.</td></tr></table>',
+    ].join('');
+    expect(extractContentWarnings(html)).toEqual([
+      {
+        type: 'ambox-content',
+        text: 'Overridden important plain-later custom-prop commented.',
+        date: 'April 2026',
+        section: 'Restored Section',
+      },
+      {
+        type: 'ambox-content',
+        text: 'Entity restored .',
+        section: 'Restored Section',
+      },
+    ]);
+  });
+
   describe('linear-time scanner bounds', () => {
     it('stays linear on repeated unclosed <table class="ambox tags without closing >', () => {
       expectLinearGrowth(
@@ -270,6 +297,21 @@ describe('extractContentWarnings', () => {
         extractContentWarnings,
         (size) =>
           `<table class="ambox ambox-content"><td class="mbox-text"><div class="mbox-text-span">${'  \r\n'.repeat(size)}word</div></td></table>`,
+        1_250,
+      );
+    }, 0);
+
+    it('stays linear on repeated inline-style declarations and unclosed CSS comments (#135)', () => {
+      expectLinearGrowth(
+        extractContentWarnings,
+        (size) =>
+          `<table class="ambox ambox-content" style="${'display:none;display:table;'.repeat(size)}"><td class="mbox-text">x</td></table>`,
+        500,
+      );
+      expectLinearGrowth(
+        extractContentWarnings,
+        (size) =>
+          `<table class="ambox ambox-content" style="${'/* '.repeat(size)}display:none"><td class="mbox-text">x</td></table>`,
         1_250,
       );
     }, 0);

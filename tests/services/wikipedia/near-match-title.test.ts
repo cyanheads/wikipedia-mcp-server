@@ -607,7 +607,7 @@ describe('near-match title resolution (#118) — all 7 title-taking tools', () =
       name: 'wikipedia_get_sections',
       run: () => runToolContract(wikipediaGetSections, { title: 'great seattle fire' }),
       titleKey: 'title',
-      expectedCalls: 3, // parse miss + nearmatch + parse hit
+      expectedCalls: 5, // parse miss + parallel flagged miss + nearmatch + parse hit + flagged re-lookup
     },
     {
       name: 'wikipedia_get_languages',
@@ -619,7 +619,7 @@ describe('near-match title resolution (#118) — all 7 title-taking tools', () =
       name: 'wikipedia_get_references',
       run: () => runToolContract(wikipediaGetReferences, { title: 'great seattle fire' }),
       titleKey: 'title',
-      expectedCalls: 3, // parse miss + nearmatch + parse hit
+      expectedCalls: 5, // parse miss + parallel flagged miss + nearmatch + parse hit + flagged re-lookup
     },
     {
       name: 'wikipedia_get_revisions',
@@ -689,7 +689,7 @@ describe('near-match title resolution (#118) — all 7 title-taking tools', () =
       run: () => runToolContract(wikipediaGetSections, { title: 'THE GREAT GATSBY' }),
       hasRedirectField: true,
       titleKey: 'title',
-      expectedCalls: 3,
+      expectedCalls: 5, // parse miss + parallel flagged miss + nearmatch + parse hit + flagged re-lookup
     },
     {
       name: 'wikipedia_get_languages',
@@ -703,7 +703,7 @@ describe('near-match title resolution (#118) — all 7 title-taking tools', () =
       run: () => runToolContract(wikipediaGetReferences, { title: 'THE GREAT GATSBY' }),
       hasRedirectField: true,
       titleKey: 'title',
-      expectedCalls: 3,
+      expectedCalls: 5, // parse miss + parallel flagged miss + nearmatch + parse hit + flagged re-lookup
     },
     {
       name: 'wikipedia_get_revisions',
@@ -822,12 +822,12 @@ describe('guards, degradation, cancellation, and edge compositions (#118)', () =
       expect(sections.structuredContent).toMatchObject({
         error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } },
       });
-      // parse miss + #102 query + nearmatch = 3 calls, 0 retry parse calls!
-      expect(http.calls.map((c) => new URL(c.request.url).searchParams.get('action'))).toEqual([
-        'parse',
-        'query',
-        'query',
-      ]);
+      // parse miss + #102 query + nearmatch = 3 non-flagged calls (plus 1 parallel prop=flagged), 0 retry parse calls!
+      expect(
+        http.calls
+          .filter((c) => new URL(c.request.url).searchParams.get('prop') !== 'flagged')
+          .map((c) => new URL(c.request.url).searchParams.get('action')),
+      ).toEqual(['parse', 'query', 'query']);
       expect(http.calls.filter(({ request }) => isNearMatch(request))).toHaveLength(1);
     }
   });
@@ -846,13 +846,12 @@ describe('guards, degradation, cancellation, and edge compositions (#118)', () =
     expect(sections.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } },
     });
-    // parse miss + #102 query + nearmatch + 1 retry parse (no second #102 lookup, no second nearmatch)
-    expect(http.calls.map((c) => new URL(c.request.url).searchParams.get('action'))).toEqual([
-      'parse',
-      'query',
-      'query',
-      'parse',
-    ]);
+    // parse miss + #102 query + nearmatch + 1 retry parse (plus 1 parallel prop=flagged; no second #102 lookup, no second nearmatch)
+    expect(
+      http.calls
+        .filter((c) => new URL(c.request.url).searchParams.get('prop') !== 'flagged')
+        .map((c) => new URL(c.request.url).searchParams.get('action')),
+    ).toEqual(['parse', 'query', 'query', 'parse']);
     expect(http.calls.filter(({ request }) => isNearMatch(request))).toHaveLength(1);
   });
 
@@ -888,13 +887,12 @@ describe('guards, degradation, cancellation, and edge compositions (#118)', () =
     expect(res.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } },
     });
-    // parse(電磁感應) + query(#102 → 已刪除) + parse(已刪除) + nearmatch(→ 已刪除, skipped!)
-    expect(http.calls.map((c) => new URL(c.request.url).searchParams.get('action'))).toEqual([
-      'parse',
-      'query',
-      'parse',
-      'query',
-    ]);
+    // parse(電磁感應) + query(#102 → 已刪除) + parse(已刪除) + nearmatch(→ 已刪除, skipped!), plus 1 parallel prop=flagged
+    expect(
+      http.calls
+        .filter((c) => new URL(c.request.url).searchParams.get('prop') !== 'flagged')
+        .map((c) => new URL(c.request.url).searchParams.get('action')),
+    ).toEqual(['parse', 'query', 'parse', 'query']);
   });
 
   it.each(['zzqqxxyyvv', 'great seattle fires'])(
@@ -1157,8 +1155,8 @@ describe('guards, degradation, cancellation, and edge compositions (#118)', () =
       title: 'Great Seattle Fire',
       notice: expect.stringContaining('Great Seattle Fire'),
     });
-    // parse miss + nearmatch + parse hit (empty toc) + getArticleFull("Great Seattle Fire") = 4 calls, 1 nearmatch
-    expect(http.calls).toHaveLength(4);
+    // parse miss + parallel flagged miss + nearmatch + parse hit (empty toc) + flagged re-lookup + getArticleFull("Great Seattle Fire") = 6 calls, 1 nearmatch, 0 revids
+    expect(http.calls).toHaveLength(6);
     expect(http.calls.filter(({ request }) => isNearMatch(request))).toHaveLength(1);
   });
 

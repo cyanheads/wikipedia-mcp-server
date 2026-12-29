@@ -13,11 +13,18 @@ import {
 import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
+  accumulateRevisionCounts,
+  decodeRevisionsCountCursor,
   decodeRevisionsCursor,
+  encodeRevisionsCountCursor,
   encodeRevisionsCursor,
+  mapCountRevisionBounds,
   mapRevisionBounds,
   normalizeRevisionEntries,
   parseRevisionDateRange,
+  periodResumeBoundary,
+  REVISION_COUNT_MAX_REQUESTS,
+  revisionPeriodKey,
 } from '@/services/wikipedia/revisions.js';
 import {
   type EditionIndex,
@@ -1146,5 +1153,1093 @@ describe('WikipediaService.getRevisions', () => {
     });
     expect('tags' in res.revisions[3]!).toBe(false);
     expect('tags' in res.revisions[4]!).toBe(false);
+  });
+});
+
+describe('count_by domain helpers (#138)', () => {
+  const ctx = createMockContext();
+
+  it('extracts UTC day/month period keys, preserves arrival order, and rejects invalid timestamps', () => {
+    const dayBuckets = new Map<string, number>();
+    accumulateRevisionCounts(
+      [
+        { timestamp: '2026-08-27T17:47:49Z' },
+        { timestamp: '2026-08-26T21:16:05.250z' },
+        { timestamp: '2026-08-26t00:00:00Z' },
+        { timestamp: '2026-07-20T23:59:59Z' },
+      ],
+      'day',
+      dayBuckets,
+    );
+    expect([...dayBuckets.entries()]).toEqual([
+      ['2026-08-27', 1],
+      ['2026-08-26', 2],
+      ['2026-07-20', 1],
+    ]);
+
+    const monthBuckets = new Map<string, number>();
+    accumulateRevisionCounts(
+      [
+        { timestamp: '2026-07-01T00:00:00Z' },
+        { timestamp: '2026-07-20T12:00:00Z' },
+        { timestamp: '2026-08-01T00:00:00Z' },
+      ],
+      'month',
+      monthBuckets,
+    );
+    expect([...monthBuckets.entries()]).toEqual([
+      ['2026-07', 2],
+      ['2026-08', 1],
+    ]);
+
+    for (const bad of [
+      {},
+      { timestamp: '' },
+      { timestamp: 'not-a-timestamp' },
+      { timestamp: '2026-07-01T12:00:00+02:00' },
+      { timestamp: '2026-02-30T00:00:00Z' },
+      { timestamp: '2026-07-01T24:00:00Z' },
+    ]) {
+      expect(() => revisionPeriodKey(bad, 'day')).toThrowError(
+        expect.objectContaining({ code: JsonRpcErrorCode.ServiceUnavailable }),
+      );
+    }
+  });
+
+  it('computes exact UTC resume boundaries for day and month periods including leap years', () => {
+    expect(periodResumeBoundary('2026-07-20', 'day', 'older')).toBe('2026-07-20T23:59:59Z');
+    expect(periodResumeBoundary('2026-07-20', 'day', 'newer')).toBe('2026-07-20T00:00:00Z');
+    expect(periodResumeBoundary('2026-07', 'month', 'older')).toBe('2026-07-31T23:59:59Z');
+    expect(periodResumeBoundary('2026-04', 'month', 'older')).toBe('2026-04-30T23:59:59Z');
+    expect(periodResumeBoundary('2024-02', 'month', 'older')).toBe('2024-02-29T23:59:59Z');
+    expect(periodResumeBoundary('2026-02', 'month', 'older')).toBe('2026-02-28T23:59:59Z');
+    expect(periodResumeBoundary('1900-02', 'month', 'older')).toBe('1900-02-28T23:59:59Z');
+    expect(periodResumeBoundary('2000-02', 'month', 'older')).toBe('2000-02-29T23:59:59Z');
+    expect(periodResumeBoundary('2024-02', 'month', 'newer')).toBe('2024-02-01T00:00:00Z');
+  });
+
+  it('clamps resumeAt into caller [start, end] bounds for both directions', () => {
+    expect(
+      mapCountRevisionBounds(
+        'older',
+        '2026-07-01T08:00:00Z',
+        '2026-07-31T16:00:00Z',
+        '2026-07-15T23:59:59Z',
+      ),
+    ).toEqual({
+      rvstart: '2026-07-15T23:59:59Z',
+      rvend: '2026-07-01T08:00:00Z',
+    });
+
+    // Clamped to end when resumeAt exceeds sub-day upper bound
+    expect(
+      mapCountRevisionBounds(
+        'older',
+        '2026-07-01T08:00:00Z',
+        '2026-07-15T12:00:00Z',
+        '2026-07-15T23:59:59Z',
+      ),
+    ).toEqual({
+      rvstart: '2026-07-15T12:00:00Z',
+      rvend: '2026-07-01T08:00:00Z',
+    });
+
+    // Clamped to start when resumeAt precedes sub-day lower bound
+    expect(
+      mapCountRevisionBounds(
+        'newer',
+        '2026-07-15T12:00:00Z',
+        '2026-07-31T16:00:00Z',
+        '2026-07-15T00:00:00Z',
+      ),
+    ).toEqual({
+      rvstart: '2026-07-15T12:00:00Z',
+      rvend: '2026-07-31T16:00:00Z',
+    });
+
+    // Open-ended bounds preserve resumeAt directly
+    expect(mapCountRevisionBounds('older', undefined, undefined, '2026-07-15T23:59:59Z')).toEqual({
+      rvstart: '2026-07-15T23:59:59Z',
+    });
+    expect(mapCountRevisionBounds('newer', undefined, undefined, '2026-07-15T00:00:00Z')).toEqual({
+      rvstart: '2026-07-15T00:00:00Z',
+    });
+  });
+
+  it('round-trips boundary and continue count cursors and rejects row/count and day/month mismatches', () => {
+    const boundaryToken = encodeRevisionsCountCursor({
+      title: 'NYC',
+      resolvedTitle: 'New York City',
+      language: 'en',
+      direction: 'older',
+      start: '2026-07-01T00:00:00Z',
+      end: '2026-08-31T23:59:59Z',
+      countBy: 'day',
+      resumeAt: '2026-07-15T23:59:59Z',
+      limit: 500,
+    });
+    const continueToken = encodeRevisionsCountCursor({
+      title: 'NYC',
+      resolvedTitle: 'New York City',
+      language: 'en',
+      direction: 'older',
+      start: '2026-07-01T00:00:00Z',
+      end: '2026-08-31T23:59:59Z',
+      countBy: 'month',
+      rvcontinue: '20260720194341|1365177835',
+      limit: 500,
+    });
+    const rowToken = encodeRevisionsCursor({
+      title: 'NYC',
+      resolvedTitle: 'New York City',
+      language: 'en',
+      direction: 'older',
+      start: '2026-07-01T00:00:00Z',
+      end: '2026-08-31T23:59:59Z',
+      rvcontinue: '20260720194341|1365177835',
+    });
+
+    const baseBinding = {
+      title: 'NYC',
+      language: 'en',
+      direction: 'older' as const,
+      start: '2026-07-01T00:00:00Z',
+      end: '2026-08-31T23:59:59Z',
+    };
+
+    expect(
+      decodeRevisionsCountCursor(boundaryToken, { ...baseBinding, countBy: 'day' }, ctx),
+    ).toEqual({ mode: 'boundary', resumeAt: '2026-07-15T23:59:59Z' });
+    expect(
+      decodeRevisionsCountCursor(
+        boundaryToken,
+        { ...baseBinding, title: 'New York City', language: 'EN', countBy: 'day' },
+        ctx,
+      ),
+    ).toEqual({ mode: 'boundary', resumeAt: '2026-07-15T23:59:59Z' });
+    expect(
+      decodeRevisionsCountCursor(continueToken, { ...baseBinding, countBy: 'month' }, ctx),
+    ).toEqual({ mode: 'continue', rvcontinue: '20260720194341|1365177835' });
+
+    // Cross-mode: row cursor in count mode, count cursors in row mode, day <-> month
+    expect(() =>
+      decodeRevisionsCountCursor(rowToken, { ...baseBinding, countBy: 'day' }, ctx),
+    ).toThrowError(
+      expect.objectContaining({
+        code: JsonRpcErrorCode.ValidationError,
+        data: expect.objectContaining({ reason: 'invalid_cursor' }),
+      }),
+    );
+    for (const countToken of [boundaryToken, continueToken]) {
+      expect(() => decodeRevisionsCursor(countToken, baseBinding, ctx)).toThrowError(
+        expect.objectContaining({
+          code: JsonRpcErrorCode.ValidationError,
+          data: expect.objectContaining({ reason: 'invalid_cursor' }),
+        }),
+      );
+    }
+    expect(() =>
+      decodeRevisionsCountCursor(boundaryToken, { ...baseBinding, countBy: 'month' }, ctx),
+    ).toThrowError(
+      expect.objectContaining({
+        code: JsonRpcErrorCode.ValidationError,
+        data: expect.objectContaining({ reason: 'invalid_cursor' }),
+      }),
+    );
+    expect(() =>
+      decodeRevisionsCountCursor(continueToken, { ...baseBinding, countBy: 'day' }, ctx),
+    ).toThrowError(
+      expect.objectContaining({
+        code: JsonRpcErrorCode.ValidationError,
+        data: expect.objectContaining({ reason: 'invalid_cursor' }),
+      }),
+    );
+
+    // Malformed payloads: both resumeAt & rvcontinue, neither, impossible date, foreign kind
+    const malformedPayloads = [
+      encodeCursor({
+        kind: 'wikipedia_revisions_count_v1',
+        offset: 0,
+        limit: 500,
+        title: 'NYC',
+        language: 'en',
+        direction: 'older',
+        countBy: 'day',
+        resumeAt: '2026-07-15T23:59:59Z',
+        rvcontinue: '20260715|1',
+      }),
+      encodeCursor({
+        kind: 'wikipedia_revisions_count_v1',
+        offset: 0,
+        limit: 500,
+        title: 'NYC',
+        language: 'en',
+        direction: 'older',
+        countBy: 'day',
+      }),
+      encodeCursor({
+        kind: 'wikipedia_revisions_count_v1',
+        offset: 0,
+        limit: 500,
+        title: 'NYC',
+        language: 'en',
+        direction: 'older',
+        countBy: 'day',
+        resumeAt: '2026-02-30T23:59:59Z',
+      }),
+      encodeCursor({ kind: 'wikipedia_references_v1', offset: 25, limit: 25 }),
+      'not-valid-base64!!!',
+    ];
+    for (const bad of malformedPayloads) {
+      expect(() =>
+        decodeRevisionsCountCursor(bad, { ...baseBinding, countBy: 'day' }, ctx),
+      ).toThrowError(
+        expect.objectContaining({
+          code: JsonRpcErrorCode.ValidationError,
+          data: expect.objectContaining({ reason: 'invalid_cursor' }),
+        }),
+      );
+    }
+  });
+});
+
+describe('WikipediaService.getRevisions count_by mode (#138)', () => {
+  /**
+   * Build an in-memory MediaWiki `prop=revisions` responder over a descending or ascending list
+   * of revision timestamps (page size 500), honoring `rvdir`, `rvstart`, `rvend`, and `rvcontinue`.
+   */
+  function buildTimestampResponder(
+    allTimestampsAscending: readonly string[],
+    meta: { pageid: number; title: string; fullurl: string; redirectFrom?: string },
+  ) {
+    // Store revisions with synthetic monotonic revids (1..N) matching ascending timestamp order.
+    const rowsAsc = allTimestampsAscending.map((timestamp, index) => ({
+      revid: index + 1,
+      timestamp,
+      token: `${timestamp.replaceAll('-', '').replaceAll(':', '').replaceAll('T', '').replaceAll('Z', '')}|${index + 1}`,
+    }));
+
+    return (req: Request) => {
+      const params = new URL(req.url).searchParams;
+      expect(params.get('rvprop')).toBe('timestamp');
+      expect(params.get('rvlimit')).toBe('500');
+      const dir = params.get('rvdir') === 'newer' ? 'newer' : 'older';
+      const rvstart = params.get('rvstart');
+      const rvend = params.get('rvend');
+      const rvcontinue = params.get('rvcontinue');
+
+      const ordered = dir === 'newer' ? rowsAsc : [...rowsAsc].reverse();
+      let filtered = ordered.filter((row) => {
+        if (dir === 'older') {
+          if (rvstart && row.timestamp > rvstart) return false;
+          if (rvend && row.timestamp < rvend) return false;
+        } else {
+          if (rvstart && row.timestamp < rvstart) return false;
+          if (rvend && row.timestamp > rvend) return false;
+        }
+        return true;
+      });
+
+      if (rvcontinue) {
+        const idx = filtered.findIndex((row) => row.token === rvcontinue);
+        filtered = idx >= 0 ? filtered.slice(idx) : [];
+      }
+
+      const slice = filtered.slice(0, 500);
+      const next = filtered[500];
+      const includeInfo = params.get('prop') === 'revisions|info';
+      const redirect =
+        meta.redirectFrom && params.get('titles') === meta.redirectFrom
+          ? [{ from: meta.redirectFrom, to: meta.title }]
+          : undefined;
+
+      return Response.json({
+        ...(next
+          ? { continue: { rvcontinue: next.token, continue: '||' } }
+          : { batchcomplete: true }),
+        query: {
+          ...(redirect && { redirects: redirect }),
+          pages: [
+            {
+              pageid: meta.pageid,
+              title: meta.title,
+              ...(includeInfo && { fullurl: meta.fullurl }),
+              ...(slice.length > 0 && {
+                revisions: slice.map((r) => ({ timestamp: r.timestamp })),
+              }),
+            },
+          ],
+        },
+      });
+    };
+  }
+
+  /** Generate `count` ascending timestamps inside a given `YYYY-MM-DD` UTC day starting at `startSec`. */
+  function generateDayTimestamps(day: string, count: number, startSec = 0): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const totalSec = startSec + i;
+      const hh = String(Math.floor(totalSec / 3600) % 24).padStart(2, '0');
+      const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+      const ss = String(totalSec % 60).padStart(2, '0');
+      out.push(`${day}T${hh}:${mm}:${ss}Z`);
+    }
+    return out;
+  }
+
+  it('aggregates across multiple pages using prop=revisions|info on page 1 and prop=revisions on follow-ups, ignoring limit', async () => {
+    const timestamps = [
+      ...generateDayTimestamps('2026-07-01', 43, 3600),
+      ...generateDayTimestamps('2026-07-15', 300, 3600),
+      ...generateDayTimestamps('2026-07-20', 556, 3600),
+      ...generateDayTimestamps('2026-08-26', 100, 3600),
+      ...generateDayTimestamps('2026-08-27', 44, 3600),
+    ];
+    const responder = buildTimestampResponder(timestamps, {
+      pageid: 75845879,
+      title: '2026 FIFA World Cup final',
+      fullurl: 'https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_final',
+    });
+
+    const http = createFetchMock([
+      { match: /en\.wikipedia\.org\/w\/api\.php/, respond: responder },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const svc = initService();
+    const ctx = createMockContext();
+
+    // Pass limit: 5 (must be ignored in favor of 500)
+    const olderDay = await svc.getRevisions(
+      {
+        title: '2026 FIFA World Cup final',
+        language: 'en',
+        start: '2026-07-01',
+        end: '2026-08-31',
+        direction: 'older',
+        limit: 5,
+        countBy: 'day',
+      },
+      ctx,
+    );
+
+    expect(http.calls).toHaveLength(3);
+    const p1Params = new URL(http.calls[0]!.request.url).searchParams;
+    const p2Params = new URL(http.calls[1]!.request.url).searchParams;
+    const p3Params = new URL(http.calls[2]!.request.url).searchParams;
+    expect(p1Params.get('prop')).toBe('revisions|info');
+    expect(p1Params.get('inprop')).toBe('url');
+    expect(p2Params.get('prop')).toBe('revisions');
+    expect(p2Params.get('inprop')).toBeNull();
+    expect(p3Params.get('prop')).toBe('revisions');
+
+    expect(olderDay).toMatchObject({
+      title: '2026 FIFA World Cup final',
+      pageid: 75845879,
+      url: 'https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_final',
+      direction: 'older',
+      countBy: 'day',
+      totalEdits: 1043,
+      revisions: [],
+      counts: [
+        { date: '2026-08-27', edits: 44 },
+        { date: '2026-08-26', edits: 100 },
+        { date: '2026-07-20', edits: 556 },
+        { date: '2026-07-15', edits: 300 },
+        { date: '2026-07-01', edits: 43 },
+      ],
+    });
+    expect(olderDay.nextCursor).toBeUndefined();
+    expect(olderDay.countPeriodPartial).toBeUndefined();
+
+    // Newer direction monthly rollup
+    const newerMonth = await svc.getRevisions(
+      {
+        title: '2026 FIFA World Cup final',
+        language: 'en',
+        start: '2026-07-01',
+        end: '2026-08-31',
+        direction: 'newer',
+        limit: 9999,
+        countBy: 'month',
+      },
+      ctx,
+    );
+    expect(newerMonth.countBy).toBe('month');
+    expect(newerMonth.totalEdits).toBe(1043);
+    expect(newerMonth.counts).toEqual([
+      { date: '2026-07', edits: 899 },
+      { date: '2026-08', edits: 144 },
+    ]);
+    expect(newerMonth.revisions).toEqual([]);
+    expect(newerMonth.nextCursor).toBeUndefined();
+  });
+
+  it('caps multi-period walks at 20 requests, drops the partial trailing period, and resumes via UTC boundary without splitting, skipping, or double-counting (older + newer + sub-day bounds + leap month)', async () => {
+    // 11,300 edits across 3 days: 2024-02-28 (3,500), 2024-02-29 (4,200), 2024-03-01 (3,600)
+    // Plus 2 edits outside the sub-day window to verify bounds clamping on resume.
+    const timestamps = [
+      '2024-02-28T01:00:00Z', // before sub-day start 2024-02-28T06:00:00Z
+      ...generateDayTimestamps('2024-02-28', 3500, 6 * 3600),
+      ...generateDayTimestamps('2024-02-29', 4200, 0),
+      ...generateDayTimestamps('2024-03-01', 3600, 0),
+      '2024-03-01T23:00:00Z', // after sub-day end 2024-03-01T18:00:00Z
+    ];
+    const responder = buildTimestampResponder(timestamps, {
+      pageid: 100,
+      title: 'Busy Article',
+      fullurl: 'https://en.wikipedia.org/wiki/Busy_Article',
+    });
+
+    const http = createFetchMock([
+      { match: /en\.wikipedia\.org\/w\/api\.php/, respond: responder },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const svc = initService();
+    const ctx = createMockContext();
+
+    // 1. direction: older, count_by: day with sub-day ISO start/end
+    const olderP1 = await svc.getRevisions(
+      {
+        title: 'Busy Article',
+        language: 'en',
+        start: '2024-02-28T06:00:00Z',
+        end: '2024-03-01T18:00:00Z',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+      },
+      ctx,
+    );
+    expect(http.calls).toHaveLength(REVISION_COUNT_MAX_REQUESTS);
+    // Page 1 saw 3,600 (03-01) + 4,200 (02-29) + 2,200 (partial 02-28) -> drops 02-28
+    expect(olderP1.counts).toEqual([
+      { date: '2024-03-01', edits: 3600 },
+      { date: '2024-02-29', edits: 4200 },
+    ]);
+    expect(olderP1.totalEdits).toBe(7800);
+    expect(olderP1.countPeriodPartial).toBeUndefined();
+    expect(olderP1.nextCursor).toBeDefined();
+
+    const callsBeforeP2 = http.calls.length;
+    const olderP2 = await svc.getRevisions(
+      {
+        title: 'Busy Article',
+        language: 'en',
+        start: '2024-02-28T06:00:00Z',
+        end: '2024-03-01T18:00:00Z',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+        cursor: olderP1.nextCursor,
+      },
+      ctx,
+    );
+    const p2FirstParams = new URL(http.calls[callsBeforeP2]!.request.url).searchParams;
+    expect(p2FirstParams.get('rvcontinue')).toBeNull();
+    expect(p2FirstParams.get('rvstart')).toBe('2024-02-28T23:59:59Z');
+    expect(p2FirstParams.get('rvend')).toBe('2024-02-28T06:00:00Z');
+    expect(olderP2.counts).toEqual([{ date: '2024-02-28', edits: 3500 }]);
+    expect(olderP2.totalEdits).toBe(3500);
+    expect(olderP2.nextCursor).toBeUndefined();
+
+    // 2. direction: newer, count_by: day with sub-day ISO start/end
+    const callsBeforeNewer = http.calls.length;
+    const newerP1 = await svc.getRevisions(
+      {
+        title: 'Busy Article',
+        language: 'en',
+        start: '2024-02-28T06:00:00Z',
+        end: '2024-03-01T18:00:00Z',
+        direction: 'newer',
+        limit: 25,
+        countBy: 'day',
+      },
+      ctx,
+    );
+    expect(http.calls.length - callsBeforeNewer).toBe(REVISION_COUNT_MAX_REQUESTS);
+    expect(newerP1.counts).toEqual([
+      { date: '2024-02-28', edits: 3500 },
+      { date: '2024-02-29', edits: 4200 },
+    ]);
+    expect(newerP1.totalEdits).toBe(7700);
+    expect(newerP1.nextCursor).toBeDefined();
+
+    const callsBeforeNewerP2 = http.calls.length;
+    const newerP2 = await svc.getRevisions(
+      {
+        title: 'Busy Article',
+        language: 'en',
+        start: '2024-02-28T06:00:00Z',
+        end: '2024-03-01T18:00:00Z',
+        direction: 'newer',
+        limit: 25,
+        countBy: 'day',
+        cursor: newerP1.nextCursor,
+      },
+      ctx,
+    );
+    const newerP2Params = new URL(http.calls[callsBeforeNewerP2]!.request.url).searchParams;
+    expect(newerP2Params.get('rvstart')).toBe('2024-03-01T00:00:00Z');
+    expect(newerP2Params.get('rvend')).toBe('2024-03-01T18:00:00Z');
+    expect(newerP2.counts).toEqual([{ date: '2024-03-01', edits: 3600 }]);
+    expect(newerP2.totalEdits).toBe(3600);
+    expect(newerP2.nextCursor).toBeUndefined();
+
+    // 3. direction: older, count_by: month across leap-year February 2024
+    const callsBeforeMonth = http.calls.length;
+    const monthP1 = await svc.getRevisions(
+      {
+        title: 'Busy Article',
+        language: 'en',
+        start: '2024-02-28T06:00:00Z',
+        end: '2024-03-01T18:00:00Z',
+        direction: 'older',
+        limit: 25,
+        countBy: 'month',
+      },
+      ctx,
+    );
+    expect(http.calls.length - callsBeforeMonth).toBe(REVISION_COUNT_MAX_REQUESTS);
+    expect(monthP1.counts).toEqual([{ date: '2024-03', edits: 3600 }]);
+    expect(monthP1.nextCursor).toBeDefined();
+
+    const callsBeforeMonthP2 = http.calls.length;
+    const monthP2 = await svc.getRevisions(
+      {
+        title: 'Busy Article',
+        language: 'en',
+        start: '2024-02-28T06:00:00Z',
+        end: '2024-03-01T18:00:00Z',
+        direction: 'older',
+        limit: 25,
+        countBy: 'month',
+        cursor: monthP1.nextCursor,
+      },
+      ctx,
+    );
+    const monthP2Params = new URL(http.calls[callsBeforeMonthP2]!.request.url).searchParams;
+    // Leap-year February resumes at 2024-02-29T23:59:59Z so Feb 29 edits are never skipped
+    expect(monthP2Params.get('rvstart')).toBe('2024-02-29T23:59:59Z');
+    expect(monthP2.counts).toEqual([{ date: '2024-02', edits: 7700 }]);
+    expect(monthP2.totalEdits).toBe(7700);
+    expect(monthP2.nextCursor).toBeUndefined();
+  });
+
+  it('completes cleanly without dropping a period when exactly 10,000 edits finish on request 20', async () => {
+    const timestamps = [
+      ...generateDayTimestamps('2026-07-19', 4000, 0),
+      ...generateDayTimestamps('2026-07-20', 6000, 0),
+    ];
+    const responder = buildTimestampResponder(timestamps, {
+      pageid: 101,
+      title: 'Exact Ten Thousand',
+      fullurl: 'https://en.wikipedia.org/wiki/Exact_Ten_Thousand',
+    });
+
+    const http = createFetchMock([
+      { match: /en\.wikipedia\.org\/w\/api\.php/, respond: responder },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const res = await initService().getRevisions(
+      {
+        title: 'Exact Ten Thousand',
+        language: 'en',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+      },
+      createMockContext(),
+    );
+    expect(http.calls).toHaveLength(REVISION_COUNT_MAX_REQUESTS);
+    expect(res.totalEdits).toBe(10000);
+    expect(res.counts).toEqual([
+      { date: '2026-07-20', edits: 6000 },
+      { date: '2026-07-19', edits: 4000 },
+    ]);
+    expect(res.nextCursor).toBeUndefined();
+    expect(res.countPeriodPartial).toBeUndefined();
+  });
+
+  it('stops at 20 requests with countPeriodPartial and rvcontinue cursor when a single period exceeds 10,000 edits', async () => {
+    const timestamps = [
+      ...generateDayTimestamps('2026-07-19', 200, 0),
+      ...generateDayTimestamps('2026-07-20', 11200, 0),
+    ];
+    const responder = buildTimestampResponder(timestamps, {
+      pageid: 102,
+      title: 'High Churn Sandbox',
+      fullurl: 'https://en.wikipedia.org/wiki/High_Churn_Sandbox',
+    });
+
+    const http = createFetchMock([
+      { match: /en\.wikipedia\.org\/w\/api\.php/, respond: responder },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const svc = initService();
+    const ctx = createMockContext();
+
+    const p1 = await svc.getRevisions(
+      {
+        title: 'High Churn Sandbox',
+        language: 'en',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+      },
+      ctx,
+    );
+    expect(http.calls).toHaveLength(REVISION_COUNT_MAX_REQUESTS);
+    expect(p1.counts).toEqual([{ date: '2026-07-20', edits: 10000 }]);
+    expect(p1.totalEdits).toBe(10000);
+    expect(p1.countPeriodPartial).toBe(true);
+    expect(p1.nextCursor).toBeDefined();
+
+    const callsBeforeP2 = http.calls.length;
+    const p2 = await svc.getRevisions(
+      {
+        title: 'High Churn Sandbox',
+        language: 'en',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+        cursor: p1.nextCursor,
+      },
+      ctx,
+    );
+    const p2FirstParams = new URL(http.calls[callsBeforeP2]!.request.url).searchParams;
+    expect(p2FirstParams.get('rvcontinue')).toBeTruthy();
+    expect(p2.counts).toEqual([
+      { date: '2026-07-20', edits: 1200 },
+      { date: '2026-07-19', edits: 200 },
+    ]);
+    expect(p2.totalEdits).toBe(1400);
+    expect(p2.countPeriodPartial).toBeUndefined();
+    expect(p2.nextCursor).toBeUndefined();
+  });
+
+  it('chains a single-period rvcontinue cursor into a boundary cursor and then finishes without losing or double-counting edits', async () => {
+    // 2026-07-20: 11,500 edits (>10,000), 2026-07-19: 9,000 edits, 2026-07-18: 500 edits
+    const timestamps = [
+      ...generateDayTimestamps('2026-07-18', 500, 0),
+      ...generateDayTimestamps('2026-07-19', 9000, 0),
+      ...generateDayTimestamps('2026-07-20', 11500, 0),
+    ];
+    const responder = buildTimestampResponder(timestamps, {
+      pageid: 103,
+      title: 'Chained Churn',
+      fullurl: 'https://en.wikipedia.org/wiki/Chained_Churn',
+    });
+
+    const http = createFetchMock([
+      { match: /en\.wikipedia\.org\/w\/api\.php/, respond: responder },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const svc = initService();
+    const ctx = createMockContext();
+
+    // Call 1: 20 reqs all inside 2026-07-20 -> partial rvcontinue cursor
+    const c1 = await svc.getRevisions(
+      { title: 'Chained Churn', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
+      ctx,
+    );
+    expect(c1.counts).toEqual([{ date: '2026-07-20', edits: 10000 }]);
+    expect(c1.countPeriodPartial).toBe(true);
+    expect(c1.nextCursor).toBeDefined();
+
+    // Call 2: 20 reqs = 1,500 remaining in 07-20 + 8,500 partial in 07-19 -> holds back 07-19 with boundary cursor
+    const c2 = await svc.getRevisions(
+      {
+        title: 'Chained Churn',
+        language: 'en',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+        cursor: c1.nextCursor,
+      },
+      ctx,
+    );
+    expect(c2.counts).toEqual([{ date: '2026-07-20', edits: 1500 }]);
+    expect(c2.countPeriodPartial).toBeUndefined();
+    expect(c2.nextCursor).toBeDefined();
+
+    // Call 3: boundary resume counts full 9,000 of 07-19 + 500 of 07-18 (19 requests) and finishes
+    const c3 = await svc.getRevisions(
+      {
+        title: 'Chained Churn',
+        language: 'en',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+        cursor: c2.nextCursor,
+      },
+      ctx,
+    );
+    expect(c3.counts).toEqual([
+      { date: '2026-07-19', edits: 9000 },
+      { date: '2026-07-18', edits: 500 },
+    ]);
+    expect(c3.nextCursor).toBeUndefined();
+
+    // Reconcile totals across all 3 pages
+    const merged = new Map<string, number>();
+    for (const page of [c1, c2, c3]) {
+      for (const bucket of page.counts ?? []) {
+        merged.set(bucket.date, (merged.get(bucket.date) ?? 0) + bucket.edits);
+      }
+    }
+    expect([...merged.entries()]).toEqual([
+      ['2026-07-20', 11500],
+      ['2026-07-19', 9000],
+      ['2026-07-18', 500],
+    ]);
+  });
+
+  it('handles empty window and 1-request prop=info subsecond-empty range in count_by mode', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'info',
+        respond: (req) => {
+          const params = new URL(req.url).searchParams;
+          expect([...params.keys()].some((k) => k.startsWith('rv'))).toBe(false);
+          return Response.json({
+            query: {
+              pages: [
+                {
+                  pageid: 75845879,
+                  title: '2026 FIFA World Cup final',
+                  fullurl: 'https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_final',
+                },
+              ],
+            },
+          });
+        },
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'revisions|info',
+        respond: Response.json({
+          batchcomplete: true,
+          query: {
+            pages: [
+              {
+                pageid: 75845879,
+                title: '2026 FIFA World Cup final',
+                fullurl: 'https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_final',
+              },
+            ],
+          },
+        }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const svc = initService();
+    const ctx = createMockContext();
+
+    const emptyWindow = await svc.getRevisions(
+      {
+        title: '2026 FIFA World Cup final',
+        language: 'en',
+        start: '2010-01-01',
+        end: '2010-01-31',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+      },
+      ctx,
+    );
+    expect(emptyWindow).toMatchObject({
+      title: '2026 FIFA World Cup final',
+      countBy: 'day',
+      totalEdits: 0,
+      counts: [],
+      revisions: [],
+    });
+    expect(emptyWindow.nextCursor).toBeUndefined();
+
+    const instant = '2019-06-16T03:07:13.5Z';
+    const subsecondEmpty = await svc.getRevisions(
+      {
+        title: '2026 FIFA World Cup final',
+        language: 'en',
+        start: instant,
+        end: instant,
+        direction: 'older',
+        limit: 501,
+        countBy: 'month',
+      },
+      ctx,
+    );
+    expect(subsecondEmpty).toMatchObject({
+      title: '2026 FIFA World Cup final',
+      countBy: 'month',
+      totalEdits: 0,
+      counts: [],
+      revisions: [],
+    });
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('handles redirects and near-match fallback cleanly on request 1 in count_by mode', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('titles') === 'NYC',
+        respond: Response.json({
+          continue: { rvcontinue: '20261202000000|2', continue: '||info' },
+          query: {
+            redirects: [{ from: 'NYC', to: 'New York City', tofragment: 'History' }],
+            pages: [
+              {
+                pageid: 645042,
+                title: 'New York City',
+                fullurl: 'https://en.wikipedia.org/wiki/New_York_City',
+                revisions: [{ timestamp: '2026-12-08T00:29:38Z' }],
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (req) =>
+          new URL(req.url).searchParams.get('titles') === 'New York City' &&
+          new URL(req.url).searchParams.get('rvcontinue') === '20261202000000|2',
+        respond: (req) => {
+          expect(new URL(req.url).searchParams.get('prop')).toBe('revisions');
+          return Response.json({
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 645042,
+                  title: 'New York City',
+                  revisions: [
+                    { timestamp: '2026-12-02T07:24:09Z' },
+                    { timestamp: '2026-12-02T07:23:33Z' },
+                  ],
+                },
+              ],
+            },
+          });
+        },
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('titles') === 'great seattle fire',
+        respond: Response.json({
+          query: { pages: [{ ns: 0, title: 'Great seattle fire', missing: true }] },
+        }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('srwhat') === 'nearmatch',
+        respond: Response.json({
+          query: { search: [{ title: 'Great Seattle Fire' }] },
+        }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('titles') === 'Great Seattle Fire',
+        respond: Response.json({
+          batchcomplete: true,
+          query: {
+            pages: [
+              {
+                pageid: 787457,
+                title: 'Great Seattle Fire',
+                fullurl: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire',
+                revisions: [{ timestamp: '2026-07-01T04:31:55Z' }],
+              },
+            ],
+          },
+        }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const svc = initService();
+    const ctx = createMockContext();
+
+    const redirected = await svc.getRevisions(
+      { title: 'NYC', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
+      ctx,
+    );
+    expect(redirected).toMatchObject({
+      title: 'New York City',
+      redirectedFrom: 'NYC',
+      redirectSection: 'History',
+      url: 'https://en.wikipedia.org/wiki/New_York_City',
+      totalEdits: 3,
+      counts: [
+        { date: '2026-12-08', edits: 1 },
+        { date: '2026-12-02', edits: 2 },
+      ],
+      revisions: [],
+    });
+
+    const nearMatched = await svc.getRevisions(
+      {
+        title: 'great seattle fire',
+        language: 'en',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+      },
+      ctx,
+    );
+    expect(nearMatched).toMatchObject({
+      title: 'Great Seattle Fire',
+      matchedTitle: 'Great Seattle Fire',
+      totalEdits: 1,
+      counts: [{ date: '2026-07-01', edits: 1 }],
+      revisions: [],
+    });
+  });
+
+  it('propagates ctx.signal cancellation, enforces the shared loop deadline, and rejects duplicate rvcontinue or badcontinue mid-loop', async () => {
+    const controller = new AbortController();
+    let callCount = 0;
+    const httpAbort = createFetchMock([
+      {
+        match: /en\.wikipedia\.org\/w\/api\.php/,
+        respond: () => {
+          callCount += 1;
+          controller.abort();
+          return Response.json({
+            continue: { rvcontinue: '20260719000000|10' },
+            query: {
+              pages: [
+                {
+                  pageid: 1,
+                  title: 'Cat',
+                  revisions: [{ timestamp: '2026-07-20T00:00:00Z' }],
+                },
+              ],
+            },
+          });
+        },
+      },
+    ]);
+    httpAbort.install();
+    onTestFinished(() => httpAbort.restore());
+
+    const svc = initService();
+    await expect(
+      svc.getRevisions(
+        { title: 'Cat', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
+        { ...createMockContext(), signal: controller.signal },
+      ),
+    ).rejects.toThrow();
+    expect(callCount).toBe(1);
+    httpAbort.restore();
+
+    // Shared loop deadline expiry between page 1 and page 2 (fake timers — no wall-clock sleep)
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const httpDeadline = createFetchMock([
+      {
+        match: /en\.wikipedia\.org\/w\/api\.php/,
+        respond: () => {
+          vi.advanceTimersByTime(31_000);
+          return Response.json({
+            continue: { rvcontinue: '20260719000000|10' },
+            query: {
+              pages: [
+                {
+                  pageid: 1,
+                  title: 'Cat',
+                  revisions: [{ timestamp: '2026-07-20T00:00:00Z' }],
+                },
+              ],
+            },
+          });
+        },
+      },
+    ]);
+    httpDeadline.install();
+    onTestFinished(() => httpDeadline.restore());
+
+    await expect(
+      svc.getRevisions(
+        { title: 'Cat', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.Timeout });
+    expect(httpDeadline.calls).toHaveLength(1);
+    httpDeadline.restore();
+    vi.useRealTimers();
+
+    // Duplicate rvcontinue fails ServiceUnavailable without looping
+    const httpDup = createFetchMock([
+      {
+        match: /en\.wikipedia\.org\/w\/api\.php/,
+        respond: () =>
+          Response.json({
+            continue: { rvcontinue: '20260719000000|10' },
+            query: {
+              pages: [
+                {
+                  pageid: 1,
+                  title: 'Cat',
+                  revisions: [{ timestamp: '2026-07-20T00:00:00Z' }],
+                },
+              ],
+            },
+          }),
+      },
+    ]);
+    httpDup.install();
+    onTestFinished(() => httpDup.restore());
+
+    await expect(
+      svc.getRevisions(
+        { title: 'Cat', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+    expect(httpDup.calls).toHaveLength(2);
+    httpDup.restore();
+
+    // Upstream badcontinue on page 2 fails invalid_cursor
+    const httpBad = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('rvcontinue') === null,
+        respond: Response.json({
+          continue: { rvcontinue: 'bad|token' },
+          query: {
+            pages: [
+              { pageid: 1, title: 'Cat', revisions: [{ timestamp: '2026-07-20T00:00:00Z' }] },
+            ],
+          },
+        }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('rvcontinue') === 'bad|token',
+        respond: Response.json({
+          error: { code: 'badcontinue', info: 'Invalid continue param.' },
+        }),
+      },
+    ]);
+    httpBad.install();
+    onTestFinished(() => httpBad.restore());
+
+    await expect(
+      svc.getRevisions(
+        { title: 'Cat', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_cursor', upstreamCode: 'badcontinue' },
+    });
   });
 });
