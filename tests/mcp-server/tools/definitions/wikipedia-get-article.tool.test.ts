@@ -1691,7 +1691,7 @@ describe('wikipediaGetArticle — disambiguation flag (issue #77)', () => {
       expect(actions(http.calls)).toEqual(['parse', 'query']);
       expect(Object.fromEntries(new URL(http.calls[1]!.request.url).searchParams)).toMatchObject({
         titles: 'Mercury',
-        prop: 'pageprops',
+        prop: 'pageprops|flagged',
         ppprop: 'disambiguation',
       });
     } finally {
@@ -2304,7 +2304,7 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
         respond: () => Response.json(ZH_SITEINFO),
       },
       {
-        match: (request) => params(request).get('prop') === 'pageprops',
+        match: (request) => params(request).get('prop') === 'pageprops|flagged',
         respond: () => Response.json({ query: { pages: [{ pageid: 690, title: '臺灣' }] } }),
       },
       {
@@ -2329,7 +2329,7 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
         },
       },
       {
-        match: (request) => params(request).get('prop') === 'revisions|info',
+        match: (request) => params(request).get('prop') === 'revisions|info|flagged',
         respond: () =>
           Response.json({
             batchcomplete: true,
@@ -2379,7 +2379,7 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
             ? 'parse'
             : prop === 'text|revid|tocdata|properties'
               ? 'parse-full'
-              : prop === 'revisions|info'
+              : prop === 'revisions|info|flagged'
                 ? 'revmeta'
                 : prop);
         return p.has('variant') ? `${kind} variant=${p.get('variant')}` : kind;
@@ -2415,7 +2415,7 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
         revision_id: String(REVISION),
         language: 'zh',
       });
-      expect(sent(http.calls)).toEqual(['pageprops', 'parse']);
+      expect(sent(http.calls)).toEqual(['pageprops|flagged', 'parse']);
       expect(contentText(result)).not.toContain('Variant');
     });
 
@@ -2439,7 +2439,7 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
       });
       expect(first).not.toHaveProperty('variant');
       expect(last).not.toHaveProperty('variant');
-      expect(sent(http.calls)).toEqual(['pageprops', 'parse', 'parse', 'properties|revid']);
+      expect(sent(http.calls)).toEqual(['pageprops|flagged', 'parse', 'parse', 'properties|revid']);
     });
 
     it('outlines a full read using parse.tocdata without an extra tocdata lookup', async () => {
@@ -2476,7 +2476,7 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
       expect(rendered).toContain(HATNOTE_ZH_CN);
       expect(rendered).toMatch(/^\*\*Variant:\*\* zh-cn$/m);
       // The page-property lookup is text-free, so it carries no variant.
-      expect(sent(http.calls)).toEqual(['pageprops', 'parse variant=zh-cn', 'siteinfo']);
+      expect(sent(http.calls)).toEqual(['pageprops|flagged', 'parse variant=zh-cn', 'siteinfo']);
     });
 
     it('sends and echoes a code in the edition list spelling, matched case-insensitively', async () => {
@@ -2495,7 +2495,12 @@ describe('wikipediaGetArticle — script variants through the real service (#88)
       const empty = await runToolContract(wikipediaGetArticle, { ...LEAD_REQUEST, variant: '' });
       expect(empty.structuredContent).toEqual(plain.structuredContent);
       expect(empty.content).toEqual(plain.content);
-      expect(sent(http.calls)).toEqual(['pageprops', 'pageprops', 'parse', 'parse']);
+      expect(sent(http.calls)).toEqual([
+        'pageprops|flagged',
+        'pageprops|flagged',
+        'parse',
+        'parse',
+      ]);
     });
 
     it('converts each table page by its own call, and redeems a cursor minted with or without a variant', async () => {
@@ -3690,5 +3695,235 @@ describe('wikipedia_get_article — article URL inputs & table cursor equivalenc
     expect(badOldidCursor.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_cursor' } },
     });
+  });
+});
+
+describe('wikipedia_get_article — FlaggedRevs pending_review (#137)', () => {
+  const RU_FLAGGED = {
+    stable_revid: 137060194,
+    level: 0,
+    level_text: 'stable',
+    pending_since: '2024-10-29T20:23:28Z',
+  };
+  const EXPECTED_PR = {
+    since: '2024-10-29T20:23:28Z',
+    reviewed_revision_id: '137060194',
+    reviewed_revision_url: 'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'test');
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { ru: 'https://ru.wikipedia.org', en: 'https://en.wikipedia.org' },
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+    });
+  });
+
+  const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+    res.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+
+  it('wires pending_review across full, outlined, section, and paged table reads and omits on historical reads', async () => {
+    const bigHtml = `<p>${'Текст '.repeat(20000)}</p><h2>История</h2><table class="wikitable"><tr><th>Год</th></tr><tr><td>1950</td></tr><tr><td>1960</td></tr></table>`;
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'properties|revid',
+        respond: () => Response.json({ parse: { revid: 156250599, properties: {} } }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: (req) => {
+          const oldid = new URL(req.url).searchParams.get('oldid');
+          const revid = oldid ? Number(oldid) : 156250599;
+          return Response.json({
+            parse: {
+              title: 'Бронетранспортёр',
+              pageid: 260543,
+              revid,
+              text: bigHtml,
+              tocdata: { sections: [{ line: 'История', index: '1', number: '1', hLevel: 2 }] },
+              properties: {},
+            },
+          });
+        },
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 260543,
+                  title: 'Бронетранспортёр',
+                  fullurl:
+                    'https://ru.wikipedia.org/wiki/%D0%91%D1%80%D0%BE%D0%BD%D0%B5%D1%82%D1%80%D0%B0%D0%BD%D1%81%D0%BF%D0%BE%D1%80%D1%82%D1%91%D1%80',
+                  revisions: [{ revid: 156250599, timestamp: '2026-11-18T01:15:20Z' }],
+                  flagged: RU_FLAGGED,
+                },
+              ],
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    // Outlined full read
+    const outlined = await runToolContract(wikipediaGetArticle, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+    });
+    expect(outlined.isError).toBeFalsy();
+    expect(outlined.structuredContent).toMatchObject({
+      truncated: true,
+      pending_review: EXPECTED_PR,
+    });
+    expect(textOf(outlined)).toContain('**Pending review since:** 2024-10-29T20:23:28Z');
+    expect(textOf(outlined)).toContain('**Reviewed revision ID:** 137060194');
+    expect(textOf(outlined)).toContain(
+      '**Reviewed revision URL:** [ru.wikipedia.org](<https://ru.wikipedia.org/w/index.php?oldid=137060194>)',
+    );
+
+    // full_text: true full read
+    const full = await runToolContract(wikipediaGetArticle, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      full_text: true,
+    });
+    expect(full.structuredContent).toMatchObject({
+      truncated: false,
+      pending_review: EXPECTED_PR,
+    });
+
+    // Section read
+    const section = await runToolContract(wikipediaGetArticle, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      section_index: 1,
+    });
+    expect(section.structuredContent).toMatchObject({ pending_review: EXPECTED_PR });
+
+    // Paged table read (page 1 + cursor page 2 at +0 extra query)
+    const t1 = await runToolContract(wikipediaGetArticle, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      section_index: 1,
+      table_index: 1,
+      limit: 2,
+    });
+    const out1 = wikipediaGetArticle.output.parse(t1.structuredContent);
+    expect(out1.pending_review).toEqual(EXPECTED_PR);
+    const queriesBeforePage2 = http.calls.filter(
+      (c) => new URL(c.request.url).searchParams.get('action') === 'query',
+    ).length;
+
+    const t2 = await runToolContract(wikipediaGetArticle, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      section_index: 1,
+      table_index: 1,
+      cursor: out1.next_cursor,
+      limit: 2,
+    });
+    expect(wikipediaGetArticle.output.parse(t2.structuredContent).pending_review).toEqual(
+      EXPECTED_PR,
+    );
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).searchParams.get('action') === 'query'),
+    ).toHaveLength(queriesBeforePage2);
+
+    // Historical read omits pending_review and adds 0 queries
+    const historical = await runToolContract(wikipediaGetArticle, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      revision_id: '137060194',
+    });
+    expect(historical.structuredContent).not.toHaveProperty('pending_review');
+    expect(textOf(historical)).not.toContain('Pending review since');
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).searchParams.get('action') === 'query'),
+    ).toHaveLength(queriesBeforePage2);
+  });
+
+  it('keeps section disambiguation clean when flagged is malformed (no spurious unavailable notice)', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: () =>
+          Response.json({
+            parse: {
+              title: 'Бронетранспортёр',
+              pageid: 260543,
+              revid: 156250599,
+              text: '<p>Lead.</p>',
+            },
+          }),
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'query',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: { pages: [{ pageid: 260543, title: 'Бронетранспортёр', flagged: 'malformed' }] },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const res = await runToolContract(wikipediaGetArticle, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      section_index: 0,
+    });
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).not.toHaveProperty('pending_review');
+    expect(res.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('renders pending_review in format() with CommonMark link and text round-trip parity (with and without URL)', () => {
+    const fullRendered = wikipediaGetArticle.format!({
+      title: 'Sample',
+      content: 'Body.',
+      content_type: 'full_article',
+      truncated: false,
+      language: 'ru',
+      pending_review: {
+        since: '2024-10-29T20:23:28Z',
+        reviewed_revision_id: '137060194',
+        reviewed_revision_url: 'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+      },
+    })
+      .map((b) => ('text' in b ? b.text : ''))
+      .join('\n');
+    expect(parseTargets(fullRendered)).toEqual([
+      {
+        kind: 'link',
+        href: 'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+        text: 'ru.wikipedia.org',
+      },
+    ]);
+    expect(readBackText(fullRendered)).toContain('Pending review since: 2024-10-29T20:23:28Z');
+    expect(readBackText(fullRendered)).toContain('Reviewed revision ID: 137060194');
+
+    // Without reviewed_revision_url (WIKIPEDIA_BASE_URL) and with Markdown-active characters
+    const noUrlRendered = wikipediaGetArticle.format!({
+      title: 'Sample',
+      content: 'Body.',
+      content_type: 'full_article',
+      truncated: false,
+      language: 'ru',
+      pending_review: {
+        since: '2024_*[1]',
+        reviewed_revision_id: '137060194',
+      },
+    })
+      .map((b) => ('text' in b ? b.text : ''))
+      .join('\n');
+    expect(noUrlRendered).not.toContain('Reviewed revision URL');
+    expect(parseTargets(noUrlRendered)).toEqual([]);
+    expect(readBackText(noUrlRendered)).toContain('Pending review since: 2024_*[1]');
   });
 });

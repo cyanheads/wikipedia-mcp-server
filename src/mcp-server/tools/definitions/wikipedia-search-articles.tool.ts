@@ -22,7 +22,7 @@ const WINDOW = SEARCH_RESULT_WINDOW.toLocaleString('en-US');
 export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
   title: 'Search Wikipedia',
   description:
-    'Search Wikipedia articles by full-text query. Returns ranked results with plain-text titles, short descriptions, Wikidata QIDs, snippets (HTML stripped), page IDs, and word counts — the description is usually enough to tell same-named articles apart without a summary call per result. When Wikipedia has a spelling correction for the query, it is returned as suggestion. Best when the exact article title is unknown or when multiple articles on a topic are needed. Pass a result title to wikipedia_get_summary, wikipedia_get_article, or wikipedia_get_sections for follow-up reads. Use offset to page beyond the first result page. Supports all Wikipedia language editions.',
+    'Search Wikipedia articles by full-text query. Returns ranked results with plain-text titles, short descriptions, Wikidata QIDs, snippets (HTML stripped), page IDs, word counts, and last-edited timestamps (last_edited) — the description is usually enough to tell same-named articles apart without a summary call per result. When Wikipedia has a spelling correction for the query, it is returned as suggestion. Best when the exact article title is unknown or when multiple articles on a topic are needed. Pass a result title to wikipedia_get_summary, wikipedia_get_article, or wikipedia_get_sections for follow-up reads. Use offset to page beyond the first result page. Supports all Wikipedia language editions.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     query: z
@@ -34,7 +34,7 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
       .enum(SEARCH_SORTS)
       .default('relevance')
       .describe(
-        'Result order (default relevance). Keep the same query and sort when paging with offset.',
+        'Result order (default relevance). last_edit_desc orders by last_edited; create_timestamp_desc has no matching result field because MediaWiki search does not return creation dates. Keep the same query and sort when paging with offset.',
       ),
     limit: z
       .number()
@@ -78,6 +78,12 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
               .optional()
               .describe(
                 'Wikidata QID (e.g. "Q28865") for chaining into wikidata-mcp-server. Absent when the article has no Wikidata item, or when it could not be loaded for this result (see notice).',
+              ),
+            last_edited: z
+              .string()
+              .optional()
+              .describe(
+                'ISO 8601 UTC timestamp of the article\'s most recent edit in the search index (e.g. "2026-12-29T14:11:40Z"); may briefly lag very recent edits. Absent when omitted upstream.',
               ),
           })
           .describe('A single search result entry.'),
@@ -152,9 +158,9 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'CirrusSearch refuses a regex because its syntax is invalid or it is too complex.',
+      when: 'CirrusSearch refuses the query because a regex has invalid syntax or is too complex, the query exceeds the 300-character limit, or the query is too complex (e.g. too many wildcards).',
       recovery:
-        'Correct or simplify the regex, or remove the insource:/…/ or intitle:/…/ operator and try again.',
+        'Shorten the query to 300 characters or fewer, simplify the query or reduce wildcards, or correct or remove any insource:/…/ or intitle:/…/ regex and try again.',
       thrownBy: 'service',
     },
     {
@@ -304,9 +310,10 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
     for (const item of result.results) {
       lines.push(`### ${escapeMarkdown(item.title)}`);
       if (item.description) lines.push(`*${escapeMarkdown(item.description)}*`);
-      lines.push(
-        `**Page ID:** ${item.pageid} | **Words:** ${item.wordcount}${item.wikibase_item ? ` | **Wikidata QID:** ${item.wikibase_item}` : ''}`,
-      );
+      const meta = [`**Page ID:** ${item.pageid}`, `**Words:** ${item.wordcount}`];
+      if (item.wikibase_item) meta.push(`**Wikidata QID:** ${item.wikibase_item}`);
+      if (item.last_edited) meta.push(`**Last edited:** ${escapeMarkdown(item.last_edited)}`);
+      lines.push(meta.join(' | '));
       if (item.snippet) lines.push(escapeMarkdown(item.snippet));
     }
     return [{ type: 'text', text: lines.join('\n') }];

@@ -7,7 +7,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown, quotedNotice, urlLink } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
-import { revisionIdInputField, revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
+import {
+  formatPendingReviewLines,
+  pendingReviewOutput,
+  revisionIdInputField,
+  revisionUrlOutput,
+  toPendingReviewOutput,
+} from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -53,7 +59,7 @@ function unindexedNotice(count: number): string {
 export const wikipediaGetSections = tool('wikipedia_get_sections', {
   title: 'Get Wikipedia Article Sections',
   description:
-    "Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. \"2.1\"), section_index values, and the reported revision_id with its revision_url when available. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia's own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section, or pass optional revision_id (from wikipedia_get_revisions or a prior read) to inspect a historical revision's section structure. Headings transcluded from another page have no section_index of their own and are left out, with a notice giving their count; wikipedia_get_article returns each inside the listed section above it. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically. If no exact title matches, falls back once to Wikipedia's near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.",
+    "Fetch the table of contents for a Wikipedia article. Returns section titles, heading levels, section numbering (e.g. \"2.1\"), section_index values, and the reported revision_id with its revision_url when available. The first entry is the lead section, index 0, titled Introduction — the text above the first heading, which Wikipedia's own table of contents omits. Pass a section_index to wikipedia_get_article to retrieve just that section, or pass optional revision_id (from wikipedia_get_revisions or a prior read) to inspect a historical revision's section structure. On FlaggedRevs editions, current reads also return optional pending_review when the returned revision includes unreviewed edits newer than the latest reviewed revision; pass pending_review.reviewed_revision_id as revision_id to inspect the reviewed revision. Headings transcluded from another page have no section_index of their own and are left out, with a notice giving their count; wikipedia_get_article returns each inside the listed section above it. Useful for enumerating article structure before doing a targeted section read. Redirect pages are followed automatically. If no exact title matches, falls back once to Wikipedia's near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.",
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -87,6 +93,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
         'ID of the revision the table of contents was read from. Pass to wikipedia_get_article or wikipedia_get_references as revision_id to read that exact revision.',
       ),
     revision_url: revisionUrlOutput,
+    pending_review: pendingReviewOutput,
     sections: z
       .array(
         z
@@ -341,6 +348,9 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
       pageid: result.pageid,
       ...(result.revisionId && { revision_id: result.revisionId }),
       ...(result.revisionUrl && { revision_url: result.revisionUrl }),
+      ...(result.pendingReview && {
+        pending_review: toPendingReviewOutput(result.pendingReview),
+      }),
       ...result.redirect,
       sections,
       total_sections: sections.length,
@@ -361,6 +371,7 @@ export const wikipediaGetSections = tool('wikipedia_get_sections', {
     ];
     if (result.revision_id) lines.push(`**Revision ID:** ${result.revision_id}`);
     if (result.revision_url) lines.push(`**Revision URL:** ${urlLink(result.revision_url)}`);
+    lines.push(...formatPendingReviewLines(result.pending_review));
     if (result.page_type) lines.push(`**Page type:** ${result.page_type}`);
     if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
     if (result.redirected_from)

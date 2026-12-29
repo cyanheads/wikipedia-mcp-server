@@ -96,7 +96,7 @@ function setupRealService(options: { baseUrl?: string; sitematrixUnavailable?: b
 }
 
 describe('language-input JSON Schema parity & validateDefinitions', () => {
-  it('advertises the exact same io: "input" schema shape (type string, default "en", optional) across all 9 tools', () => {
+  it('advertises the exact same io: "input" schema shape (type string, default "en", optional) across all 10 tools', () => {
     const baseSchema = z.toJSONSchema(z.object({ language: languageInput }), {
       io: 'input',
     }) as { properties: Record<string, Record<string, unknown>>; required?: string[] };
@@ -130,10 +130,10 @@ describe('language-input JSON Schema parity & validateDefinitions', () => {
     expect(readLanguageInput.parse('en')).toBe('en');
     expect(readLanguageInput.parse('fr')).toBe('fr');
 
-    // Search tools keep languageInput's existing Zod default/overwrite behavior.
-    const searchTools = allToolDefinitions.filter((t) => !READ_TOOL_NAMES.has(t.name));
-    expect(searchTools).toHaveLength(2);
-    for (const def of searchTools) {
+    // Non-title tools keep languageInput's existing Zod default/overwrite behavior.
+    const nonTitleTools = allToolDefinitions.filter((t) => !READ_TOOL_NAMES.has(t.name));
+    expect(nonTitleTools).toHaveLength(3);
+    for (const def of nonTitleTools) {
       expect(def.input.shape.language.parse(undefined)).toBe('en');
       expect(def.input.shape.language.parse('')).toBe('en');
     }

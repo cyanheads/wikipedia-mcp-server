@@ -12,7 +12,13 @@ import {
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
-import { revisionIdInputField, revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
+import {
+  formatPendingReviewLines,
+  pendingReviewOutput,
+  revisionIdInputField,
+  revisionUrlOutput,
+  toPendingReviewOutput,
+} from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -138,6 +144,7 @@ const OutputSchema = z.object({
       'ID of the revision the footnotes were read from. Every page of one read carries the same revision.',
     ),
   revision_url: revisionUrlOutput,
+  pending_review: pendingReviewOutput,
   redirected_from: z
     .string()
     .optional()
@@ -173,7 +180,7 @@ type ReferencesOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetReferences = tool('wikipedia_get_references', {
   title: 'Get Wikipedia References',
   description:
-    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision\'s footnotes. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. Sub-references (e.g. marker "31.1" or "a.1") appear in document order as their own entries carrying parent with the enclosing source\'s text, links, DOIs, work_ids, and (when cited directly) id and label. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they (and any parent.work_ids) name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. Cite the reported revision_id with revision_url when available.',
+    'List the footnotes an article cites — its reference lists, in document order — with each footnote\'s text, external links (archive copies included), and DOIs. wikipedia_get_article drops footnote markers and reference lists, so use this for the sources behind a claim. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision\'s footnotes. On FlaggedRevs editions, current reads also return optional pending_review when the returned revision includes unreviewed edits newer than the latest reviewed revision; pass pending_review.reviewed_revision_id as revision_id to read the reviewed revision\'s footnotes. label is the in-text marker without brackets; group names a notes list such as "lower-alpha" and is absent for the main list. Sub-references (e.g. marker "31.1" or "a.1") appear in document order as their own entries carrying parent with the enclosing source\'s text, links, DOIs, work_ids, and (when cited directly) id and label. A short citation such as "Galinsky 2012, pp. 75–76" carries work_ids, and works on the same page holds the full citations they (and any parent.work_ids) name, each once. Pages hold limit whole footnotes; each page repeats the full-article parse, so read the whole list in as few pages as it allows by passing a limit up to total_references (at most 500 per page). Follow next_cursor as cursor with the same title and language to continue at the same revision. Bibliography and further-reading entries no footnote points to are not listed — read those sections with wikipedia_get_article. Redirects are followed. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. Cite the reported revision_id with revision_url when available.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -185,7 +192,7 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       .string()
       .optional()
       .describe(
-        "Opaque next_cursor from the previous page. It preserves the revision and original redirect. Keep title and language unchanged. If supplied, revision_id must match the cursor's revision. Pass variant on every page it should convert. Empty means the first page.",
+        "Opaque next_cursor from the previous page. It preserves the revision, original redirect, and any pending_review snapshot. Keep title and language unchanged. If supplied, revision_id must match the cursor's revision. Pass variant on every page it should convert. Empty means the first page.",
       ),
     limit: z
       .number()
@@ -391,6 +398,9 @@ export const wikipediaGetReferences = tool('wikipedia_get_references', {
       url: result.url,
       revision_id: String(result.revisionId),
       ...(result.revisionUrl && { revision_url: result.revisionUrl }),
+      ...(result.pendingReview && {
+        pending_review: toPendingReviewOutput(result.pendingReview),
+      }),
       ...(result.redirect?.redirected_from && {
         redirected_from: result.redirect.redirected_from,
       }),
@@ -466,6 +476,7 @@ function formatReferences(result: ReferencesOutput): string {
   );
   if (result.url) lines.push(`**URL:** ${urlLink(result.url)}`);
   if (result.revision_url) lines.push(`**Revision URL:** ${urlLink(result.revision_url)}`);
+  lines.push(...formatPendingReviewLines(result.pending_review));
   if (result.variant) lines.push(`**Variant:** ${escapeMarkdown(result.variant)}`);
   if (result.redirected_from)
     lines.push(`**Redirected from:** ${escapeMarkdown(result.redirected_from)}`);

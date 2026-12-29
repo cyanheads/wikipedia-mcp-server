@@ -10,8 +10,11 @@ import { escapeMarkdown, quotedNotice, urlLink } from '@/mcp-server/tools/utils/
 import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
 import { OLDID_REVISIONS_NOTICE, resolveTitleUrl } from '@/mcp-server/tools/utils/title-url.js';
 import {
+  decodeRevisionsCountCursor,
   decodeRevisionsCursor,
   parseRevisionDateRange,
+  REVISION_COUNT_GRANULARITIES,
+  REVISION_COUNT_MAX_REQUESTS,
   REVISION_DIRECTIONS,
 } from '@/services/wikipedia/revisions.js';
 import {
@@ -75,6 +78,17 @@ const RevisionEntrySchema = z
   })
   .describe('One revision metadata entry.');
 
+const RevisionCountBucketSchema = z
+  .object({
+    date: z
+      .string()
+      .describe(
+        'UTC period label: YYYY-MM-DD when count_by is "day", or YYYY-MM when count_by is "month".',
+      ),
+    edits: z.number().int().describe('Number of edits recorded in this UTC period.'),
+  })
+  .describe('One UTC period edit-count bucket.');
+
 const OutputSchema = z.object({
   title: z.string().describe('Resolved canonical article title.'),
   pageid: z.number().optional().describe('Wikipedia page ID. Absent if the API response omits it.'),
@@ -107,14 +121,35 @@ const OutputSchema = z.object({
     .string()
     .optional()
     .describe('Normalized inclusive UTC upper bound (YYYY-MM-DDTHH:MM:SSZ) echoed when supplied.'),
+  count_by: z
+    .enum(REVISION_COUNT_GRANULARITIES)
+    .optional()
+    .describe(
+      'Aggregation granularity applied ("day" or "month"). Absent when count_by was omitted.',
+    ),
+  total_edits: z
+    .number()
+    .int()
+    .optional()
+    .describe(
+      'Sum of edits across counts on this page (0 when no edits fall in the window). Absent when count_by was omitted.',
+    ),
+  counts: z
+    .array(RevisionCountBucketSchema)
+    .optional()
+    .describe(
+      'Per-period UTC edit counts in requested direction order, omitting zero-edit periods. Absent when count_by was omitted.',
+    ),
   revisions: z
     .array(RevisionEntrySchema)
-    .describe('Revision metadata entries on this page, in requested direction order.'),
+    .describe(
+      'Revision metadata entries on this page, in requested direction order. Empty array ([]) when count_by is set.',
+    ),
   next_cursor: z
     .string()
     .optional()
     .describe(
-      'Opaque continuation token for the next page. Pass unchanged as cursor with the same title, language, start, end, and direction; limit may change between pages. Omitted on the final page.',
+      'Opaque continuation token for the next page. Pass unchanged as cursor with the same title, language, start, end, direction, and count_by; limit may change between pages. Omitted on the final page.',
     ),
   language: z.string().describe('Wikipedia language edition code queried.'),
 });
@@ -124,7 +159,7 @@ type RevisionsOutput = z.infer<typeof OutputSchema>;
 export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
   title: 'Get Wikipedia Article Revisions',
   description:
-    'List an article\'s revision history metadata (revision_id, parent_id, timestamp, user, comment, size, minor, tags) from the MediaWiki Action API prop=revisions. Filter by an optional inclusive UTC window using start and end — bare YYYY-MM-DD dates expand to full UTC days (T00:00:00Z for start, T23:59:59Z for end, so start === end covers the whole day), and full ISO 8601 timestamps with Z or an explicit ±HH:MM offset normalize to UTC. Use direction "older" (default, newest-first) or "newer" (oldest-first). Returns up to limit revisions per page (default 25; values above 500 are clamped with a notice) and an opaque next_cursor when more revisions remain; pass next_cursor as cursor with the same title, language, start, end, and direction (limit may change between pages). No total count is available upstream, so page until next_cursor is absent to count edits in a window. Each revision\'s optional tags array carries open wiki-defined MediaWiki change tags (such as "mw-reverted" when a later edit undid it, or "mw-undo", "mw-rollback", "mw-manual-revert" when it undid earlier edits) and is omitted when empty; absence of "mw-reverted" does not prove an edit survived, since older (pre-2020) revisions and some manual edits do not carry it. Revision-deleted editor names or edit summaries omit the text field and set user_hidden or comment_hidden to true; empty edit summaries return comment: ""; the initial revision omits parent_id. Redirects are followed automatically and reported via redirected_from and redirect_section. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
+    'List an article\'s revision history metadata (revision_id, parent_id, timestamp, user, comment, size, minor, tags) or count edits per UTC day or month from the MediaWiki Action API prop=revisions. Filter by an optional inclusive UTC window using start and end — bare YYYY-MM-DD dates expand to full UTC days (T00:00:00Z for start, T23:59:59Z for end, so start === end covers the whole day), and full ISO 8601 timestamps with Z or an explicit ±HH:MM offset normalize to UTC. Use direction "older" (default, newest-first) or "newer" (oldest-first). Returns up to limit revisions per page (default 25; values above 500 are clamped with a notice) and an opaque next_cursor when more revisions remain; pass next_cursor as cursor with the same title, language, start, end, direction, and count_by (limit may change between pages). Set count_by to "day" or "month" to aggregate UTC edit counts (returning count_by, total_edits, counts[] in direction order with zero-edit periods omitted, and revisions: []) instead of full revision rows; count_by ignores limit (no clamp notice) and pages up to 20 timestamp requests (10,000 edits) per call, emitting next_cursor if more periods remain. Each revision\'s optional tags array carries open wiki-defined MediaWiki change tags (such as "mw-reverted" when a later edit undid it, or "mw-undo", "mw-rollback", "mw-manual-revert" when it undid earlier edits) and is omitted when empty; absence of "mw-reverted" does not prove an edit survived, since older (pre-2020) revisions and some manual edits do not carry it. Revision-deleted editor names or edit summaries omit the text field and set user_hidden or comment_hidden to true; empty edit summaries return comment: ""; the initial revision omits parent_id. Redirects are followed automatically and reported via redirected_from and redirect_section. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -154,13 +189,19 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       .min(1)
       .default(PAGE_DEFAULT_LIMIT)
       .describe(
-        `Revisions per page (default ${PAGE_DEFAULT_LIMIT}). Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice; limit may change between cursor pages.`,
+        `Revisions per page (default ${PAGE_DEFAULT_LIMIT}). Positive integers above ${PAGE_MAX_LIMIT} are clamped with a notice; limit may change between cursor pages. Ignored when count_by is set.`,
+      ),
+    count_by: z
+      .enum(REVISION_COUNT_GRANULARITIES)
+      .optional()
+      .describe(
+        'Aggregate edits per UTC "day" (YYYY-MM-DD) or "month" (YYYY-MM) instead of returning individual revision rows. Omit or pass "" for individual revision rows. Zero-edit periods are omitted, revisions is returned as [], and limit is ignored.',
       ),
     cursor: z
       .string()
       .optional()
       .describe(
-        'Opaque next_cursor from the previous page. Bound to title, language, start, end, and direction (not limit). Omit or pass "" for the first page.',
+        'Opaque next_cursor from the previous page. Bound to title, language, start, end, direction, and count_by (not limit). Omit or pass "" for the first page.',
       ),
     language: readLanguageInput.describe(
       'Wikipedia language edition code (default "en", or the edition in a Wikipedia article URL passed as title). Examples: "fr", "de", "ja", "simple".',
@@ -173,7 +214,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       .string()
       .optional()
       .describe(
-        "Near-match title resolution (naming requested and matched titles), guidance when no revisions exist in the requested window, when limit was clamped to the 500-revision page cap, or when a URL's oldid parameter was ignored.",
+        "Near-match title resolution (naming requested and matched titles), guidance when no revisions exist in the requested window, when limit was clamped to the 500-revision page cap, when a single count_by period exceeds the 20-request per-call cap and continues on next_cursor, or when a URL's oldid parameter was ignored.",
       ),
   },
   enrichmentTrailer: {
@@ -212,15 +253,15 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The cursor is malformed, does not match this title, language, date range, or direction, or was rejected upstream (badcontinue).',
+      when: 'The cursor is malformed, does not match this title, language, date range, direction, or count_by mode, or was rejected upstream (badcontinue).',
       recovery:
-        'Pass the previous next_cursor unchanged with the same title, language, start, end, and direction, or omit cursor to start over.',
+        'Pass the previous next_cursor unchanged with the same title, language, start, end, direction, and count_by, or omit cursor to start over.',
       thrownBy: 'service',
     },
   ],
 
   async handler(input, ctx) {
-    const { direction, limit } = input;
+    const { direction, limit, count_by } = input;
     const svc = getWikipediaService();
     const resolved = await resolveTitleUrl(
       svc,
@@ -279,17 +320,12 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     // Validate cursor eagerly before any edition or article network lookup.
     const cursor = input.cursor || undefined;
     if (cursor) {
-      decodeRevisionsCursor(
-        cursor,
-        {
-          title,
-          language,
-          direction,
-          start: range.start,
-          end: range.end,
-        },
-        ctx,
-      );
+      const binding = { title, language, direction, start: range.start, end: range.end };
+      if (count_by) {
+        decodeRevisionsCountCursor(cursor, { ...binding, countBy: count_by }, ctx);
+      } else {
+        decodeRevisionsCursor(cursor, binding, ctx);
+      }
     }
 
     if (await svc.isUnknownEdition(language, ctx)) {
@@ -307,6 +343,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       start: range.start,
       end: range.end,
       limit,
+      ...(count_by && { countBy: count_by }),
       hasCursor: Boolean(cursor),
     });
 
@@ -320,6 +357,7 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
           end: input.end,
           direction,
           limit,
+          ...(count_by && { countBy: count_by }),
           cursor,
         },
         ctx,
@@ -339,16 +377,25 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
     const notices: string[] = [];
     if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
     if (oldidIgnored) notices.push(OLDID_REVISIONS_NOTICE);
-    if (result.requestedLimit > result.appliedLimit) {
+    if (!result.countBy && result.requestedLimit > result.appliedLimit) {
       notices.push(
         `Requested limit ${result.requestedLimit} was clamped to ${result.appliedLimit} revisions per page.`,
       );
     }
+    const partialBucket = result.counts?.[0];
+    if (result.countPeriodPartial && partialBucket) {
+      notices.push(
+        `Reached the ${REVISION_COUNT_MAX_REQUESTS}-request per-call cap inside period ${partialBucket.date}; the count for ${partialBucket.date} is partial on this page. Pass next_cursor to continue counting remaining edits.`,
+      );
+    }
+    const isEmpty = result.countBy
+      ? (result.counts?.length ?? 0) === 0 && !result.nextCursor
+      : result.revisions.length === 0;
     if (range.empty) {
       notices.push(
         'Revision timestamps have one-second precision. The requested window contains no whole second, so the rounded start falls after the rounded end.',
       );
-    } else if (result.revisions.length === 0) {
+    } else if (isEmpty) {
       notices.push(result.start || result.end ? EMPTY_WINDOW_NOTICE : EMPTY_HISTORY_NOTICE);
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
@@ -357,6 +404,11 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       title: result.title,
       language: result.language,
       count: result.revisions.length,
+      ...(result.countBy && {
+        countBy: result.countBy,
+        totalEdits: result.totalEdits,
+        periods: result.counts?.length ?? 0,
+      }),
       hasNextCursor: Boolean(result.nextCursor),
     });
 
@@ -369,6 +421,9 @@ export const wikipediaGetRevisions = tool('wikipedia_get_revisions', {
       direction: result.direction,
       ...(result.start && { start: result.start }),
       ...(result.end && { end: result.end }),
+      ...(result.countBy !== undefined && { count_by: result.countBy }),
+      ...(result.totalEdits !== undefined && { total_edits: result.totalEdits }),
+      ...(result.counts !== undefined && { counts: result.counts }),
       revisions: result.revisions,
       ...(result.nextCursor && { next_cursor: result.nextCursor }),
       language: result.language,
@@ -394,8 +449,19 @@ function formatRevisions(result: RevisionsOutput): string {
   }
   if (result.start) lines.push(`**Start:** ${result.start}`);
   if (result.end) lines.push(`**End:** ${result.end}`);
-  lines.push(`**Revisions returned:** ${result.revisions.length}`);
+  if (result.count_by !== undefined) lines.push(`**Count by:** ${result.count_by}`);
+  if (result.total_edits !== undefined) lines.push(`**Total edits:** ${result.total_edits}`);
+  if (result.revisions.length > 0 || result.count_by === undefined) {
+    lines.push(`**Revisions returned:** ${result.revisions.length}`);
+  }
   if (result.next_cursor) lines.push(`**Next cursor:** ${result.next_cursor}`);
+
+  if (result.counts && result.counts.length > 0) {
+    lines.push('');
+    for (const bucket of result.counts) {
+      lines.push(`- ${escapeMarkdown(bucket.date)}: ${bucket.edits}`);
+    }
+  }
 
   if (result.revisions.length > 0) {
     lines.push('');

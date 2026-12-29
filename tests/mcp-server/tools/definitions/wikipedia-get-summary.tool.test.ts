@@ -1755,3 +1755,17 @@ describe('wikipedia_get_summary — article URL inputs (#131)', () => {
     });
   });
 });
+
+describe('wikipedia_get_summary — FlaggedRevs documentation (#137)', () => {
+  it('documents FlaggedRevs reviewed-revision behavior in tool, revision_id, and last_modified descriptions', () => {
+    expect(wikipediaGetSummary.description).toContain('FlaggedRevs');
+    expect(wikipediaGetSummary.description).toContain('reviewed revision');
+    expect(wikipediaGetSummary.description).toContain('wikipedia_get_article');
+    expect(wikipediaGetSummary.output.shape.revision_id.description).toContain('FlaggedRevs');
+    expect(wikipediaGetSummary.output.shape.revision_id.description).toContain('reviewed revision');
+    expect(wikipediaGetSummary.output.shape.last_modified.description).toContain('FlaggedRevs');
+    expect(wikipediaGetSummary.output.shape.last_modified.description).toContain(
+      'reviewed revision',
+    );
+  });
+});

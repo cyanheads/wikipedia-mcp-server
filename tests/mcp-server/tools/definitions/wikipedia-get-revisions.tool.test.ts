@@ -9,7 +9,10 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { wikipediaGetRevisions } from '@/mcp-server/tools/definitions/wikipedia-get-revisions.tool.js';
-import { encodeRevisionsCursor } from '@/services/wikipedia/revisions.js';
+import {
+  encodeRevisionsCountCursor,
+  encodeRevisionsCursor,
+} from '@/services/wikipedia/revisions.js';
 import type { RevisionsResult } from '@/services/wikipedia/types.js';
 import { parseInlineText, parseTargets } from '../../../helpers/commonmark.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
@@ -533,5 +536,358 @@ describe('wikipediaGetRevisions', () => {
     expect(conflict.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_language' } },
     });
+  });
+
+  it('returns count_by, total_edits, counts, and revisions: [] on both surfaces when count_by is set (#138)', async () => {
+    const getRevisionsFn = vi.fn().mockResolvedValue({
+      ...baseResult,
+      title: '2026 FIFA World Cup final',
+      pageid: 75845879,
+      url: 'https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_final',
+      start: '2026-07-01T00:00:00Z',
+      end: '2026-08-31T23:59:59Z',
+      countBy: 'day',
+      totalEdits: 1043,
+      counts: [
+        { date: '2026-08-27', edits: 1 },
+        { date: '2026-07-20', edits: 255 },
+      ],
+      revisions: [],
+      requestedLimit: 1000,
+      appliedLimit: 500,
+    });
+    mockWikipediaService({ getRevisions: getRevisionsFn });
+
+    const res = await runToolContract(wikipediaGetRevisions, {
+      title: '2026 FIFA World Cup final',
+      start: '2026-07-01',
+      end: '2026-08-31',
+      count_by: 'day',
+      limit: 1000,
+    });
+
+    expect(res.isError).toBeUndefined();
+    expect(getRevisionsFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: '2026 FIFA World Cup final',
+        countBy: 'day',
+      }),
+      expect.anything(),
+    );
+    expect(res.structuredContent).toEqual({
+      title: '2026 FIFA World Cup final',
+      pageid: 75845879,
+      url: 'https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_final',
+      direction: 'older',
+      start: '2026-07-01T00:00:00Z',
+      end: '2026-08-31T23:59:59Z',
+      count_by: 'day',
+      total_edits: 1043,
+      counts: [
+        { date: '2026-08-27', edits: 1 },
+        { date: '2026-07-20', edits: 255 },
+      ],
+      revisions: [],
+      language: 'en',
+    });
+
+    const markdown = joinedText(res.content);
+    expect(markdown).toContain('**Count by:** day');
+    expect(markdown).toContain('**Total edits:** 1043');
+    expect(markdown).not.toContain('1,043');
+    expect(markdown).not.toContain('Revisions returned:');
+    expect(markdown).toContain('- 2026-08-27: 1');
+    expect(markdown).toContain('- 2026-07-20: 255');
+    // Limit clamp notice and empty-window notice must NOT fire in count_by mode
+    expect(markdown).not.toContain('clamped');
+    expect(markdown).not.toMatch(/no revisions/i);
+
+    const parsedLines = parseInlineText(markdown).flatMap((block) => block.split('\n'));
+    expect(parsedLines).toContain('Count by: day');
+    expect(parsedLines).toContain('Total edits: 1043');
+    expect(parsedLines).toContain('2026-08-27: 1');
+    expect(parsedLines).toContain('2026-07-20: 255');
+  });
+
+  it('treats blank count_by "" as unset (row mode), case-repairs uppercase enum values, and rejects invalid count_by (#138)', async () => {
+    const getRevisionsFn = vi.fn().mockResolvedValue(baseResult);
+    mockWikipediaService({ getRevisions: getRevisionsFn });
+
+    const blankRes = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      count_by: '' as unknown as 'day',
+    });
+    expect(blankRes.isError).toBeUndefined();
+    expect(getRevisionsFn).toHaveBeenCalledWith(
+      expect.not.objectContaining({ countBy: expect.anything() }),
+      expect.anything(),
+    );
+    const blankSc = blankRes.structuredContent as Record<string, unknown>;
+    expect('count_by' in blankSc).toBe(false);
+    expect('total_edits' in blankSc).toBe(false);
+    expect('counts' in blankSc).toBe(false);
+
+    const monthFn = vi.fn().mockResolvedValue({
+      ...baseResult,
+      countBy: 'month',
+      totalEdits: 7,
+      counts: [{ date: '2026-07', edits: 7 }],
+      revisions: [],
+    });
+    mockWikipediaService({ getRevisions: monthFn });
+    const upperRes = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      count_by: 'MONTH' as unknown as 'month',
+      start: '',
+      end: '',
+      cursor: '',
+      language: '',
+    });
+    expect(upperRes.isError).toBeUndefined();
+    expect(monthFn).toHaveBeenCalledWith(
+      expect.objectContaining({ countBy: 'month', language: 'en' }),
+      expect.anything(),
+    );
+
+    const invalidRes = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      count_by: 'year' as unknown as 'day',
+    });
+    expect(invalidRes.isError).toBe(true);
+    expect(invalidRes.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+  });
+
+  it('renders both counts and revisions independently when both are present and emits empty-history notice when unbounded count_by is empty (#138)', async () => {
+    // 1. Unbounded empty history in count_by mode
+    mockWikipediaService({
+      getRevisions: vi.fn().mockResolvedValue({
+        ...baseResult,
+        start: undefined,
+        end: undefined,
+        countBy: 'day',
+        totalEdits: 0,
+        counts: [],
+        revisions: [],
+      }),
+    });
+    const emptyHistory = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      count_by: 'day',
+    });
+    expect(emptyHistory.isError).toBeUndefined();
+    expect(emptyHistory.structuredContent).toMatchObject({
+      count_by: 'day',
+      total_edits: 0,
+      counts: [],
+      revisions: [],
+      notice: 'No revisions were returned for this article.',
+    });
+
+    // 2. Both counts and revisions populated (mirrors format-parity synthetic shape)
+    const combinedBlocks = wikipediaGetRevisions.format!({
+      title: 'Great Seattle Fire',
+      pageid: 787457,
+      url: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire',
+      direction: 'older',
+      count_by: 'day',
+      total_edits: 1,
+      counts: [{ date: '2026-07-01', edits: 1 }],
+      revisions: baseResult.revisions,
+      language: 'en',
+    });
+    const combinedMd = joinedText(combinedBlocks);
+    expect(combinedMd).toContain('**Count by:** day');
+    expect(combinedMd).toContain('**Total edits:** 1');
+    expect(combinedMd).toContain('**Revisions returned:** 1');
+    expect(combinedMd).toContain('- 2026-07-01: 1');
+    expect(combinedMd).toContain('**1361971405**');
+    const parsedLines = parseInlineText(combinedMd).flatMap((block) => block.split('\n'));
+    expect(parsedLines).toContain('2026-07-01: 1');
+    expect(parsedLines.some((l) => l.includes('1361971405'))).toBe(true);
+  });
+
+  it('emits empty-window, precision (without clamp), and single-period continuation notices properly in count_by mode (#138)', async () => {
+    // 1. Empty window in count_by mode
+    mockWikipediaService({
+      getRevisions: vi.fn().mockResolvedValue({
+        ...baseResult,
+        start: '2010-01-01T00:00:00Z',
+        end: '2010-01-31T23:59:59Z',
+        countBy: 'month',
+        totalEdits: 0,
+        counts: [],
+        revisions: [],
+        requestedLimit: 900,
+        appliedLimit: 500,
+      }),
+    });
+    const emptyRes = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      start: '2010-01-01',
+      end: '2010-01-31',
+      count_by: 'month',
+      limit: 900,
+    });
+    expect(emptyRes.isError).toBeUndefined();
+    expect(emptyRes.structuredContent).toMatchObject({
+      count_by: 'month',
+      total_edits: 0,
+      counts: [],
+      revisions: [],
+      notice: expect.stringMatching(/no revisions/i),
+    });
+    expect((emptyRes.structuredContent as { notice?: string }).notice).not.toContain('clamped');
+    expect(joinedText(emptyRes.content)).toContain('**Total edits:** 0');
+
+    // 2. Subsecond empty range in count_by mode: precision notice only, clamp notice suppressed
+    const instant = '2019-06-16T03:07:13.500Z';
+    mockWikipediaService({
+      getRevisions: vi.fn().mockResolvedValue({
+        ...baseResult,
+        start: '2019-06-16T03:07:14Z',
+        end: '2019-06-16T03:07:13Z',
+        countBy: 'day',
+        totalEdits: 0,
+        counts: [],
+        revisions: [],
+        requestedLimit: 501,
+        appliedLimit: 500,
+      }),
+    });
+    const subsecondRes = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      start: instant,
+      end: instant,
+      count_by: 'day',
+      limit: 501,
+    });
+    expect(subsecondRes.isError).toBeUndefined();
+    expect(subsecondRes.structuredContent).toMatchObject({
+      count_by: 'day',
+      total_edits: 0,
+      counts: [],
+      revisions: [],
+      notice: expect.stringContaining('one-second precision'),
+    });
+    expect((subsecondRes.structuredContent as { notice?: string }).notice).not.toContain('clamped');
+
+    // 3. Single-period >10,000-edit partial cap notice
+    const partialCursor = encodeRevisionsCountCursor({
+      title: 'High Churn Sandbox',
+      language: 'en',
+      direction: 'older',
+      countBy: 'day',
+      rvcontinue: '20260720040000|12345',
+      limit: 500,
+    });
+    mockWikipediaService({
+      getRevisions: vi.fn().mockResolvedValue({
+        ...baseResult,
+        title: 'High Churn Sandbox',
+        start: undefined,
+        end: undefined,
+        countBy: 'day',
+        totalEdits: 10000,
+        counts: [{ date: '2026-07-20', edits: 10000 }],
+        countPeriodPartial: true,
+        revisions: [],
+        nextCursor: partialCursor,
+        requestedLimit: 25,
+        appliedLimit: 500,
+      }),
+    });
+    const partialRes = await runToolContract(wikipediaGetRevisions, {
+      title: 'High Churn Sandbox',
+      count_by: 'day',
+    });
+    expect(partialRes.isError).toBeUndefined();
+    expect(partialRes.structuredContent).toMatchObject({
+      count_by: 'day',
+      total_edits: 10000,
+      counts: [{ date: '2026-07-20', edits: 10000 }],
+      revisions: [],
+      next_cursor: partialCursor,
+      notice: expect.stringMatching(/20-request.*2026-07-20.*partial.*next_cursor/i),
+    });
+    const partialMd = joinedText(partialRes.content);
+    expect(partialMd).toContain('10000');
+    expect(partialMd).not.toContain('10,000');
+    expect(partialMd).toContain(partialCursor);
+    expect(partialMd).toMatch(/20-request.*2026-07-20/i);
+  });
+
+  it('rejects cross-mode and granularity-mismatched cursors pre-fetch and accepts URL/plain title interchangeability in count_by mode (#138)', async () => {
+    const getRevisionsFn = vi.fn().mockResolvedValue({
+      ...baseResult,
+      start: undefined,
+      end: undefined,
+      countBy: 'day',
+      totalEdits: 5,
+      counts: [{ date: '2026-07-01', edits: 5 }],
+      revisions: [],
+    });
+    mockWikipediaService({ getRevisions: getRevisionsFn });
+
+    const rowCursor = encodeRevisionsCursor({
+      title: 'Great Seattle Fire',
+      language: 'en',
+      direction: 'older',
+      rvcontinue: '20260601000000|100',
+    });
+    const dayCountCursor = encodeRevisionsCountCursor({
+      title: 'Great Seattle Fire',
+      language: 'en',
+      direction: 'older',
+      countBy: 'day',
+      resumeAt: '2026-06-30T23:59:59Z',
+    });
+
+    // Row cursor in count mode -> invalid_cursor pre-fetch
+    const rowInCount = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      count_by: 'day',
+      cursor: rowCursor,
+    });
+    expect(rowInCount.isError).toBe(true);
+    expect(rowInCount.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_cursor' } },
+    });
+
+    // Count cursor in row mode -> invalid_cursor pre-fetch
+    const countInRow = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      cursor: dayCountCursor,
+    });
+    expect(countInRow.isError).toBe(true);
+    expect(countInRow.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_cursor' } },
+    });
+
+    // Day count cursor with month -> invalid_cursor pre-fetch
+    const dayInMonth = await runToolContract(wikipediaGetRevisions, {
+      title: 'Great Seattle Fire',
+      count_by: 'month',
+      cursor: dayCountCursor,
+    });
+    expect(dayInMonth.isError).toBe(true);
+    expect(dayInMonth.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_cursor' } },
+    });
+    expect(getRevisionsFn).not.toHaveBeenCalled();
+
+    // URL + ?oldid= redeems plain-title count cursor cleanly and emits oldid notice
+    const viaUrl = await runToolContract(wikipediaGetRevisions, {
+      title: 'https://en.wikipedia.org/w/index.php?title=Great_Seattle_Fire&oldid=1392448055',
+      count_by: 'day',
+      cursor: dayCountCursor,
+    });
+    expect(viaUrl.isError).toBeUndefined();
+    expect(viaUrl.structuredContent).toMatchObject({
+      count_by: 'day',
+      notice: expect.stringMatching(/oldid[\s\S]*revision history/i),
+    });
+    expect(getRevisionsFn).toHaveBeenCalledTimes(1);
   });
 });

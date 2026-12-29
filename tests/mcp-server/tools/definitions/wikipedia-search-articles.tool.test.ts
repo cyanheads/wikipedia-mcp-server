@@ -3,7 +3,7 @@
  * @module tests/mcp-server/tools/definitions/wikipedia-search-articles.tool.test
  */
 
-import { z } from '@cyanheads/mcp-ts-core';
+import { validateDefinitions, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
@@ -1418,5 +1418,168 @@ describe('wikipediaSearchArticles — typographic quote normalization and operat
     );
     expect(wikipediaSearchArticles.input.shape.query.description).toContain('linksto:"Title"');
     expect(wikipediaSearchArticles.enrichment?.effectiveQuery.description).toContain('typographic');
+  });
+});
+
+describe('wikipediaSearchArticles — last_edited timestamp (issue #141)', () => {
+  const EN = 'https://en.wikipedia.org';
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, createInMemoryStorage(), 'wikipedia-mcp-server/test');
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { en: EN },
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+    });
+  });
+
+  it('returns last_edited on both surfaces across search requests with zero extra calls and sparse omission', async () => {
+    const http = createFetchMock([
+      {
+        match: (request) => {
+          const url = new URL(request.url);
+          return url.origin === EN && url.searchParams.get('list') === 'search';
+        },
+        respond: () =>
+          Response.json({
+            query: {
+              searchinfo: { totalhits: 3 },
+              search: [
+                {
+                  title: 'Inter Milan',
+                  pageid: 15116,
+                  wordcount: 15505,
+                  snippet: 'Lumen Field in <span class="searchmatch">Seattle</span>',
+                  timestamp: '2026-12-29T14:11:40Z',
+                },
+                {
+                  title: 'Sparse No Timestamp',
+                  pageid: 4997,
+                  wordcount: 17440,
+                  snippet: 'Missing timestamp upstream.',
+                },
+                {
+                  title: 'Sparse Empty Timestamp',
+                  pageid: 81858235,
+                  wordcount: 16620,
+                  snippet: 'Blank timestamp upstream.',
+                  timestamp: '',
+                },
+              ],
+            },
+          }),
+      },
+      {
+        match: (request) => {
+          const url = new URL(request.url);
+          return url.origin === EN && url.searchParams.has('pageids');
+        },
+        respond: () =>
+          Response.json({
+            query: {
+              pages: [
+                {
+                  pageid: 15116,
+                  title: 'Inter Milan',
+                  description: 'Italian football club',
+                  pageprops: { wikibase_item: 'Q631' },
+                },
+                {
+                  pageid: 4997,
+                  title: 'Sparse No Timestamp',
+                },
+              ],
+            },
+          }),
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const result = await runToolContract(wikipediaSearchArticles, {
+      query: 'seattle fire',
+      sort: 'last_edit_desc',
+      limit: 3,
+    });
+
+    expect(result.isError).toBeFalsy();
+    // 1 search request + 1 page-meta lookup, zero extra requests for timestamps.
+    expect(http.calls).toHaveLength(2);
+    const searchUrl = new URL(http.calls[0]!.request.url);
+    expect(searchUrl.searchParams.get('srprop')).toBe('snippet|wordcount|timestamp');
+    expect(searchUrl.searchParams.get('srsort')).toBe('last_edit_desc');
+
+    const structured = result.structuredContent as { results: Array<Record<string, unknown>> };
+    expect(structured.results[0]).toMatchObject({
+      title: 'Inter Milan',
+      pageid: 15116,
+      wordcount: 15505,
+      last_edited: '2026-12-29T14:11:40Z',
+      description: 'Italian football club',
+      wikibase_item: 'Q631',
+    });
+    expect(structured.results[1]).not.toHaveProperty('last_edited');
+    expect(structured.results[2]).not.toHaveProperty('last_edited');
+
+    const text = contentText(result);
+    expect(text).toContain(
+      '**Page ID:** 15116 | **Words:** 15505 | **Wikidata QID:** Q631 | **Last edited:** 2026-12-29T14:11:40Z',
+    );
+    expect(text).toContain('**Page ID:** 4997 | **Words:** 17440\nMissing timestamp upstream.');
+    expect(text).toContain('**Page ID:** 81858235 | **Words:** 16620\nBlank timestamp upstream.');
+    // Only the one populated item renders the Last edited label.
+    expect(text.match(/\*\*Last edited:\*\*/g)).toHaveLength(1);
+  });
+
+  it('renders last_edited without wikibase_item and escapes markdown-active values for CommonMark parity', () => {
+    const hostileTimestamp = '2026-12-29 *est* | [rev](x) <tag>';
+    const output = {
+      results: [
+        {
+          title: 'Standard',
+          pageid: 1,
+          snippet: 'ISO date.',
+          wordcount: 100,
+          last_edited: '2026-12-29T14:11:40Z',
+        },
+        {
+          title: 'Mirror',
+          pageid: 2,
+          snippet: 'Unusual timestamp.',
+          wordcount: 200,
+          last_edited: hostileTimestamp,
+        },
+      ],
+      language: 'en',
+    };
+
+    const rendered = wikipediaSearchArticles.format!(output)
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('\n');
+
+    expect(rendered).toContain(
+      '**Page ID:** 1 | **Words:** 100 | **Last edited:** 2026-12-29T14:11:40Z',
+    );
+    expect(rendered).not.toContain('<tag>');
+    const parsed = parseInlineText(rendered);
+    expect(parsed).toContain(
+      'Page ID: 1 | Words: 100 | Last edited: 2026-12-29T14:11:40Z\nISO date.',
+    );
+    expect(parsed).toContain(
+      `Page ID: 2 | Words: 200 | Last edited: ${hostileTimestamp}\nUnusual timestamp.`,
+    );
+    expect(output.results[1]?.last_edited).toBe(hostileTimestamp);
+  });
+
+  it('documents last_edited in tool description and sort behavior for last_edit_desc vs create_timestamp_desc', () => {
+    expect(wikipediaSearchArticles.description).toContain('last_edited');
+    const sortDesc = wikipediaSearchArticles.input.shape.sort.description;
+    expect(sortDesc).toContain('last_edit_desc');
+    expect(sortDesc).toContain('last_edited');
+    expect(sortDesc).toContain('create_timestamp_desc');
+    const report = validateDefinitions({ tools: [wikipediaSearchArticles] });
+    expect(report.errors).toEqual([]);
+    expect(report.warnings).toEqual([]);
+    expect(report.passed).toBe(true);
   });
 });

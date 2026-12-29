@@ -47,7 +47,7 @@ function redirectSectionNotice(index: number | undefined): string {
 export const wikipediaGetSummary = tool('wikipedia_get_summary', {
   title: 'Get Wikipedia Summary',
   description:
-    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the reported revision and its revision_url when available, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". For the lead section in full, call wikipedia_get_article with section_index 0. Wikipedia\'s summary service removes formulas from the extract, leaving gaps ("is the equality where"); that section_index 0 read carries them. With variant, extract converts on every edition with a language converter; description converts only where Wikidata carries a variant-specific entry (such as zh). Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
+    'Fetch the short article summary that answers "what is X?". The extract is a truncated fragment from the start of the lead section — usually a sentence or two, and as little as a tenth of the lead — alongside the Wikidata QID (wikibase_item) for cross-referencing with wikidata-mcp-server, a short description, a thumbnail URL, the canonical article URL, the reported revision and its revision_url when available, and, for a geotagged article, latitude and longitude that pass straight to wikipedia_search_nearby to answer "what else is notable near this". On FlaggedRevs editions (such as de, ru, pl, and protected en pages), the summary service returns the newest reviewed revision rather than pending edits, so its extract, revision_id, and last_modified can be older than wikipedia_get_article. For the lead section in full, call wikipedia_get_article with section_index 0. Wikipedia\'s summary service removes formulas from the extract, leaving gaps ("is the equality where"); that section_index 0 read carries them. With variant, extract converts on every edition with a language converter; description converts only where Wikidata carries a variant-specific entry (such as zh). Redirects are followed and reported in redirected_from, and in redirect_section when the alias points into a section; the extract still covers the whole article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice. When page_type is "disambiguation", the title matched a disambiguation page — call wikipedia_search_articles with a more specific query to find the intended article. Prefer this over wikipedia_get_article unless article depth is needed.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -116,13 +116,15 @@ export const wikipediaGetSummary = tool('wikipedia_get_summary', {
       .string()
       .optional()
       .describe(
-        'Revision reported by the summary service. Cite it with revision_url. A converted extract may be cached separately.',
+        'Revision reported by the summary service. Cite it with revision_url. On FlaggedRevs editions, the summary service returns the newest reviewed revision, which can be older than wikipedia_get_article. A converted extract may be cached separately.',
       ),
     revision_url: revisionUrlOutput,
     last_modified: z
       .string()
       .optional()
-      .describe('ISO 8601 timestamp of that revision, for dating the content.'),
+      .describe(
+        'ISO 8601 timestamp of that revision, for dating the content. On FlaggedRevs editions, this dates the newest reviewed revision returned by the summary service and can be older than wikipedia_get_article.',
+      ),
     variant: variantOutput.describe(
       'Script variant the extract was converted to, spelled as the edition lists it ("zh-cn" for "zh-CN"). extract converts on every edition with a language converter; description converts only where Wikidata carries a variant-specific entry (such as zh). Absent when no variant was requested.',
     ),

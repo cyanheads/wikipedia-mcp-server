@@ -66,7 +66,11 @@ beforeEach(() => {
  * Answer `action=parse` on `hostname` with `reply(params)`, routed by the request's own hostname and
  * path. Any other request fails the test.
  */
-function stubParse(hostname: string, reply: (params: URLSearchParams) => unknown) {
+function stubParse(
+  hostname: string,
+  reply: (params: URLSearchParams) => unknown,
+  flaggedReply?: (params: URLSearchParams) => unknown,
+) {
   const http = createFetchMock([
     {
       match: (request) => {
@@ -78,6 +82,23 @@ function stubParse(hostname: string, reply: (params: URLSearchParams) => unknown
         );
       },
       respond: (request) => Response.json(reply(new URL(request.url).searchParams)),
+    },
+    {
+      match: (request) => {
+        const url = new URL(request.url);
+        return (
+          url.hostname === hostname &&
+          url.pathname === '/w/api.php' &&
+          url.searchParams.get('action') === 'query' &&
+          url.searchParams.get('prop') === 'flagged'
+        );
+      },
+      respond: (request) =>
+        Response.json(
+          flaggedReply
+            ? flaggedReply(new URL(request.url).searchParams)
+            : { batchcomplete: true, query: { pages: [{ title: '' }] } },
+        ),
     },
   ]);
   http.install();
@@ -142,13 +163,23 @@ async function walk(title: string, language = 'en', limit?: number): Promise<Res
   return pages;
 }
 
-/** Every request is a parse of the expected page or pinned revision, with furniture disabled. */
+/** Every parse request is for the expected page or pinned revision, and page 1 runs at most one concurrent `prop=flagged` query. */
 function expectParseRequests(
   http: ReturnType<typeof createFetchMock>,
   title: string,
   revid: number,
 ) {
-  http.calls.forEach(({ request }, index) => {
+  const parses = http.calls.filter(
+    ({ request }) => new URL(request.url).searchParams.get('action') === 'parse',
+  );
+  const flagged = http.calls.filter(
+    ({ request }) => new URL(request.url).searchParams.get('prop') === 'flagged',
+  );
+  expect(flagged).toHaveLength(1);
+  expect(new URL(flagged[0]!.request.url).searchParams.get('titles')).toBe(title);
+  expect(new URL(flagged[0]!.request.url).searchParams.get('redirects')).toBe('true');
+  expect(parses.length + flagged.length).toBe(http.calls.length);
+  parses.forEach(({ request }, index) => {
     const params = new URL(request.url).searchParams;
     expect(params.get('prop')).toBe('text|revid');
     expect(params.get('disableeditsection')).toBe('true');
@@ -210,7 +241,7 @@ describe('wikipedia_get_references — single-page articles', () => {
       '- \\[2\\] cite\\_note-sandre-2\n  "Fiche cours d\'eau - La Seine (----0010)". Sandre. Sandre----0010.\n  URL: [id.eaufrance.fr](<https://id.eaufrance.fr/CoursEau_Carthage2017/----0010>)\n',
     );
     expect(markdown).not.toContain('Next cursor');
-    expect(http.calls).toHaveLength(1);
+    expect(http.calls).toHaveLength(2);
     expectParseRequests(http, 'Seine', 1381786474);
   });
 
@@ -283,7 +314,10 @@ describe('wikipedia_get_references — single-page articles', () => {
       await runToolContract(wikipediaGetReferences, { title: 'Seine#History' }),
     );
     expect(fragment).toMatchObject({ title: 'Seine', total_references: 57 });
-    expect(new URL(http.calls[1]!.request.url).searchParams.get('page')).toBe('Seine#History');
+    const parses = http.calls.filter(
+      ({ request }) => new URL(request.url).searchParams.get('action') === 'parse',
+    );
+    expect(new URL(parses[1]!.request.url).searchParams.get('page')).toBe('Seine#History');
   });
 
   it('names the section a redirect points into on both surfaces, and only for such a redirect', async () => {
@@ -366,8 +400,8 @@ describe('wikipedia_get_references — paging (Barack Obama, 458 footnotes)', ()
     }
     expect(page(pages.at(-1)!).next_cursor).toBeUndefined();
 
-    // One parse per page; continuations pin the first page's revision.
-    expect(http.calls).toHaveLength(pages.length);
+    // One parse per page plus one concurrent page-1 prop=flagged lookup; continuations add 0 extra queries.
+    expect(http.calls).toHaveLength(pages.length + 1);
     expectParseRequests(http, 'Barack Obama', 1382497142);
 
     const doiPage = pages.find((result) =>
@@ -720,6 +754,19 @@ describe('wikipedia_get_references — errors', () => {
       encodeCursor({ ...baseCursor, kind: 'wikipedia_table_v1' }),
       encodeCursor({ ...baseCursor, extra: true }),
       encodeCursor({ ...baseCursor, redirect: { redirect_section: 'Orphan' } }),
+      encodeCursor({ ...baseCursor, pendingReview: null }),
+      encodeCursor({
+        ...baseCursor,
+        pendingReview: { since: '', reviewedRevisionId: '100' },
+      }),
+      encodeCursor({
+        ...baseCursor,
+        pendingReview: { since: '2024-10-29T20:23:28Z', reviewedRevisionId: '1381786474' },
+      }),
+      encodeCursor({
+        ...baseCursor,
+        pendingReview: { since: '2024-10-29T20:23:28Z', reviewedRevisionId: '1381786475' },
+      }),
     ].map((cursor) => ({
       input: { title: 'Seine', cursor },
       reason: 'invalid_cursor',
@@ -955,7 +1002,12 @@ describe('wikipedia_get_references — errors', () => {
       error: { code: JsonRpcErrorCode.RequestCancelled },
     });
     expect(text(result)).toContain('was aborted');
-    expect(http.calls).toHaveLength(1);
+    expect(
+      http.calls.filter(
+        ({ request }) => new URL(request.url).searchParams.get('action') === 'parse',
+      ),
+    ).toHaveLength(1);
+    expect(http.calls).toHaveLength(2);
   });
 });
 
@@ -993,6 +1045,17 @@ describe('wikipedia_get_references — script variants (#88)', () => {
         respond: () =>
           Response.json({
             query: { general: { lang: 'zh', variants: ZH_VARIANTS.map((code) => ({ code })) } },
+          }),
+      },
+      {
+        match: (request) => {
+          const url = new URL(request.url);
+          return url.hostname === 'zh.wikipedia.org' && url.searchParams.get('prop') === 'flagged';
+        },
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: { pages: [{ pageid: 51434, title: '珍珠奶茶' }] },
           }),
       },
       {
@@ -1046,6 +1109,7 @@ describe('wikipedia_get_references — script variants (#88)', () => {
     expect(text(first)).not.toContain('Variant');
     expect(sent(http)).toEqual([
       ['parse', null, null],
+      ['query', null, null],
       ['parse', String(REVISION), null],
     ]);
   });
@@ -1078,6 +1142,7 @@ describe('wikipedia_get_references — script variants (#88)', () => {
     expect(sent(http)).toEqual([
       ['siteinfo', null, null],
       ['parse', null, 'zh-cn'],
+      ['query', null, null],
       ['parse', String(REVISION), 'zh-cn'],
     ]);
   });
@@ -1107,8 +1172,10 @@ describe('wikipedia_get_references — script variants (#88)', () => {
     expect(outOfVariant).not.toHaveProperty('variant');
     expect(sent(http)).toEqual([
       ['parse', null, null],
+      ['query', null, null],
       ['siteinfo', null, null],
       ['parse', null, 'zh-cn'],
+      ['query', null, null],
       ['parse', String(REVISION), 'zh-cn'],
       ['parse', String(REVISION), null],
     ]);
@@ -1122,7 +1189,9 @@ describe('wikipedia_get_references — script variants (#88)', () => {
     expect(empty.content).toEqual(plain.content);
     expect(sent(http)).toEqual([
       ['parse', null, null],
+      ['query', null, null],
       ['parse', null, null],
+      ['query', null, null],
     ]);
   });
 
@@ -1656,5 +1725,100 @@ describe('wikipedia_get_references — article URL inputs & cursor equivalence (
     expect(revConflict.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_revision_id' } },
     });
+  });
+});
+
+describe('wikipedia_get_references — FlaggedRevs pending_review (#137)', () => {
+  const twoRefHtml =
+    '<p><sup class="reference"><a href="#cite_note-1">[1]</a></sup><sup class="reference"><a href="#cite_note-2">[2]</a></sup></p>' +
+    '<ol class="references">' +
+    '<li id="cite_note-1"><span class="reference-text">Ref one.</span></li>' +
+    '<li id="cite_note-2"><span class="reference-text">Ref two.</span></li>' +
+    '</ol>';
+
+  it('carries pending_review across page 1 and page 2 via cursor snapshot with 1 flagged query total and CommonMark parity', async () => {
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { ...EDITIONS, ru: 'https://ru.wikipedia.org' },
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+    });
+    const http = stubParse(
+      'ru.wikipedia.org',
+      (params) => ({
+        parse: {
+          title: 'Бронетранспортёр',
+          pageid: 260543,
+          revid: params.has('oldid') ? Number(params.get('oldid')) : 156250599,
+          text: twoRefHtml,
+        },
+      }),
+      () => ({
+        batchcomplete: true,
+        query: {
+          pages: [
+            {
+              pageid: 260543,
+              title: 'Бронетранспортёр',
+              flagged: {
+                stable_revid: 137060194,
+                level: 0,
+                level_text: 'stable',
+                pending_since: '2024-10-29T20:23:28Z',
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const expectedPr = {
+      since: '2024-10-29T20:23:28Z',
+      reviewed_revision_id: '137060194',
+      reviewed_revision_url: 'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+    };
+
+    const p1 = await runToolContract(wikipediaGetReferences, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      limit: 1,
+    });
+    const out1 = wikipediaGetReferences.output.parse(p1.structuredContent);
+    expect(out1.pending_review).toEqual(expectedPr);
+    const md1 = text(p1);
+    expect(readBackText(md1)).toContain('Pending review since: 2024-10-29T20:23:28Z');
+    expect(readBackText(md1)).toContain('Reviewed revision ID: 137060194');
+    expect(parseTargets(md1).map((t) => t.href)).toContain(
+      'https://ru.wikipedia.org/w/index.php?oldid=137060194',
+    );
+
+    const p2 = await runToolContract(wikipediaGetReferences, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      cursor: out1.next_cursor,
+      limit: 1,
+    });
+    const out2 = wikipediaGetReferences.output.parse(p2.structuredContent);
+    expect(out2.pending_review).toEqual(expectedPr);
+    expect(text(p2)).toContain('**Reviewed revision ID:** 137060194');
+
+    // Exactly 1 flagged query for the entire 2-page walk (0 on page 2).
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).searchParams.get('prop') === 'flagged'),
+    ).toHaveLength(1);
+
+    // Explicit revision_id skips flagged lookup and omits pending_review even with cursor.
+    const hist = await runToolContract(wikipediaGetReferences, {
+      title: 'Бронетранспортёр',
+      language: 'ru',
+      cursor: out1.next_cursor,
+      revision_id: '156250599',
+      limit: 1,
+    });
+    expect(
+      wikipediaGetReferences.output.parse(hist.structuredContent).pending_review,
+    ).toBeUndefined();
+    expect(text(hist)).not.toContain('Pending review since');
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).searchParams.get('prop') === 'flagged'),
+    ).toHaveLength(1);
   });
 });

@@ -364,7 +364,7 @@ describe('wikipediaGetSections — categories and the disambiguation flag (issue
   const actionIs = (action: string) => (request: Request) =>
     new URL(request.url).searchParams.get('action') === action;
 
-  /** A sections read answered by one `action=parse` body, plus a full read for the fallback. */
+  /** A sections read answered by one `action=parse` body, plus optional fallback and `prop=flagged`. */
   function upstream(parse: Record<string, unknown>, extract?: string) {
     return createFetchMock([
       {
@@ -372,6 +372,14 @@ describe('wikipediaGetSections — categories and the disambiguation flag (issue
           actionIs('parse')(request) &&
           !(new URL(request.url).searchParams.get('prop') ?? '').includes('text'),
         respond: Response.json({ parse }),
+      },
+      {
+        match: (request) =>
+          actionIs('query')(request) && new URL(request.url).searchParams.get('prop') === 'flagged',
+        respond: Response.json({
+          batchcomplete: true,
+          query: { pages: [{ title: String(parse.title) }] },
+        }),
       },
       ...(extract === undefined
         ? []
@@ -423,10 +431,11 @@ describe('wikipediaGetSections — categories and the disambiguation flag (issue
       expect(parseInlineText(rendered)).toEqual(
         expect.arrayContaining(['Disambiguation pages', 'Place name disambiguation pages']),
       );
-      expect(http.calls).toHaveLength(1);
+      expect(http.calls).toHaveLength(2);
       expect(new URL(http.calls[0]!.request.url).searchParams.get('prop')).toBe(
         'tocdata|categories|properties|revid',
       );
+      expect(new URL(http.calls[1]!.request.url).searchParams.get('prop')).toBe('flagged');
     } finally {
       http.restore();
     }
@@ -453,7 +462,7 @@ describe('wikipediaGetSections — categories and the disambiguation flag (issue
       expect(rendered).not.toContain('Page type');
       expect(rendered).not.toContain('disambiguation');
       expect(parseInlineText(rendered)).toContain('Towers in Paris');
-      expect(http.calls).toHaveLength(1);
+      expect(http.calls).toHaveLength(2);
     } finally {
       http.restore();
     }
@@ -549,7 +558,7 @@ describe('wikipediaGetSections — categories and the disambiguation flag (issue
       const rendered = text(result);
       expect(rendered).toContain('disambiguation page');
       expect(rendered).toContain('wikipedia_search_articles');
-      expect(http.calls).toHaveLength(2);
+      expect(http.calls).toHaveLength(3);
     } finally {
       http.restore();
     }
@@ -601,9 +610,18 @@ describe('wikipediaGetSections — transcluded headings (issue #91)', () => {
 
   const text = (result: { content: Array<{ type: string; text?: string }> }) =>
     result.content.map((block) => block.text ?? '').join('\n');
-  /** A sections read answered by one `action=parse` body; any further request is unhandled. */
+  /** A sections read answered by `action=parse` plus concurrent `prop=flagged`. */
   const upstream = (parse: Record<string, unknown>) =>
-    createFetchMock([{ match: /action=parse/, respond: Response.json({ parse }) }]);
+    createFetchMock([
+      { match: /action=parse/, respond: Response.json({ parse }) },
+      {
+        match: (request) => new URL(request.url).searchParams.get('prop') === 'flagged',
+        respond: Response.json({
+          batchcomplete: true,
+          query: { pages: [{ title: String(parse.title) }] },
+        }),
+      },
+    ]);
 
   const LEAD = { index: 0, number: '0', title: 'Introduction', level: 1 };
   const LIST = 'List_of_New_Glenn_launches';
@@ -651,7 +669,7 @@ describe('wikipediaGetSections — transcluded headings (issue #91)', () => {
       expect(rendered).toContain('6.2. **List of launches** (index: 16, level: 3)');
       expect(rendered).not.toContain('Rocket configurations');
       expect(rendered).toContain(`> ${notice}`);
-      expect(http.calls).toHaveLength(1);
+      expect(http.calls).toHaveLength(2);
     } finally {
       http.restore();
     }
@@ -674,7 +692,7 @@ describe('wikipediaGetSections — transcluded headings (issue #91)', () => {
       });
       expect(text(result)).toContain(`> ${ONE_LEFT_OUT}`);
       // The table of contents answered: the extract fallback, numbering by position, never ran.
-      expect(http.calls).toHaveLength(1);
+      expect(http.calls).toHaveLength(2);
     } finally {
       http.restore();
     }
@@ -755,6 +773,14 @@ describe('wikipediaGetSections — script variants through the real service (#88
               ? { query: { general: { variants: ZH_VARIANTS.map((code) => ({ code })) } } }
               : { query: { general: { lang: 'en' } } },
           ),
+      },
+      {
+        match: (request) => new URL(request.url).searchParams.get('prop') === 'flagged',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: { pages: [{ pageid: 690, title: '臺灣' }] },
+          }),
       },
       {
         match: (request) => new URL(request.url).searchParams.get('action') === 'parse',
@@ -842,8 +868,10 @@ describe('wikipediaGetSections — script variants through the real service (#88
     expect(structure(converted)).toEqual(structure(stored));
     expect(requestsOf(http)).toEqual([
       'tocdata|categories|properties|revid -',
+      'flagged -',
       'siteinfo -',
       'tocdata|categories|properties|revid zh-cn',
+      'flagged -',
     ]);
   });
 
@@ -861,7 +889,7 @@ describe('wikipediaGetSections — script variants through the real service (#88
       language: 'zh',
     });
     expect(text(result)).toBe(taiwanText(STORED_LINES, []));
-    expect(requestsOf(http)).toEqual(['tocdata|categories|properties|revid -']);
+    expect(requestsOf(http)).toEqual(['tocdata|categories|properties|revid -', 'flagged -']);
   });
 
   it("refuses a code zh does not list as invalid_variant, naming zh's codes, before any read", async () => {
@@ -947,6 +975,14 @@ describe('wikipediaGetSections — titles that name no page through the real ser
     // The live answer on every edition: `action=parse` refuses the namespace outright.
     const http = createFetchMock([
       {
+        match: (request) => new URL(request.url).searchParams.get('prop') === 'flagged',
+        respond: () =>
+          Response.json({
+            batchcomplete: true,
+            query: { pages: [{ pageid: 690, title: '臺灣' }] },
+          }),
+      },
+      {
         match: (request) => new URL(request.url).searchParams.get('action') === 'parse',
         respond: () =>
           Response.json({
@@ -999,6 +1035,10 @@ describe('wikipediaGetSections — revision links', () => {
           respond: Response.json({ parse: { title, revid } }),
         },
         {
+          match: (request) => new URL(request.url).searchParams.get('prop') === 'flagged',
+          respond: Response.json({ batchcomplete: true, query: { pages: [{ title }] } }),
+        },
+        {
           match: (request) =>
             new URL(request.url).searchParams.get('action') === 'parse' &&
             (new URL(request.url).searchParams.get('prop') ?? '').includes('text'),
@@ -1012,6 +1052,7 @@ describe('wikipediaGetSections — revision links', () => {
       const result = await runToolContract(wikipediaGetSections, { title, language: 'gsw' });
       expect(result.structuredContent).toMatchObject({ revision_id: id, language: 'gsw' });
       expect(http.calls.map(({ request }) => new URL(request.url).host)).toEqual([
+        'als.wikipedia.org',
         'als.wikipedia.org',
         'als.wikipedia.org',
       ]);
@@ -1137,5 +1178,125 @@ describe('wikipediaGetSections — article URL inputs (#131)', () => {
       error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_revision_id' } },
     });
     expect(getSectionsFn).not.toHaveBeenCalled();
+  });
+});
+
+describe('wikipediaGetSections — FlaggedRevs pending_review (#137)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, createInMemoryStorage(), 'test');
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: {
+        ru: 'https://ru.wikipedia.org',
+        gsw: 'https://als.wikipedia.org',
+        fr: 'https://fr.wikipedia.org',
+      },
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+    });
+  });
+
+  const text = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+    res.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+
+  it('emits pending_review on current reads (with als.wikipedia.org URL for gsw) and omits on historical and non-FlaggedRevs reads', async () => {
+    const http = createFetchMock([
+      {
+        match: (req) => new URL(req.url).searchParams.get('action') === 'parse',
+        respond: (req) => {
+          const oldid = new URL(req.url).searchParams.get('oldid');
+          return Response.json({
+            parse: {
+              title: 'Züri',
+              pageid: 10,
+              revid: oldid ? Number(oldid) : 500,
+              tocdata: { sections: [{ line: 'Gschicht', index: '1', number: '1', hLevel: 2 }] },
+              categories: [],
+              properties: {},
+            },
+          });
+        },
+      },
+      {
+        match: (req) => new URL(req.url).searchParams.get('prop') === 'flagged',
+        respond: (req) => {
+          if (new URL(req.url).hostname === 'fr.wikipedia.org') {
+            return Response.json({
+              batchcomplete: true,
+              warnings: { query: { warnings: 'Unrecognized value for parameter "prop": flagged' } },
+              query: { pages: [{ pageid: 10, title: 'Züri' }] },
+            });
+          }
+          return Response.json({
+            batchcomplete: true,
+            query: {
+              pages: [
+                {
+                  pageid: 10,
+                  title: 'Züri',
+                  flagged: { stable_revid: 400, pending_since: '2026-12-19T12:00:00Z' },
+                },
+              ],
+            },
+          });
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+
+    const current = await runToolContract(wikipediaGetSections, { title: 'Züri', language: 'gsw' });
+    expect(current.isError).toBeFalsy();
+    expect(current.structuredContent).toMatchObject({
+      pending_review: {
+        since: '2026-12-19T12:00:00Z',
+        reviewed_revision_id: '400',
+        reviewed_revision_url: 'https://als.wikipedia.org/w/index.php?oldid=400',
+      },
+    });
+    const rendered = text(current);
+    expect(rendered).toContain('**Pending review since:** 2026-12-19T12:00:00Z');
+    expect(rendered).toContain('**Reviewed revision ID:** 400');
+    expect(parseTargets(rendered)).toEqual([
+      {
+        kind: 'link',
+        href: 'https://als.wikipedia.org/w/index.php?oldid=500',
+        text: 'als.wikipedia.org',
+      },
+      {
+        kind: 'link',
+        href: 'https://als.wikipedia.org/w/index.php?oldid=400',
+        text: 'als.wikipedia.org',
+      },
+    ]);
+
+    const historical = await runToolContract(wikipediaGetSections, {
+      title: 'Züri',
+      language: 'gsw',
+      revision_id: '400',
+    });
+    expect(historical.structuredContent).not.toHaveProperty('pending_review');
+    expect(text(historical)).not.toContain('Pending review since');
+
+    const fr = await runToolContract(wikipediaGetSections, { title: 'Züri', language: 'fr' });
+    expect(fr.structuredContent).not.toHaveProperty('pending_review');
+  });
+
+  it('omits reviewed_revision_url in format() when absent', () => {
+    const rendered = wikipediaGetSections.format!({
+      title: 'Sample',
+      sections: [{ index: 0, number: '0', title: 'Introduction', level: 1 }],
+      total_sections: 1,
+      categories: [],
+      language: 'ru',
+      pending_review: { since: '2024-10-29T20:23:28Z', reviewed_revision_id: '137060194' },
+    })
+      .map((b) => ('text' in b ? b.text : ''))
+      .join('\n');
+    expect(rendered).toContain('**Pending review since:** 2024-10-29T20:23:28Z');
+    expect(rendered).toContain('**Reviewed revision ID:** 137060194');
+    expect(rendered).not.toContain('Reviewed revision URL');
+    expect(parseInlineText(rendered).join('\n')).toContain(
+      'Pending review since: 2024-10-29T20:23:28Z',
+    );
   });
 });

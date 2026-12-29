@@ -136,6 +136,31 @@ describe('escapeMarkdownOutsideBlocks (issues #49, #50)', () => {
       'Intro \\<b\\>\n\n````\n```\n| <i> |\n```\n````\n\n| \\`\\`\\` | a \\| b |\n| --- | --- |\n| \\<script\\> | \\| --- \\| |',
     );
   });
+
+  it('round-trips roman-numeral-tv pipes (|X̅I̅I̅I̅|) through CommonMark in prose, flat lists, indented lists, and table cells (#136)', () => {
+    const prose = '- |X̅I̅I̅I̅| X̅X̅X̅I̅I̅ p. = 1,332,000 paces (1,332 Roman miles).';
+    expect(escapeMarkdownOutsideBlocks(prose)).toBe(
+      '\\- \\|X̅I̅I̅I̅\\| X̅X̅X̅I̅I̅ p. = 1,332,000 paces (1,332 Roman miles).',
+    );
+    expect(readBackText(escapeMarkdownOutsideBlocks(prose))).toBe(prose);
+
+    // Standalone |X̅I̅I̅I̅| on its own line stays prose (never mistaken for a pipe table row).
+    expect(escapeMarkdownOutsideBlocks('|X̅I̅I̅I̅|')).toBe('\\|X̅I̅I̅I̅\\|');
+    expect(readBackText(escapeMarkdownOutsideBlocks('|X̅I̅I̅I̅|'))).toBe('|X̅I̅I̅I̅|');
+
+    // Inside an indented list block, fencing preserves the literal pipes intact.
+    const nestedList = '- Roman:\n  - |X̅I̅I̅I̅| = 1,300,000';
+    expect(readBackText(escapeMarkdownOutsideBlocks(nestedList))).toBe(nestedList);
+
+    // Inside a wikitable cell rendered from HTML, tableRow escapes `|` once and escapeMarkdownOutsideBlocks does not double-escape.
+    const tablePlain = htmlSectionToPlainText(
+      '<table class="wikitable"><tr><th>Numeral</th><th>Value</th></tr><tr><td><span class="roman-numeral roman-numeral-tv">XIII</span></td><td>1,300,000</td></tr></table>',
+    );
+    expect(tablePlain).toBe('| Numeral | Value |\n| --- | --- |\n| \\|X̅I̅I̅I̅\\| | 1,300,000 |');
+    expect(escapeMarkdownOutsideBlocks(tablePlain)).toBe(
+      '| Numeral | Value |\n| --- | --- |\n| \\|X̅I̅I̅I̅\\| | 1,300,000 |',
+    );
+  });
 });
 
 describe('escapeMarkdownOutsideBlocks — list blocks (#81)', () => {

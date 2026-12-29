@@ -12,7 +12,10 @@ import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { wikipediaGetArticle } from '@/mcp-server/tools/definitions/wikipedia-get-article.tool.js';
+import { wikipediaGetLanguages } from '@/mcp-server/tools/definitions/wikipedia-get-languages.tool.js';
+import { wikipediaGetPageviews } from '@/mcp-server/tools/definitions/wikipedia-get-pageviews.tool.js';
 import { wikipediaGetReferences } from '@/mcp-server/tools/definitions/wikipedia-get-references.tool.js';
+import { wikipediaGetRevisions } from '@/mcp-server/tools/definitions/wikipedia-get-revisions.tool.js';
 import { wikipediaGetSections } from '@/mcp-server/tools/definitions/wikipedia-get-sections.tool.js';
 import { wikipediaGetSummary } from '@/mcp-server/tools/definitions/wikipedia-get-summary.tool.js';
 import { wikipediaSearchArticles } from '@/mcp-server/tools/definitions/wikipedia-search-articles.tool.js';
@@ -54,14 +57,14 @@ function callsFor(calls: readonly { request: Request }[], action: string): { req
   return calls.filter(({ request }) => new URL(request.url).searchParams.get('action') === action);
 }
 
-/** A section read's page-property lookup: one `action=query` for the page's disambiguation flag. */
+/** A section read's page-property lookup: one `action=query` for disambiguation + FlaggedRevs state. */
 function expectPagePropLookup(calls: readonly { request: Request }[], title: string): void {
   const lookups = callsFor(calls, 'query');
   expect(lookups).toHaveLength(1);
   expectActionRequests(lookups, 'query');
   const params = new URL(lookups[0]!.request.url).searchParams;
   expect(params.get('titles')).toBe(title);
-  expect(params.get('prop')).toBe('pageprops');
+  expect(params.get('prop')).toBe('pageprops|flagged');
   expect(params.get('ppprop')).toBe('disambiguation');
 }
 
@@ -77,14 +80,15 @@ it.each(allToolDefinitions)(
 
     const field = tool.input.shape.language;
     expect(field.parse('fr')).toBe('fr');
-    // Search tools default in Zod; the seven read tools defer defaulting to the handler so
-    // explicit language: "en" can be distinguished from omitted/"" when title is a non-en URL.
-    if (tool.name.startsWith('wikipedia_search_')) {
-      expect(field.parse(undefined)).toBe('en');
-      expect(field.parse('')).toBe('en');
-    } else {
+    // Non-title tools default in Zod; the seven title-taking read tools defer defaulting to the
+    // handler so explicit language: "en" can be distinguished from omitted/"" when title is a
+    // non-en URL.
+    if ('title' in tool.input.shape) {
       expect(field.parse(undefined)).toBeUndefined();
       expect(field.parse('')).toBe('');
+    } else {
+      expect(field.parse(undefined)).toBe('en');
+      expect(field.parse('')).toBe('en');
     }
   },
 );
@@ -144,7 +148,7 @@ it.each(['fixed host', 'missing revision'])('omits permalinks for a %s', async (
     expect(read.structuredContent).not.toHaveProperty('revision_url');
     expect(text(read)).not.toContain('oldid=');
   }
-  expect(http.calls).toHaveLength(fixed ? 7 : 5);
+  expect(http.calls).toHaveLength(fixed ? 9 : 6);
 });
 
 const tableCursor = {
@@ -264,6 +268,17 @@ it.each([
       { redirected_from: 'Alias', redirect_section: false },
       { redirected_from: 'Alias', extra: 1 },
     ].map((redirect) => encodeCursor({ ...tableCursor, redirect })),
+    ...[
+      null,
+      {},
+      { since: '', reviewedRevisionId: '10' },
+      { since: '   ', reviewedRevisionId: '10' },
+      { since: '2024-10-29T20:23:28Z', reviewedRevisionId: '0' },
+      { since: '2024-10-29T20:23:28Z', reviewedRevisionId: '42' },
+      { since: '2024-10-29T20:23:28Z', reviewedRevisionId: '99' },
+      { since: '2024-10-29T20:23:28Z', reviewedRevisionId: 'abc' },
+      { since: '2024-10-29T20:23:28Z', reviewedRevisionId: '10', extra: 1 },
+    ].map((pendingReview) => encodeCursor({ ...tableCursor, pendingReview })),
   ].map((cursor) => ({ input: { ...tableRequest, cursor }, reason: 'invalid_cursor' })),
 ])('rejects $reason before any upstream call on both surfaces (#67)', async ({ input, reason }) => {
   const fetch = vi.spyOn(globalThis, 'fetch');
@@ -461,7 +476,8 @@ it('carries paged rows, revision, cursor and the repeated header on both surface
       match: () => true,
       respond: (request) => {
         const prop = new URL(request.url).searchParams.get('prop');
-        if (prop === 'pageprops') return Response.json({ query: { pages: [{ title: 'Tables' }] } });
+        if (prop === 'pageprops|flagged')
+          return Response.json({ query: { pages: [{ title: 'Tables' }] } });
         if (prop === 'properties|revid')
           return Response.json({ parse: { revid: 42, properties: { disambiguation: '' } } });
         return Response.json({ parse: { title: 'Tables', revid: 42, text: html } });
@@ -963,6 +979,107 @@ it.each(['cirrussearch-regex-syntax-error', 'cirrussearch-regex-too-complex-erro
 
 it.each([
   {
+    upstreamCode: 'cirrussearch-query-too-long',
+    query: 'a'.repeat(340),
+    info: 'Search request is longer than the maximum allowed length. (Actual: 340; allowed: 300)',
+    hint: 'Shorten the query to 300 characters or fewer.',
+  },
+  {
+    upstreamCode: 'cirrussearch-query-too-long-with-exemptions',
+    query: `incategory:"History of Seattle" ${'a'.repeat(320)}`,
+    info: 'Search request is longer than the maximum allowed length. (Actual: 352, allowed: 300, not counting incategory)',
+    hint: 'Shorten the query to 300 characters or fewer.',
+  },
+  {
+    upstreamCode: 'cirrussearch-query-too-complex-error',
+    query: 'a* b* c* d* e* f* g* h*',
+    info: 'Your search query is too complex. It may contain too many wildcard characters, which can generate more conditions than the server is able to process. Try simplifying your query and search again.',
+    hint: 'Simplify the query or reduce wildcard characters and try again.',
+  },
+])(
+  'renders $upstreamCode as invalid_query with upstream code, message, and hint on both surfaces',
+  async ({ upstreamCode, query, info, hint }) => {
+    const http = createFetchMock([
+      {
+        match: () => true,
+        respond: () => Response.json({ error: { code: upstreamCode, info } }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await runToolContract(wikipediaSearchArticles, { query });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: `Wikipedia API error (${upstreamCode}): ${info}`,
+          data: {
+            reason: 'invalid_query',
+            upstreamCode,
+            recovery: { hint },
+          },
+        },
+      });
+      const rendered = text(result);
+      expect(rendered).toContain('invalid_query');
+      expect(rendered).toContain(upstreamCode);
+      expect(rendered).toContain(info);
+      expect(rendered).toContain(hint);
+      expect(http.calls).toHaveLength(1);
+      expectActionRequests(http.calls, 'query');
+      expect(new URL(http.calls[0]!.request.url).searchParams.get('srsearch')).toBe(query);
+    } finally {
+      http.restore();
+    }
+  },
+);
+
+it('keeps no client-side maxLength on search query and declares length and complexity in invalid_query (#140)', async () => {
+  const schema = z.toJSONSchema(wikipediaSearchArticles.input, { io: 'input' }) as {
+    properties: Record<string, Record<string, unknown>>;
+  };
+  expect(schema.properties.query).not.toHaveProperty('maxLength');
+
+  const invalidQueryContract = wikipediaSearchArticles.errors?.find(
+    (entry) => entry.reason === 'invalid_query',
+  );
+  expect(invalidQueryContract).toMatchObject({
+    code: JsonRpcErrorCode.ValidationError,
+    thrownBy: 'service',
+  });
+  expect(invalidQueryContract?.when).toContain('regex');
+  expect(invalidQueryContract?.when).toContain('300');
+  expect(invalidQueryContract?.when).toContain('wildcard');
+  expect(invalidQueryContract?.recovery).toContain('300');
+  expect(invalidQueryContract?.recovery).toContain('wildcard');
+  expect(invalidQueryContract?.recovery).toContain('insource:/…/');
+
+  // Queries past 300 UTF-16 code units (e.g. exempted operators or surrogate-pair emoji) reach
+  // upstream without a client-side cap.
+  const longValidQueries = [`incategory:"History of Seattle" ${'a'.repeat(290)}`, '🌊'.repeat(151)];
+  const http = createFetchMock([
+    {
+      match: () => true,
+      respond: () => Response.json({ query: { search: [], searchinfo: { totalhits: 0 } } }),
+    },
+  ]);
+  http.install();
+  try {
+    for (const query of longValidQueries) {
+      const result = await runToolContract(wikipediaSearchArticles, { query });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ results: [], totalCount: 0 });
+    }
+    expect(http.calls.map((c) => new URL(c.request.url).searchParams.get('srsearch'))).toEqual(
+      longValidQueries,
+    );
+  } finally {
+    http.restore();
+  }
+});
+
+it.each([
+  {
     code: 'invalidtitle',
     title: `Seine${String.fromCharCode(1)}`,
     section_index: 0,
@@ -1281,9 +1398,12 @@ it.each([0, 3])(
     });
     expect(request.mock.calls[0]?.[1]).toMatchObject({ section: String(sectionIndex) });
     expect(text(result)).toContain('Other\\_heading');
-    // The parse and its page-property lookup; no tocdata request follows.
+    // The parse and its page-property + flagged lookup; no tocdata request follows.
     expect(request).toHaveBeenCalledTimes(2);
-    expect(request.mock.calls[1]?.[1]).toMatchObject({ action: 'query', prop: 'pageprops' });
+    expect(request.mock.calls[1]?.[1]).toMatchObject({
+      action: 'query',
+      prop: 'pageprops|flagged',
+    });
   },
 );
 
@@ -1910,3 +2030,635 @@ it.each([499, 500, 501])(
     }
   },
 );
+
+describe('blank optional enum and revision_id fields (issue #112)', () => {
+  const EN_ORIGIN = 'https://en.wikipedia.org';
+  const ANALYTICS_HOST = 'wikimedia.org';
+  const OLDID = 1352725985;
+  const OLDID_URL = `https://en.wikipedia.org/w/index.php?title=Great_Seattle_Fire&oldid=${OLDID}`;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, createInMemoryStorage(), 'test');
+    vi.spyOn(getWikipediaService(), 'fetchEditionIndex').mockResolvedValue({
+      hosts: { en: EN_ORIGIN, fr: 'https://fr.wikipedia.org' },
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+    });
+  });
+
+  function installUpstreamMock() {
+    const http = createFetchMock([
+      {
+        match: (request) => new URL(request.url).hostname === ANALYTICS_HOST,
+        respond: () =>
+          Response.json({
+            items: [
+              {
+                project: 'en.wikipedia',
+                article: 'Great_Seattle_Fire',
+                granularity: 'daily',
+                timestamp: '2026010100',
+                access: 'all-access',
+                agent: 'user',
+                views: 120,
+              },
+              {
+                project: 'en.wikipedia',
+                article: 'Great_Seattle_Fire',
+                granularity: 'daily',
+                timestamp: '2026010200',
+                access: 'all-access',
+                agent: 'user',
+                views: 140,
+              },
+            ],
+          }),
+      },
+      {
+        match: (request) => {
+          const url = new URL(request.url);
+          return (
+            url.origin === EN_ORIGIN &&
+            url.pathname === '/w/api.php' &&
+            url.searchParams.get('action') === 'parse'
+          );
+        },
+        respond: (request) => {
+          const url = new URL(request.url);
+          const prop = url.searchParams.get('prop') ?? '';
+          const revid = Number(url.searchParams.get('oldid') ?? OLDID);
+          if (prop.includes('tocdata') && !prop.includes('text')) {
+            return Response.json({
+              parse: {
+                title: 'Great Seattle Fire',
+                pageid: 787457,
+                revid,
+                categories: [{ category: '1889_in_Washington_(state)' }],
+                properties: {},
+                tocdata: {
+                  sections: [
+                    { index: '1', number: '1', line: 'History', hLevel: 2, anchor: 'History' },
+                  ],
+                },
+              },
+            });
+          }
+          return Response.json({
+            parse: {
+              title: 'Great Seattle Fire',
+              pageid: 787457,
+              revid,
+              properties: {},
+              tocdata: { sections: [] },
+              text: '<p>The Great Seattle Fire burned in 1889.<sup id="cite_ref-1"><a href="#cite_note-1">[1]</a></sup></p><ol class="references"><li id="cite_note-1"><span class="reference-text">Seattle History Archive.</span></li></ol>',
+            },
+          });
+        },
+      },
+      {
+        match: (request) => {
+          const url = new URL(request.url);
+          return (
+            url.origin === EN_ORIGIN &&
+            url.pathname === '/w/api.php' &&
+            url.searchParams.get('action') === 'query'
+          );
+        },
+        respond: (request) => {
+          const params = new URL(request.url).searchParams;
+          if (params.get('list') === 'search') {
+            return Response.json({
+              query: {
+                searchinfo: { totalhits: 1 },
+                search: [
+                  {
+                    title: 'Great Seattle Fire',
+                    pageid: 787457,
+                    snippet: 'Destroyed the central business district.',
+                    wordcount: 2500,
+                    timestamp: '2026-07-01T04:31:55Z',
+                  },
+                ],
+              },
+            });
+          }
+          if (params.has('pageids')) {
+            return Response.json({
+              query: {
+                pages: [
+                  {
+                    pageid: 787457,
+                    title: 'Great Seattle Fire',
+                    description: '1889 fire in Seattle, Washington',
+                    pageprops: { wikibase_item: 'Q2586655' },
+                  },
+                ],
+              },
+            });
+          }
+          if (params.has('revids')) {
+            return Response.json({
+              query: {
+                pages: [
+                  {
+                    pageid: 787457,
+                    title: 'Great Seattle Fire',
+                    fullurl: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire',
+                    revisions: [{ revid: OLDID, timestamp: '2026-07-01T04:31:55Z' }],
+                  },
+                ],
+              },
+            });
+          }
+          if (params.get('prop')?.includes('revisions')) {
+            return Response.json({
+              query: {
+                pages: [
+                  {
+                    pageid: 787457,
+                    title: 'Great Seattle Fire',
+                    fullurl: 'https://en.wikipedia.org/wiki/Great_Seattle_Fire',
+                    revisions: [
+                      {
+                        revid: OLDID,
+                        parentid: 1350000000,
+                        timestamp: '2026-07-01T04:31:55Z',
+                        user: 'Editor',
+                        comment: 'Copyedit',
+                        size: 17000,
+                        minor: false,
+                      },
+                    ],
+                  },
+                ],
+              },
+            });
+          }
+          return Response.json({
+            query: {
+              pages: [{ pageid: 787457, title: 'Great Seattle Fire' }],
+            },
+          });
+        },
+      },
+    ]);
+    http.install();
+    onTestFinished(() => http.restore());
+    return http;
+  }
+
+  it.each([
+    {
+      label: 'wikipedia_get_article revision_id=""',
+      tool: wikipediaGetArticle,
+      omitted: { title: 'Great Seattle Fire' },
+      blank: { title: 'Great Seattle Fire', revision_id: '' },
+    },
+    {
+      label: 'wikipedia_get_sections revision_id=""',
+      tool: wikipediaGetSections,
+      omitted: { title: 'Great Seattle Fire' },
+      blank: { title: 'Great Seattle Fire', revision_id: '' },
+    },
+    {
+      label: 'wikipedia_get_references revision_id=""',
+      tool: wikipediaGetReferences,
+      omitted: { title: 'Great Seattle Fire' },
+      blank: { title: 'Great Seattle Fire', revision_id: '' },
+    },
+    {
+      label: 'wikipedia_search_articles sort=""',
+      tool: wikipediaSearchArticles,
+      omitted: { query: 'Great Seattle Fire' },
+      blank: { query: 'Great Seattle Fire', sort: '' },
+    },
+    {
+      label: 'wikipedia_get_revisions direction=""',
+      tool: wikipediaGetRevisions,
+      omitted: { title: 'Great Seattle Fire' },
+      blank: { title: 'Great Seattle Fire', direction: '' },
+    },
+    {
+      label: 'wikipedia_get_pageviews granularity=""',
+      tool: wikipediaGetPageviews,
+      omitted: { title: 'Great Seattle Fire', start: '2026-01-01', end: '2026-01-02' },
+      blank: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        granularity: '',
+      },
+    },
+    {
+      label: 'wikipedia_get_pageviews access=""',
+      tool: wikipediaGetPageviews,
+      omitted: { title: 'Great Seattle Fire', start: '2026-01-01', end: '2026-01-02' },
+      blank: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        access: '',
+      },
+    },
+    {
+      label: 'wikipedia_get_pageviews agent=""',
+      tool: wikipediaGetPageviews,
+      omitted: { title: 'Great Seattle Fire', start: '2026-01-01', end: '2026-01-02' },
+      blank: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        agent: '',
+      },
+    },
+    {
+      label: 'wikipedia_get_pageviews granularity="" + access="" + agent="" together',
+      tool: wikipediaGetPageviews,
+      omitted: { title: 'Great Seattle Fire', start: '2026-01-01', end: '2026-01-02' },
+      blank: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        granularity: '',
+        access: '',
+        agent: '',
+      },
+    },
+    {
+      label: 'wikipedia_search_articles sort="" combined with language=""',
+      tool: wikipediaSearchArticles,
+      omitted: { query: 'Great Seattle Fire' },
+      blank: { query: 'Great Seattle Fire', sort: '', language: '' },
+    },
+    {
+      label: 'wikipedia_get_revisions direction="" combined with blank optional strings',
+      tool: wikipediaGetRevisions,
+      omitted: { title: 'Great Seattle Fire' },
+      blank: {
+        title: 'Great Seattle Fire',
+        direction: '',
+        start: '',
+        end: '',
+        cursor: '',
+        language: '',
+      },
+    },
+  ])(
+    'reads $label as unset with identical output and upstream requests to omitting it',
+    async ({ tool, omitted, blank }) => {
+      const http = installUpstreamMock();
+
+      const baseline = await runToolContract(tool as never, omitted as never);
+      const baselineUrls = http.calls.map((c) => c.request.url);
+      expect(baseline.isError).toBeFalsy();
+      expect(baselineUrls.length).toBeGreaterThan(0);
+
+      const blankRes = await runToolContract(tool as never, blank as never);
+      const blankUrls = http.calls.slice(baselineUrls.length).map((c) => c.request.url);
+      expect(blankRes.isError).toBeFalsy();
+      expect(blankRes.structuredContent).toEqual(baseline.structuredContent);
+      expect(blankRes.content).toEqual(baseline.content);
+      expect(blankUrls).toEqual(baselineUrls);
+    },
+  );
+
+  it.each([
+    { name: 'wikipedia_get_article', tool: wikipediaGetArticle },
+    { name: 'wikipedia_get_sections', tool: wikipediaGetSections },
+    { name: 'wikipedia_get_references', tool: wikipediaGetReferences },
+  ])(
+    '$name honors a ?oldid= URL when revision_id is "" (including alongside blank language and variant)',
+    async ({ tool }) => {
+      const http = installUpstreamMock();
+
+      const omitted = await runToolContract(tool as never, { title: OLDID_URL } as never);
+      const omittedUrls = http.calls.map((c) => c.request.url);
+      expect(omitted.isError).toBeFalsy();
+
+      const blank = await runToolContract(
+        tool as never,
+        { title: OLDID_URL, revision_id: '', language: '', variant: '' } as never,
+      );
+      const blankUrls = http.calls.slice(omittedUrls.length).map((c) => c.request.url);
+
+      expect(blank.isError).toBeFalsy();
+      expect(blank.structuredContent).toEqual(omitted.structuredContent);
+      expect(blank.content).toEqual(omitted.content);
+      expect(blankUrls).toEqual(omittedUrls);
+      expect(blankUrls).toHaveLength(1);
+      const params = new URL(blankUrls[0]!).searchParams;
+      expect(params.get('action')).toBe('parse');
+      expect(params.get('oldid')).toBe(String(OLDID));
+      expect(params.has('page')).toBe(false);
+    },
+  );
+
+  it.each([
+    {
+      label: 'sort="newest"',
+      tool: wikipediaSearchArticles,
+      input: { query: 'Great Seattle Fire', sort: 'newest' },
+      expectedMessage: 'sort: Invalid option',
+    },
+    {
+      label: 'sort=" "',
+      tool: wikipediaSearchArticles,
+      input: { query: 'Great Seattle Fire', sort: ' ' },
+      expectedMessage: 'sort: Invalid option',
+    },
+    {
+      label: 'direction="up"',
+      tool: wikipediaGetRevisions,
+      input: { title: 'Great Seattle Fire', direction: 'up' },
+      expectedMessage: 'direction: Invalid option',
+    },
+    {
+      label: 'direction=" "',
+      tool: wikipediaGetRevisions,
+      input: { title: 'Great Seattle Fire', direction: ' ' },
+      expectedMessage: 'direction: Invalid option',
+    },
+    {
+      label: 'article revision_id="abc"',
+      tool: wikipediaGetArticle,
+      input: { title: 'Great Seattle Fire', revision_id: 'abc' },
+      expectedMessage: 'revision_id: Invalid string: must match pattern',
+    },
+    {
+      label: 'article revision_id=" "',
+      tool: wikipediaGetArticle,
+      input: { title: 'Great Seattle Fire', revision_id: ' ' },
+      expectedMessage: 'revision_id: Invalid string: must match pattern',
+    },
+    {
+      label: 'sections revision_id="abc"',
+      tool: wikipediaGetSections,
+      input: { title: 'Great Seattle Fire', revision_id: 'abc' },
+      expectedMessage: 'revision_id: Invalid string: must match pattern',
+    },
+    {
+      label: 'sections revision_id=" "',
+      tool: wikipediaGetSections,
+      input: { title: 'Great Seattle Fire', revision_id: ' ' },
+      expectedMessage: 'revision_id: Invalid string: must match pattern',
+    },
+    {
+      label: 'references revision_id="abc"',
+      tool: wikipediaGetReferences,
+      input: { title: 'Great Seattle Fire', revision_id: 'abc' },
+      expectedMessage: 'revision_id: Invalid string: must match pattern',
+    },
+    {
+      label: 'references revision_id=" "',
+      tool: wikipediaGetReferences,
+      input: { title: 'Great Seattle Fire', revision_id: ' ' },
+      expectedMessage: 'revision_id: Invalid string: must match pattern',
+    },
+    {
+      label: 'pageviews granularity="weekly"',
+      tool: wikipediaGetPageviews,
+      input: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        granularity: 'weekly',
+      },
+      expectedMessage: 'granularity: Invalid option',
+    },
+    {
+      label: 'pageviews granularity=" "',
+      tool: wikipediaGetPageviews,
+      input: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        granularity: ' ',
+      },
+      expectedMessage: 'granularity: Invalid option',
+    },
+    {
+      label: 'pageviews access="tv"',
+      tool: wikipediaGetPageviews,
+      input: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        access: 'tv',
+      },
+      expectedMessage: 'access: Invalid option',
+    },
+    {
+      label: 'pageviews access=" "',
+      tool: wikipediaGetPageviews,
+      input: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        access: ' ',
+      },
+      expectedMessage: 'access: Invalid option',
+    },
+    {
+      label: 'pageviews agent="bot"',
+      tool: wikipediaGetPageviews,
+      input: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        agent: 'bot',
+      },
+      expectedMessage: 'agent: Invalid option',
+    },
+    {
+      label: 'pageviews agent=" "',
+      tool: wikipediaGetPageviews,
+      input: {
+        title: 'Great Seattle Fire',
+        start: '2026-01-01',
+        end: '2026-01-02',
+        agent: ' ',
+      },
+      expectedMessage: 'agent: Invalid option',
+    },
+  ])(
+    'rejects invalid or whitespace-only $label as invalid_arguments with its field message',
+    async ({ tool, input, expectedMessage }) => {
+      const http = installUpstreamMock();
+      const result = await runToolContract(tool as never, input as never);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining(expectedMessage),
+          data: { reason: 'invalid_arguments' },
+        },
+      });
+      expect(text(result)).toContain(expectedMessage);
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    {
+      label: 'wikipedia_search_articles query=""',
+      tool: wikipediaSearchArticles,
+      input: { query: '' },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'empty_query',
+    },
+    {
+      label: 'wikipedia_get_summary title=""',
+      tool: wikipediaGetSummary,
+      input: { title: '' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'not_found',
+    },
+    {
+      label: 'wikipedia_get_article title=""',
+      tool: wikipediaGetArticle,
+      input: { title: '' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'not_found',
+    },
+    {
+      label: 'wikipedia_get_sections title=""',
+      tool: wikipediaGetSections,
+      input: { title: '' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'not_found',
+    },
+    {
+      label: 'wikipedia_get_languages title=""',
+      tool: wikipediaGetLanguages,
+      input: { title: '' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'not_found',
+    },
+    {
+      label: 'wikipedia_get_references title=""',
+      tool: wikipediaGetReferences,
+      input: { title: '' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'not_found',
+    },
+    {
+      label: 'wikipedia_get_revisions title=""',
+      tool: wikipediaGetRevisions,
+      input: { title: '' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'not_found',
+    },
+    {
+      label: 'wikipedia_get_pageviews title=""',
+      tool: wikipediaGetPageviews,
+      input: { title: '', start: '2026-01-01', end: '2026-01-02' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'not_found',
+    },
+    {
+      label: 'wikipedia_get_pageviews start=""',
+      tool: wikipediaGetPageviews,
+      input: { title: 'Great Seattle Fire', start: '', end: '2026-01-02' },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'invalid_date_range',
+    },
+    {
+      label: 'wikipedia_get_pageviews end=""',
+      tool: wikipediaGetPageviews,
+      input: { title: 'Great Seattle Fire', start: '2026-01-01', end: '' },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'invalid_date_range',
+    },
+    {
+      label: 'wikipedia_search_nearby latitude=""',
+      tool: wikipediaSearchNearby,
+      input: { latitude: '', longitude: -122.3321 },
+      code: JsonRpcErrorCode.InvalidParams,
+      reason: 'invalid_arguments',
+    },
+    {
+      label: 'wikipedia_search_nearby longitude=""',
+      tool: wikipediaSearchNearby,
+      input: { latitude: 47.6062, longitude: '' },
+      code: JsonRpcErrorCode.InvalidParams,
+      reason: 'invalid_arguments',
+    },
+  ])('still rejects blank required $label before HTTP', async ({ tool, input, code, reason }) => {
+    const http = installUpstreamMock();
+    const result = await runToolContract(tool as never, input as never);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code,
+        data: { reason },
+      },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('keeps tools/list input schemas as plain enum and revision_id union schemas without "" wrappers', () => {
+    const enumChecks = [
+      {
+        tool: wikipediaSearchArticles,
+        field: 'sort',
+        values: [
+          'relevance',
+          'last_edit_desc',
+          'create_timestamp_desc',
+          'incoming_links_desc',
+          'title_natural_asc',
+        ],
+        defaultValue: 'relevance',
+      },
+      {
+        tool: wikipediaGetRevisions,
+        field: 'direction',
+        values: ['older', 'newer'],
+        defaultValue: 'older',
+      },
+      {
+        tool: wikipediaGetPageviews,
+        field: 'granularity',
+        values: ['daily', 'monthly'],
+        defaultValue: 'daily',
+      },
+      {
+        tool: wikipediaGetPageviews,
+        field: 'access',
+        values: ['all-access', 'desktop', 'mobile-app', 'mobile-web'],
+        defaultValue: 'all-access',
+      },
+      {
+        tool: wikipediaGetPageviews,
+        field: 'agent',
+        values: ['user', 'all-agents', 'automated', 'spider'],
+        defaultValue: 'user',
+      },
+    ];
+
+    for (const { tool, field, values, defaultValue } of enumChecks) {
+      const schema = z.toJSONSchema(tool.input, { io: 'input' }) as {
+        properties: Record<string, Record<string, unknown>>;
+      };
+      expect(schema.properties[field]).toMatchObject({
+        type: 'string',
+        enum: values,
+        default: defaultValue,
+      });
+      expect(schema.properties[field]).not.toHaveProperty('anyOf');
+      expect(schema.properties[field]?.enum).not.toContain('');
+    }
+
+    for (const tool of [wikipediaGetArticle, wikipediaGetSections, wikipediaGetReferences]) {
+      const schema = z.toJSONSchema(tool.input, { io: 'input' }) as {
+        properties: Record<string, { anyOf?: Array<Record<string, unknown>> }>;
+      };
+      const revSchema = schema.properties.revision_id;
+      expect(revSchema?.anyOf).toHaveLength(2);
+      expect(revSchema?.anyOf).toEqual([
+        expect.objectContaining({ type: 'integer', exclusiveMinimum: 0 }),
+        expect.objectContaining({ type: 'string', pattern: '^[1-9]\\d*$' }),
+      ]);
+    }
+  });
+});

@@ -14,7 +14,13 @@ import {
   urlLink,
 } from '@/mcp-server/tools/utils/escape-markdown.js';
 import { readLanguageInput } from '@/mcp-server/tools/utils/language-input.js';
-import { revisionIdInputField, revisionUrlOutput } from '@/mcp-server/tools/utils/revision-id.js';
+import {
+  formatPendingReviewLines,
+  pendingReviewOutput,
+  revisionIdInputField,
+  revisionUrlOutput,
+  toPendingReviewOutput,
+} from '@/mcp-server/tools/utils/revision-id.js';
 import {
   checkVariant,
   unknownEditionFailure,
@@ -46,7 +52,7 @@ const DISAMBIGUATION_NOTICE =
 export const wikipediaGetArticle = tool('wikipedia_get_article', {
   title: 'Get Wikipedia Article',
   description:
-    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget and full_text is false, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read or full_text: true instead of the full text. Pass full_text: true on a full read (current or historical) to lift the outline budget and return the full rendered text in one call. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both full and section reads share the same HTML renderer: they keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, render list items as "- " or numbered "N." lines indented two spaces per nesting level (capped at 16 levels), render wikitables as pipe-delimited rows (header row first), and render infoboxes as "label: value" lines. An outer wikitable or infobox too large to include leaves "[table omitted: N rows (table T)]" on a section read or "[table omitted: N rows — call with section_index to read]" on a full read. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. Non-furniture unclassed tables (such as match boxes, tournament draws, and census tables) also render inline as pipe rows, and outer unclassed tables holding nested tables are read through as layout; neither receives a table_index or omission marker, leaving outer wikitable/infobox table_index values unchanged. Small inline icons (<= 30px with alt text) render as bare alt when alone in a cell or line (e.g. Yes/No, chess pieces) and as (alt) beside other text (e.g. winner ticks, cards, flags), while headings and code blocks omit icons. Visible Module:Chart, EasyTimeline, and Extension:Chart graphics are marked as "[chart omitted]" across section and full reads. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Ancestry charts (Ahnentafel) render once per numbered ancestor in ascending numeric order, and family tree charts list each box once in document order under "[tree chart: connecting lines omitted]". Clade trees, ancestry charts, and tree charts have no table_index or omission marker. Tables used only for layout, such as multi-column lists, keep their content as ordinary text. Reference lists are omitted; call wikipedia_get_references for sources. Page furniture is omitted from content as well — navboxes, sidebars, barboxes, maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Recognized English Wikipedia content-warning banners (ambox-speedy, ambox-delete, ambox-content, ambox-move) are reported separately in the optional warnings array across full, outline, section, and table reads (omitted when none match); absence does not mean the text is verified, non-English banner classes are not parsed, and callers reading a section should also read section_index: 0 for article-level warnings. Cite the reported revision_id with revision_url when available. The canonical url opens the current page. A current full read also returns the revision timestamp when available. Redirect pages are followed automatically, and the citation fields name the target article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
+    'Fetch article content as clean plain text. Without section_index: returns the full article with == Section == markers preserved for structure — or, when the article exceeds the size budget and full_text is false, a compact section outline (truncated: true) that points to wikipedia_get_sections plus a section_index read or full_text: true instead of the full text. Pass full_text: true on a full read (current or historical) to lift the outline budget and return the full rendered text in one call. With section_index (from wikipedia_get_sections): returns that section and every subsection nested under it, each heading above its own body. section_index 0 is the lead section, the text above the first heading, which is the full prose wikipedia_get_summary returns only a truncated fragment of. Pass optional revision_id (from wikipedia_get_revisions or a prior read) to read a historical revision instead of the current one — supported for full articles, sections, and tables; historical reads omit last_modified. Section-targeted reads are faster and smaller when only part of the article is needed. Both full and section reads share the same HTML renderer: they keep superscripts and subscripts apart from the text beside them (10²³, H₂O), render each formula as linear text (e^(iπ) + 1 = 0), or as TeX on a wiki that still serves it, with a display formula on a line of its own, render code samples as fenced blocks with their indentation intact, render list items as "- " or numbered "N." lines indented two spaces per nesting level (capped at 16 levels), render wikitables as pipe-delimited rows (header row first), and render infoboxes as "label: value" lines. An outer wikitable or infobox too large to include leaves "[table omitted: N rows (table T)]" on a section read or "[table omitted: N rows — call with section_index to read]" on a full read. Pass table_index: T with section_index to read only that table, limit whole rows per page; each page repeats the section parse, so read a whole table in as few pages as it allows by passing a limit up to table_rows (at most 500 per page). Follow next_cursor as cursor with the same inputs to continue at the pinned revision; the caption opens the first page, and every later page of a wikitable repeats its header row and delimiter. Non-furniture unclassed tables (such as match boxes, tournament draws, and census tables) also render inline as pipe rows, and outer unclassed tables holding nested tables are read through as layout; neither receives a table_index or omission marker, leaving outer wikitable/infobox table_index values unchanged. Small inline icons (<= 30px with alt text) render as bare alt when alone in a cell or line (e.g. Yes/No, chess pieces) and as (alt) beside other text (e.g. winner ticks, cards, flags), while headings and code blocks omit icons. Visible Module:Chart, EasyTimeline, and Extension:Chart graphics are marked as "[chart omitted]" across section and full reads. Phylogenetic clade trees render as fenced, indented branches, with unnamed forks preserved; unparseable trees leave "[table omitted: unparseable clade]". Ancestry charts (Ahnentafel) render once per numbered ancestor in ascending numeric order, and family tree charts list each box once in document order under "[tree chart: connecting lines omitted]". Clade trees, ancestry charts, and tree charts have no table_index or omission marker. Tables used only for layout, such as multi-column lists, keep their content as ordinary text. Reference lists are omitted; call wikipedia_get_references for sources. Page furniture is omitted from content as well — navboxes, sidebars, barboxes, maintenance banners, sister-project and library-resource boxes, portal bars, and spoken-article notices — while a hatnote naming a related article is kept. Recognized English Wikipedia content-warning banners (ambox-speedy, ambox-delete, ambox-content, ambox-move) are reported separately in the optional warnings array across full, outline, section, and table reads (omitted when none match); absence does not mean the text is verified, non-English banner classes are not parsed, and callers reading a section should also read section_index: 0 for article-level warnings. On FlaggedRevs editions (such as de, ru, pl, and protected en pages), current reads (full, outline, section, and table) also return optional pending_review (since, reviewed_revision_id, reviewed_revision_url) when the returned revision includes unreviewed edits newer than the latest reviewed revision; pass pending_review.reviewed_revision_id as revision_id to read the reviewed text. Cite the reported revision_id with revision_url when available. The canonical url opens the current page. A current full read also returns the revision timestamp when available. Redirect pages are followed automatically, and the citation fields name the target article. If no exact title matches, falls back once to Wikipedia\'s near-match title lookup (ignoring letter-case, hyphen, and diacritic differences) and reports the match in notice.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     title: z
@@ -80,7 +86,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        "Opaque next_cursor from the previous table page. It preserves the revision and original redirect. Keep title, language, section_index and table_index unchanged. If supplied, revision_id must match the cursor's revision. Pass variant on every page it should convert. Empty means the first page.",
+        "Opaque next_cursor from the previous table page. It preserves the revision, original redirect, and any pending_review snapshot. Keep title, language, section_index and table_index unchanged. If supplied, revision_id must match the cursor's revision. Pass variant on every page it should convert. Empty means the first page.",
       ),
     limit: z
       .number()
@@ -195,6 +201,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .describe(
         'ISO 8601 timestamp of that revision, for dating the content. Current full-article reads only (omitted if the optional revision-metadata lookup is unavailable); historical and section reads carry none.',
       ),
+    pending_review: pendingReviewOutput,
     language: z.string().describe('Language edition queried.'),
     variant: variantOutput,
     warnings: z
@@ -464,6 +471,9 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         ...(result.url !== undefined && { url: result.url }),
         ...(result.revisionId !== undefined && { revision_id: result.revisionId }),
         ...(result.revisionUrl && { revision_url: result.revisionUrl }),
+        ...(result.pendingReview && {
+          pending_review: toPendingReviewOutput(result.pendingReview),
+        }),
         language,
         ...(variant && { variant }),
         ...(result.warnings?.length && { warnings: result.warnings }),
@@ -566,6 +576,9 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       ...(result.revisionId !== undefined && { revision_id: result.revisionId }),
       ...(result.revisionUrl && { revision_url: result.revisionUrl }),
       ...(result.lastModified !== undefined && { last_modified: result.lastModified }),
+      ...(result.pendingReview && {
+        pending_review: toPendingReviewOutput(result.pendingReview),
+      }),
     };
     const pageType = result.disambiguation ? { page_type: 'disambiguation' as const } : {};
 
@@ -650,6 +663,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     if (result.revision_id) lines.push(`**Revision ID:** ${result.revision_id}`);
     if (result.revision_url) lines.push(`**Revision URL:** ${urlLink(result.revision_url)}`);
     if (result.last_modified) lines.push(`**Last modified:** ${result.last_modified}`);
+    lines.push(...formatPendingReviewLines(result.pending_review));
     if (result.table_index !== undefined) lines.push(`**Table index:** ${result.table_index}`);
     if (result.table_count !== undefined) lines.push(`**Table count:** ${result.table_count}`);
     if (result.table_rows !== undefined) lines.push(`**Table rows:** ${result.table_rows}`);
