@@ -2,9 +2,9 @@
 
 **Server:** wikipedia-mcp-server
 **Version:** 0.5.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -253,8 +253,9 @@ src/
     wikipedia/
       wikipedia-service.ts             # WikipediaService — REST API + Action API + Analytics Pageviews client, init/accessor, HTML → plain-text renderer, footnote extraction
       content-warnings.ts              # English Wikipedia content-warning `ambox` banner extractor from raw `action=parse` HTML
-      pageviews.ts                     # Wikimedia Analytics Pageviews host/project derivation, date-range validation, article encoding, and item normalization
-      revisions.ts                     # Revision-history date-bound parsing, direction mapping, cursor encoding/decoding, and entry normalization
+      inline-style.ts                  # Linear-time inline CSS style attribute parser and cascade helpers shared by the article renderer and content-warning extractor
+      pageviews.ts                     # Wikimedia Analytics Pageviews host/project derivation, date-range and top-articles date validation, article encoding, and item/top-article normalization
+      revisions.ts                     # Revision-history date-bound parsing, direction mapping, UTC period counting, cursor encoding/decoding, and entry normalization
       search-query.ts                  # Pure CirrusSearch query normalization — straightens paired typographic double quotes outside straight-quoted spans and regexes
       text-blocks.ts                   # Fenced-code, table-row, and indented-list grammar the renderer writes and the escaper reads back
       text-characters.ts               # Entity decoder, block mark, and superscript/subscript glyph tables shared by the renderer and the linearizer
@@ -271,11 +272,12 @@ src/
       wikipedia-get-references.tool.ts
       wikipedia-get-revisions.tool.ts
       wikipedia-get-pageviews.tool.ts
+      wikipedia-get-most-viewed.tool.ts
       index.ts                         # Barrel export: allToolDefinitions[]
     tools/utils/
       escape-markdown.ts               # Markdown escaping for format() — prose escaped, code fences and row delimiters kept, list blocks fenced, URLs as links; `quotedNotice` renders notices that quote caller or upstream text
-      language-input.ts                # Shared edition inputs: `languageInput` for search tools (omitted/empty defaults to `"en"`) and `readLanguageInput` for the seven title-taking read tools (keeps omitted/empty distinct from explicit `"en"` for URL-edition conflict checks)
-      revision-id.ts                   # Shared `revision_id` input, positive safe-integer parser and optional `revision_url` output
+      language-input.ts                # Shared edition inputs: `languageInput` for search and most-viewed tools (omitted/empty defaults to `"en"`) and `readLanguageInput` for the seven title-taking read tools (keeps omitted/empty distinct from explicit `"en"` for URL-edition conflict checks)
+      revision-id.ts                   # Shared `revision_id` input, positive safe-integer parser, optional `revision_url` output, and FlaggedRevs `pendingReviewOutput`, `toPendingReviewOutput`, and `formatPendingReviewLines` helpers
       script-variant.ts                # The `variant` input and output, the pre-read `invalid_variant` check, and the `invalid_language` wording for a variant code, shared by the four tools that take it
       title-url.ts                     # Shared Wikipedia article URL resolver for all seven title-taking read tools — host, edition, variant-path, and `?oldid=` parsing and conflict checks
 skills/
@@ -368,7 +370,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -443,7 +445,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
