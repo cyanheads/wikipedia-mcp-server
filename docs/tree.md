@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-12-24 03:01:25
+Generated on: 2026-12-29 19:01:22
 
 ```text
 wikipedia-mcp-server/
@@ -29,6 +29,7 @@ wikipedia-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -137,7 +138,6 @@ wikipedia-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -156,6 +156,7 @@ wikipedia-mcp-server/
 │   │       │   ├── index.ts
 │   │       │   ├── wikipedia-get-article.tool.ts
 │   │       │   ├── wikipedia-get-languages.tool.ts
+│   │       │   ├── wikipedia-get-most-viewed.tool.ts
 │   │       │   ├── wikipedia-get-pageviews.tool.ts
 │   │       │   ├── wikipedia-get-references.tool.ts
 │   │       │   ├── wikipedia-get-revisions.tool.ts
@@ -172,6 +173,7 @@ wikipedia-mcp-server/
 │   ├── services/
 │   │   └── wikipedia/
 │   │       ├── content-warnings.ts
+│   │       ├── inline-style.ts
 │   │       ├── mathml.ts
 │   │       ├── pageviews.ts
 │   │       ├── revisions.ts
@@ -188,7 +190,8 @@ wikipedia-mcp-server/
 │   │   ├── formulas/
 │   │   │   ├── euler-identity-extract.json
 │   │   │   ├── euler-identity-s0.json
-│   │   │   └── formulas.json
+│   │   │   ├── formulas.json
+│   │   │   └── inline-formatting.json
 │   │   ├── lists/
 │   │   │   ├── late-show-top-ten-list-s2.json
 │   │   │   ├── mercury-summary.json
@@ -209,6 +212,7 @@ wikipedia-mcp-server/
 │   │   │   ├── seine.json
 │   │   │   └── simple-seine.json
 │   │   └── tables/
+│   │       ├── noprint-and-portals.json
 │   │       └── unclassed-and-icons.json
 │   ├── helpers/
 │   │   ├── commonmark.ts
@@ -221,6 +225,7 @@ wikipedia-mcp-server/
 │   │       ├── definitions/
 │   │       │   ├── wikipedia-get-article.tool.test.ts
 │   │       │   ├── wikipedia-get-languages.tool.test.ts
+│   │       │   ├── wikipedia-get-most-viewed.tool.test.ts
 │   │       │   ├── wikipedia-get-pageviews.tool.test.ts
 │   │       │   ├── wikipedia-get-references.tool.test.ts
 │   │       │   ├── wikipedia-get-revisions.tool.test.ts
@@ -241,6 +246,7 @@ wikipedia-mcp-server/
 │   │   └── wikipedia/
 │   │       ├── content-warnings.test.ts
 │   │       ├── historical-revisions.test.ts
+│   │       ├── inline-style.test.ts
 │   │       ├── mathml.test.ts
 │   │       ├── near-match-title.test.ts
 │   │       ├── pageviews.test.ts

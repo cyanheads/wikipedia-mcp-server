@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-29
+
+Add wikipedia_get_most_viewed, UTC edit-count aggregation, FlaggedRevs pending-review metadata, and search last_edited timestamps, plus HTML rendering and CirrusSearch query fixes on mcp-ts-core 0.13.29
+
 ## [0.5.3](changelog/0.5.x/0.5.3.md) — 2026-12-23
 
 Unified action=parse full reads, content warnings, article URL inputs, Cite sub-references, and revision tags
