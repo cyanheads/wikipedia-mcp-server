@@ -360,7 +360,7 @@ describe('wikipedia_get_references — single-page articles', () => {
     });
     expect(out.next_cursor).toBeUndefined();
     expect(out.notice).toBe(
-      'This article has no footnotes. A bibliography, further-reading, or external-links section is not a footnote list: find it with wikipedia_get_sections and read it with wikipedia_get_article.',
+      'This article has no footnotes. For a bibliography, further-reading, or external-links section, find it with wikipedia_get_sections and read it with wikipedia_get_article. Its external_links field lists visible link destinations.',
     );
     expect(text(result)).toContain('**Total references:** 0 (0 on this page)');
     // The notice is the server's own Markdown, so it renders as a block quote unescaped.

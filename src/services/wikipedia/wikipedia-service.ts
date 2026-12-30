@@ -27,9 +27,10 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import { type ContentWarning, extractContentWarnings } from './content-warnings.js';
 import {
-  hasCssOverline,
   hasOverriddenDisplayNone,
+  hasTextDecoration,
   hasVisibleBorderTop,
+  htmlAttribute,
   isBlockDisplay,
   isHiddenByInlineStyle,
   isNegativeMarginInlineBlock,
@@ -50,6 +51,7 @@ import {
   projectFromBaseUrl,
   validatePageviewDateRange,
 } from './pageviews.js';
+import { fetchRevisionComparison } from './revision-comparison.js';
 import {
   accumulateRevisionCounts,
   type DecodedRevisionsCountCursor,
@@ -95,6 +97,7 @@ import type {
   PageviewsResult,
   PendingReview,
   RestSummaryRaw,
+  RevisionComparisonQuery,
   RevisionCountBucket,
   RevisionsQuery,
   RevisionsResult,
@@ -701,6 +704,99 @@ function templateLinkRowEnd(
   return isSingleTemplateLinkBody(body) ? stop.index + stop[0].length : undefined;
 }
 
+/** Edition-specific panels. Check a whole class on the actual tag, including Italian encoded underscores. */
+const NOTICE_CLASSES = new Set([
+  'asbox',
+  'stub',
+  'sisterwikilinkt',
+  'autres-projets',
+  'mw-authority-control',
+  'sisterproject',
+  'tfd',
+]);
+const SISTER_URL =
+  /^(?:https?:)?\/\/(?:(?:commons|species)\.wikimedia|[a-z0-9-]+\.(?:wikiquote|wiktionary|wikisource|wikinews|wikibooks|wikivoyage|wikiversity))\.org\//i;
+
+/**
+ * A Portuguese mobile layout is generic. Require the template's text panel and a sister
+ * link inside it. Stop at each div boundary so nested or unclosed candidates stay linear.
+ */
+function isMobileSisterPanel(html: string, start: number): boolean {
+  const boundary = /<(\/?)div(?=[\s/>])[^<>]*>/gi;
+  boundary.lastIndex = start;
+  let panel = boundary.exec(html);
+  if (!panel || /\S/.test(html.slice(start, panel.index))) return false;
+  if (!panel[1] && hasToken(panel[0], 'image-container')) {
+    if (!boundary.exec(html)?.[1]) return false;
+    const afterImage = boundary.lastIndex;
+    panel = boundary.exec(html);
+    if (!panel || /\S/.test(html.slice(afterImage, panel.index))) return false;
+  }
+  if (panel[1] || !hasToken(panel[0], 'text-container')) return false;
+  const from = boundary.lastIndex;
+  const close = boundary.exec(html);
+  if (!close?.[1]) return false;
+  const end = /\s*<\/div\s*>/iy;
+  end.lastIndex = boundary.lastIndex;
+  if (!end.test(html)) return false;
+  for (const anchor of html.slice(from, close.index).matchAll(/<a(?=[\s/>])[^<>]*>/gi)) {
+    if (SISTER_URL.test(htmlAttribute(anchor[0], 'href') ?? '')) return true;
+  }
+  return false;
+}
+
+function hasToken(tag: string, token: string): boolean {
+  return htmlAttribute(tag, 'class')?.split(/\s+/).includes(token) ?? false;
+}
+
+/** Italian interProject hides its menu but emits a visible sister-project list beside it. */
+function italianSisterListEnd(html: string, start: number): number {
+  const prefix = /\s*<ul(?=[\s>])[^<>]*>/iy;
+  prefix.lastIndex = start;
+  if (!prefix.test(html)) return start;
+  const item = /\s*<li(?=[\s>])[^<>]*>\s*<span(?=[\s>])[^<>]*>\s*(<a(?=[\s>])[^<>]*>)/iy;
+  const boundary = /<\/li\s*>|<(?:li|ul)(?=[\s/>])|<\/ul\s*>/gi;
+  const end = /\s*<\/ul\s*>/iy;
+  item.lastIndex = prefix.lastIndex;
+  for (let match = item.exec(html); match; match = item.exec(html)) {
+    const anchor = match[1];
+    if (
+      !anchor ||
+      !/^Collabora\s+a\s+/i.test(htmlAttribute(anchor, 'title') ?? '') ||
+      !SISTER_URL.test(htmlAttribute(anchor, 'href') ?? '')
+    )
+      return start;
+    boundary.lastIndex = item.lastIndex;
+    if (boundary.exec(html)?.[0].slice(0, 4).toLowerCase() !== '</li') return start;
+    end.lastIndex = boundary.lastIndex;
+    if (end.test(html)) return end.lastIndex;
+    item.lastIndex = boundary.lastIndex;
+  }
+  return start;
+}
+
+function isEditionPanel(tag: string, name: string, html: string, start: number): boolean {
+  if (name !== 'div' && name !== 'td' && name !== 'table' && name !== 'ul') return false;
+  if (name === 'div' && htmlAttribute(tag, 'id') === 'normdaten') return true;
+  const tokens = htmlAttribute(tag, 'class')?.toLowerCase().split(/\s+/);
+  if (!tokens) return false;
+  if (name === 'div') {
+    return (
+      tokens.some((token) => NOTICE_CLASSES.has(token)) ||
+      (tokens.includes('bandeau-container') && tokens.includes('bandeau-article')) ||
+      (tokens.includes('noprint') &&
+        tokens.includes('mobile-stack') &&
+        isMobileSisterPanel(html, start))
+    );
+  }
+  if (!tokens.includes('noprint')) return false;
+  if (name === 'table')
+    return (
+      tokens.includes('infobox') && tokens.includes('plainlinks') && !tokens.includes('dablink')
+    );
+  return tokens.includes(name === 'ul' ? 'navigation-box' : 'sinottico_piede2');
+}
+
 /**
  * Remove every element {@link isDropped} selects, in one linear pass over `html`'s open tags.
  *
@@ -724,9 +820,16 @@ function dropElements(html: string, hiddenUntil = 0): string {
     if (open.index >= hiddenUntil && HIDDEN_VISIBILITY.test(open[0])) {
       hiddenUntil = elementEnd(tagged, tagName, bodyStart, html.length);
     }
-    if (isDropped(open[0], tagName)) {
+    if (isDropped(open[0], tagName) || isEditionPanel(open[0], tagName, tagged, bodyStart)) {
       kept += html.slice(cursor, open.index);
       cursor = elementEnd(tagged, tagName, bodyStart, html.length);
+      if (
+        tagName === 'div' &&
+        htmlAttribute(open[0], 'id') === 'interProject' &&
+        isHiddenByInlineStyle(open[0])
+      ) {
+        cursor = italianSisterListEnd(tagged, cursor);
+      }
     } else if (tagName === 'tr' && isNoprint(open[0])) {
       const end = templateLinkRowEnd(tagged, bodyStart, trBoundary);
       if (end === undefined) continue;
@@ -1178,7 +1281,7 @@ function cellText(html: string, separator: string): string {
 }
 
 /** A cell's text, joining a header cell's wrapped lines with spaces and a data cell's items with `; `. */
-function cellLine(cell: TableCell): string {
+function cellLine(cell: Pick<TableCell, 'header' | 'html'>): string {
   return cellText(cell.html, cell.header ? ' ' : '; ');
 }
 
@@ -1253,28 +1356,29 @@ function parseTable(body: string): { caption: string; rows: TableCell[][] } {
  * alone on its row heads no columns — it is a title or a group label (`Group A`, `Season by season`)
  * — so it is written once too, where repeating it would fill a whole line with one phrase.
  */
-function tableGrid(rows: readonly TableCell[][]): string[][] {
-  const grid: string[][] = [];
-  const carried: Array<{ text: string; rows: number } | undefined> = [];
-  const takeCarried = (line: string[], column: number): boolean => {
+function tableGrid(rows: readonly TableCell[][]) {
+  type Slot = { text: string; source: TableCell } | undefined;
+  const grid: Slot[][] = [];
+  const carried: Array<{ slot: Slot; rows: number } | undefined> = [];
+  const takeCarried = (line: Slot[], column: number): boolean => {
     const carry = carried[column];
     if (!carry || carry.rows === 0) return false;
-    line[column] = carry.text;
+    line[column] = carry.slot;
     carry.rows--;
     return true;
   };
 
   for (const row of rows) {
-    const line: string[] = [];
+    const line: Slot[] = [];
     const headerRow = row.length > 1 && row.every((cell) => cell.header);
     let column = 0;
     for (const cell of row) {
       while (takeCarried(line, column)) column++;
-      const text = cellLine(cell);
+      const slot = { text: cellLine(cell), source: cell };
       for (let offset = 0; offset < cell.colspan; offset++, column++) {
-        const value = offset === 0 || headerRow ? text : '';
+        const value = offset === 0 || headerRow ? slot : undefined;
         line[column] = value;
-        carried[column] = cell.rowspan > 1 ? { text: value, rows: cell.rowspan - 1 } : undefined;
+        carried[column] = cell.rowspan > 1 ? { slot: value, rows: cell.rowspan - 1 } : undefined;
       }
     }
     for (; column < carried.length; column++) takeCarried(line, column);
@@ -1282,18 +1386,62 @@ function tableGrid(rows: readonly TableCell[][]): string[][] {
   }
 
   const width = grid.reduce((widest, line) => Math.max(widest, line.length), 0);
-  return grid.map((line) => Array.from({ length: width }, (_, i) => line[i] ?? ''));
+  return { grid, width };
 }
 
 /** A header beside data labels the row. Spanish taxoboxes already include the colon in labels. */
-function infoboxLine(row: readonly TableCell[]): string {
+function infoboxFields(row: readonly Pick<TableCell, 'header' | 'html'>[]): string {
   const [label, ...values] = row;
   if (label?.header && values.length > 0 && values.every((cell) => !cell.header)) {
-    const labelText = cellLine(label).replace(/\s*:$/, '');
+    const text = cellLine(label);
+    const labelText = text.endsWith(':') ? text.slice(0, -1).trimEnd() : text;
     const valueText = values.map(cellLine).filter(Boolean).join('; ');
     return labelText && valueText ? `${labelText}: ${valueText}` : labelText || valueText;
   }
   return row.map(cellLine).filter(Boolean).join('; ');
+}
+
+/**
+ * Nested tables start and end a line inside one pageable source row. Flush each run of
+ * adjacent fields as we reach it, saving only the enclosing cell's header flag. Re-parsing
+ * each child table or copying its rendered text through every ancestor would be quadratic.
+ */
+function infoboxLine(row: readonly TableCell[]): string {
+  if (!row.some((cell) => /<table\b/i.test(cell.html))) return infoboxFields(row);
+  const lines: string[] = [];
+  const fields: Pick<TableCell, 'header' | 'html'>[] = [];
+  const flush = () => {
+    const line = infoboxFields(fields);
+    if (line) lines.push(line);
+    fields.length = 0;
+  };
+  for (const cell of row) {
+    const parents: boolean[] = [];
+    let header = cell.header;
+    let start = 0;
+    let insideCell = true;
+    for (const match of cell.html.matchAll(TABLE_STRUCTURE_TAG)) {
+      const name = (match[2] as string).toLowerCase();
+      const closing = match[1] === '/';
+      const fragment = cell.html.slice(start, match.index);
+      if (insideCell || /\S/.test(fragment)) fields.push({ header, html: fragment });
+      start = match.index + match[0].length;
+      insideCell = name === 'table' ? closing : !closing && name !== 'tr';
+      if (name === 'table') {
+        flush();
+        if (closing) header = parents.pop() ?? cell.header;
+        else parents.push(header);
+      } else if (name === 'tr' || name === 'caption') {
+        flush();
+        header = name === 'caption';
+      } else if (!closing) {
+        header = name === 'th';
+      }
+    }
+    if (start < cell.html.length || !start) fields.push({ header, html: cell.html.slice(start) });
+  }
+  flush();
+  return lines.join('\n');
 }
 
 type TableRenderer = (kind: 'grid' | 'infobox', body: string, index: number) => string;
@@ -1302,7 +1450,13 @@ type TableRenderer = (kind: 'grid' | 'infobox', body: string, index: number) => 
  * Cursors address source rows so existing cursors still work. Count only rows with text after
  * expanding spans, before adding pipes. Inline reads take every visible row through the same path.
  */
-function pageTable(kind: 'grid' | 'infobox', body: string, offset = 0, limit = Infinity) {
+function pageTable(
+  kind: 'grid' | 'infobox',
+  body: string,
+  offset = 0,
+  limit = Infinity,
+  links?: ArticleLinks,
+) {
   const { caption, rows } = parseTable(body);
   if (offset > 0 && offset >= rows.length) {
     throw validationError('The table cursor row offset is past the end of the pinned table.', {
@@ -1310,7 +1464,11 @@ function pageTable(kind: 'grid' | 'infobox', body: string, offset = 0, limit = I
     });
   }
 
-  const grid = kind === 'grid' ? tableGrid(rows) : undefined;
+  const layout = kind === 'grid' ? tableGrid(rows) : undefined;
+  // The same source cell can appear on several pages. Visit it once in document order,
+  // even when the first time this page displays it is midway through a rowspan.
+  const selected = links && new Set<TableCell>();
+  let headerIndex = -1;
   const lines: string[] = [];
   let header = '';
   let rowOffset = 0;
@@ -1318,23 +1476,45 @@ function pageTable(kind: 'grid' | 'infobox', body: string, offset = 0, limit = I
   let total = 0;
   let nextOffset: number | undefined;
   for (const [index, row] of rows.entries()) {
-    const line = grid?.[index] ?? infoboxLine(row);
+    const slots = layout?.grid[index];
+    const line = layout
+      ? Array.from({ length: layout.width }, (_, i) => slots?.[i]?.text ?? '')
+      : infoboxLine(row);
     if (typeof line === 'string') {
       if (!line) continue;
     } else {
       if (!line.some(Boolean)) continue;
-      if (total === 0) header = `${tableRow(line)}\n${tableDelimiterRow(line.length)}`;
+      if (total === 0) {
+        header = `${tableRow(line)}\n${tableDelimiterRow(line.length)}`;
+        headerIndex = index;
+      }
     }
     total++;
     if (index < offset) rowOffset++;
     else if (rowsReturned < limit) {
+      if (selected) {
+        if (slots) {
+          for (const slot of slots) if (slot?.text) selected.add(slot.source);
+        } else {
+          for (const cell of row) selected.add(cell);
+        }
+      }
       if (!rowsReturned && header) lines.push(header);
       if (typeof line === 'string') lines.push(line);
       else if (total > 1) lines.push(tableRow(line));
       rowsReturned++;
     } else nextOffset ??= index;
   }
+  if (links && selected) {
+    if (!offset) links.collect(caption);
+    for (const [index, row] of rows.entries()) {
+      for (const cell of row) {
+        if (selected.has(cell) || (rowsReturned && index === headerIndex)) links.collect(cell.html);
+      }
+    }
+  }
   return {
+    captionHtml: caption,
     caption: offset === 0 ? cellText(caption, ' ') : '',
     table: lines.join('\n'),
     rowOffset,
@@ -1355,14 +1535,16 @@ function renderTable(
   body: string,
   index: number,
   omitOrdinal = false,
+  links?: ArticleLinks,
 ): string {
-  const { caption, table, total } = pageTable(kind, body);
-  const rendered =
-    new TextEncoder().encode(table).length > DATA_TABLE_MAX_BYTES
-      ? omitOrdinal
-        ? `[table omitted: ${total} rows — call with section_index to read]`
-        : `[table omitted: ${total} rows (table ${index})]`
-      : table;
+  const { caption, captionHtml, table, total } = pageTable(kind, body);
+  const omitted = new TextEncoder().encode(table).length > DATA_TABLE_MAX_BYTES;
+  links?.collect(omitted ? captionHtml : body);
+  const rendered = omitted
+    ? omitOrdinal
+      ? `[table omitted: ${total} rows — call with section_index to read]`
+      : `[table omitted: ${total} rows (table ${index})]`
+    : table;
   return tableContent(kind, caption, rendered);
 }
 
@@ -1520,9 +1702,17 @@ function renderTreeChart(body: string): string {
  * render whole with no `table_index` and no omission marker. A `wikitable` or `infobox` directly
  * inside `role="presentation"` keeps its `table_index`.
  */
-function renderDataTables(html: string, parked: ParkedBlocks, render: TableRenderer): string {
+function renderDataTables(
+  html: string,
+  parked: ParkedBlocks,
+  render: TableRenderer,
+  links?: ArticleLinks,
+): string {
   const roots = parseTableTree(html);
-  if (!roots.length) return html;
+  if (!roots.length) {
+    links?.collect(html);
+    return html;
+  }
 
   let rendered = '';
   let cursor = 0;
@@ -1534,31 +1724,40 @@ function renderDataTables(html: string, parked: ParkedBlocks, render: TableRende
 
   for (let task = pending.pop(); task; task = pending.pop()) {
     const { node, unindexed } = task;
-    let block: string;
-    if (node.clade) {
-      block = renderClade(html.slice(node.bodyStart, node.end));
-    } else if (node.ahnentafel) {
-      block = renderAhnentafel(html.slice(node.bodyStart, node.end));
-    } else if (node.treeChart) {
-      block = renderTreeChart(html.slice(node.bodyStart, node.end));
-    } else if (node.kind) {
-      const body = html.slice(node.bodyStart, node.end);
-      block = unindexed ? renderUnindexedTable(node.kind, body) : render(node.kind, body, ++index);
-    } else if (node.layout || node.children.length > 0) {
+    const chart = node.clade || node.ahnentafel || node.treeChart;
+    if (!chart && !node.kind && (node.layout || node.children.length > 0)) {
       const childUnindexed = unindexed || !node.layout;
       for (let i = node.children.length - 1; i >= 0; i--) {
         pending.push({ node: node.children[i] as TableNode, unindexed: childUnindexed });
       }
       continue;
+    }
+    const prose = html.slice(cursor, node.openStart);
+    links?.collect(prose);
+    const body = html.slice(node.bodyStart, node.end);
+    let block: string;
+    if (node.clade) {
+      block = renderClade(body);
+    } else if (node.ahnentafel) {
+      block = renderAhnentafel(body);
+    } else if (node.treeChart) {
+      block = renderTreeChart(body);
+    } else if (node.kind) {
+      block = unindexed ? renderUnindexedTable(node.kind, body) : render(node.kind, body, ++index);
     } else {
-      const body = html.slice(node.bodyStart, node.end);
       block = renderUnclassedAhnentafel(body) ?? renderUnindexedTable('grid', body);
     }
-    rendered += html.slice(cursor, node.openStart) + parked.park(block);
+    // Only indexed data tables have their own byte-budget decision in renderTable.
+    if ((chart || !node.kind || unindexed) && block && !(node.clade && block === OMITTED_CLADE))
+      links?.collect(body);
+    rendered += prose + parked.park(block);
     cursor = node.end;
   }
+  links?.collect(html.slice(cursor));
   return rendered + html.slice(cursor);
 }
+
+const OMITTED_CLADE = '[table omitted: unparseable clade]';
 
 /** A clade cell's own text and nested tables, excluding descendant text from that own text. */
 type CladeCell = { html: string[]; children: CladeRow[][] };
@@ -1572,7 +1771,7 @@ type CladeFrame = { rows: CladeRow[]; row?: CladeRow; cell?: CladeCell };
  * Both parsing and output traversal use stacks so deeply nested forks do not consume the JS stack.
  */
 function renderClade(body: string): string {
-  const omitted = '[table omitted: unparseable clade]';
+  const omitted = OMITTED_CLADE;
   const root: CladeFrame = { rows: [] };
   const frames = [root];
   const tag = new RegExp(TABLE_STRUCTURE_TAG.source, 'gi');
@@ -1700,11 +1899,15 @@ export function htmlSectionToPlainText(
   html: string,
   options?: { omitTableOrdinal?: boolean },
 ): string {
+  return renderArticleHtml(html, options?.omitTableOrdinal);
+}
+
+/** Keep link collection in sync across prose, captions and inline tables. */
+function renderArticleHtml(html: string, omitTableOrdinal = false, links?: ArticleLinks): string {
   return renderSectionHtml(
     html,
-    options?.omitTableOrdinal
-      ? (kind, body, index) => renderTable(kind, body, index, true)
-      : renderTable,
+    (kind, body, index) => renderTable(kind, body, index, omitTableOrdinal, links),
+    links,
   );
 }
 
@@ -2275,7 +2478,9 @@ function applyOverlines(html: string): string {
     if (tok.close || tok.closeIdx === -1) continue;
     const tv = tok.tagName === 'span' && isRomanNumeralTV(tok.raw);
     const over =
-      tv || (tok.tagName === 'span' && isRomanNumeralT(tok.raw)) || hasCssOverline(tok.raw);
+      tv ||
+      (tok.tagName === 'span' && isRomanNumeralT(tok.raw)) ||
+      hasTextDecoration(tok.raw, 'overline');
     if (over) {
       isOverlined[i] = true;
       isTv[i] = tv;
@@ -2367,6 +2572,124 @@ function applyOverlines(html: string): string {
   return out.join('');
 }
 
+/**
+ * Emit literal marks only around visible text. Remember its last chunk so closing punctuation
+ * precedes trailing whitespace, including entities and whitespace inside nested tags. A block
+ * ends the current run. Its pending break is consumed only between values, so adjacent blocks
+ * neither double the break nor turn a paragraph into a series of empty lines.
+ */
+function markInlineRuns(html: string): string {
+  if (!/<(?:s|del|strike|q|hr|center)(?=[\s/>])|text-decoration|display/i.test(html)) return html;
+  const tokens = scanBalancedTags(html);
+  const out: string[] = [];
+  const marks: { close: number; mark: string }[] = [];
+  const blockEnds = new Set<number>();
+  let restoredEnd = -1;
+  let marked = 0;
+  let last = -1;
+  let pendingBreak = false;
+  let cursor = 0;
+
+  const finish = (keep = 0) => {
+    for (let end = marks[marked - 1]; end && marked > keep; end = marks[marked - 1]) {
+      out[last] += end.mark;
+      marked--;
+    }
+  };
+
+  const emit = (raw: string) => {
+    if (!raw) return;
+    if (!marks.length && !pendingBreak) {
+      out.push(raw);
+      if (/\S/.test(raw)) last = out.length - 1;
+      return;
+    }
+    let first = -1;
+    let end = 0;
+    for (let i = 0; i < raw.length; ) {
+      const token = readInlineToken(raw, i);
+      if (!/^[\s\p{Cf}]+$/u.test(token.decoded)) {
+        if (first < 0) first = i;
+        end = token.next;
+      }
+      i = token.next;
+    }
+    if (first < 0) {
+      out.push(raw);
+      return;
+    }
+    out.push(raw.slice(0, first));
+    if (pendingBreak) out.push('<br>');
+    pendingBreak = false;
+    for (let next = marks[marked]; next; next = marks[++marked]) out.push(next.mark);
+    last = out.push(raw.slice(first, end)) - 1;
+    out.push(raw.slice(end));
+  };
+
+  for (const [i, tok] of tokens.entries()) {
+    if (tok.start < cursor) continue;
+    emit(html.slice(cursor, tok.start));
+    cursor = tok.end;
+    const name = tok.tagName;
+    const paired = tokens[tok.closeIdx];
+    if (paired && (name === 'pre' || name === 'code')) {
+      if (name === 'pre') {
+        finish();
+        pendingBreak = false;
+        last = -1;
+        out.push(html.slice(tok.start, paired.end));
+      } else {
+        const code = html.slice(tok.start, paired.end);
+        if ((marks.length || pendingBreak) && !stripMarkup(code)) out.push(code);
+        else emit(code);
+      }
+      cursor = paired.end;
+      continue;
+    }
+    if (name === 'img') {
+      const alt = iconAlt(tok.raw);
+      if (alt) {
+        if (marks.length)
+          emit(alt.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+        else emit(tok.raw);
+        continue;
+      }
+    }
+    const structural = name !== 'hr' && STACKED_BLOCK_BOUNDARY.has(name);
+    const block =
+      name === 'hr' ||
+      name === 'center' ||
+      blockEnds.has(i) ||
+      (paired && i > restoredEnd && isBlockDisplay(tok.raw));
+    if (paired && block) blockEnds.add(tok.closeIdx);
+    if (paired && i > restoredEnd && hasOverriddenDisplayNone(tok.raw)) restoredEnd = tok.closeIdx;
+    if (structural || block) {
+      finish();
+      pendingBreak = !structural && last !== -1;
+      if (structural) last = -1;
+    }
+    for (let top = marks.at(-1); top && top.close <= i; top = marks.at(-1)) {
+      finish(marks.length - 1);
+      marks.pop();
+    }
+    if (paired) {
+      const strike =
+        name === 's' ||
+        name === 'strike' ||
+        name === 'del' ||
+        hasTextDecoration(tok.raw, 'line-through');
+      if (strike && !marks.some(({ mark }) => mark === '~~'))
+        marks.push({ close: tok.closeIdx, mark: '~~' });
+      if (name === 'q' && !marks.some(({ mark }) => mark === '"'))
+        marks.push({ close: tok.closeIdx, mark: '"' });
+    }
+    out.push(tok.raw);
+  }
+  emit(html.slice(cursor));
+  finish();
+  return out.join('');
+}
+
 /** Preserve formulas, stacked spans, restored boxes, roots, overlines, and scripts before tag stripping. */
 function prepareInlineHtml(html: string): string {
   let text = dropComments(html);
@@ -2407,15 +2730,15 @@ function prepareInlineHtml(html: string): string {
   text = formatRestoredHiddenElements(text);
   text = wrapRadicalSpans(text);
   text = applyOverlines(text);
-  return renderScripts(text);
+  return markInlineRuns(renderScripts(text));
 }
 
 /** Share the preparation and table walk between inline rendering and selected-table reads. */
-function renderSectionHtml(html: string, render: TableRenderer): string {
+function renderSectionHtml(html: string, render: TableRenderer, links?: ArticleLinks): string {
   let text = prepareInlineHtml(html);
 
   const parked = new ParkedBlocks();
-  text = renderDataTables(text, parked, render);
+  text = renderDataTables(text, parked, render, links);
 
   // A table parked inside a `<pre>` is restored into the code before the fence is sized, so no
   // backtick run in it can close the fence early.
@@ -2807,6 +3130,66 @@ const DOI_HOSTS: ReadonlySet<string> = new Set(['doi.org', 'dx.doi.org']);
 /** `html` cut after its last `>`, so a tag scan never runs `[^>]*` off the end of the payload. */
 function taggedPrefix(html: string): string {
   return html.slice(0, html.lastIndexOf('>') + 1);
+}
+
+type ArticleLink = { text: string; url: string };
+
+/** Collect from prepared, emitted HTML fragments only. No sentinels enter text or byte counts. */
+class ArticleLinks {
+  private readonly origin: URL;
+  private readonly project: string | undefined;
+  private readonly entries: ArticleLink[] = [];
+  private readonly seen = new Map<string, Set<string>>();
+
+  constructor(origin: string) {
+    this.origin = new URL(origin);
+    this.project = projectFromBaseUrl(origin);
+  }
+
+  collect(html: string) {
+    if (!ANCHOR_OPENER_START.test(html)) return;
+    let open: RegExpExecArray | undefined;
+    for (const tag of html.matchAll(ANCHOR_BOUNDARY)) {
+      // HTML anchors cannot nest. Reset at a new opener rather than rescanning overlapping labels.
+      if (tag[1] !== '/') {
+        open = tag;
+        continue;
+      }
+      if (!open) continue;
+      const start = open;
+      open = undefined;
+      if (!hasToken(start[0], 'external')) continue;
+      const decoded = htmlAttribute(start[0], 'href');
+      if (!decoded) continue;
+      const url = decoded.startsWith('//') ? `https:${decoded}` : decoded;
+      const target = URL.parse(url, this.origin);
+      if (
+        target?.hostname === 'geohack.toolforge.org' ||
+        (target?.hostname === 'tools.wmflabs.org' && target.pathname.startsWith('/geohack/')) ||
+        (target?.hostname === 'toolserver.org' && target.pathname.startsWith('/~geohack/'))
+      )
+        continue;
+      if (
+        target &&
+        (target.searchParams.has('action', 'edit') ||
+          target.searchParams.has('veaction', 'edit')) &&
+        (target.host === this.origin.host ||
+          (this.project && projectFromBaseUrl(target.origin) === this.project))
+      )
+        continue;
+      const text = cellText(html.slice(start.index + start[0].length, tag.index), ' ');
+      if (!text) continue;
+      const labels = this.seen.get(url) ?? new Set<string>();
+      if (labels.has(text)) continue;
+      labels.add(text);
+      this.seen.set(url, labels);
+      this.entries.push({ text, url });
+    }
+  }
+
+  result() {
+    return this.entries.length ? { externalLinks: this.entries } : {};
+  }
 }
 
 /**
@@ -4175,6 +4558,29 @@ function parseFlaggedMeta(raw: unknown): FlaggedMeta | undefined {
   };
 }
 
+/** Parse category identity separately so malformed namespace data cannot hide other metadata. */
+const categoryFields = {
+  ns: z.unknown().optional(),
+  pageid: z.unknown().optional(),
+  title: z.unknown().optional(),
+};
+const CategoryPage = z.object({
+  ns: z.literal(14),
+  pageid: z.number().int().positive(),
+  title: z.string(),
+});
+
+/** The title query and the parse may follow different redirects if a page moves between requests. */
+function categoryName(
+  page: z.infer<typeof CategoryPage> | undefined,
+  parse: ActionParseTextRaw['parse'],
+): { categoryName?: string } {
+  if (!page || page.pageid !== parse?.pageid || page.title !== parse.title) return {};
+  const colon = page.title.indexOf(':');
+  const name = page.title.slice(colon + 1);
+  return colon > 0 && name.trim() ? { categoryName: name } : {};
+}
+
 /**
  * The section read's `prop=pageprops|flagged&ppprop=disambiguation` response, parsed rather than
  * cast: a body of any other shape is an unavailable lookup, never an unflagged page. `flagged` is
@@ -4187,6 +4593,7 @@ const PagePropsLookupSchema = z.object({
     .object({
       pages: z.array(
         z.object({
+          ...categoryFields,
           missing: z.boolean().optional(),
           invalid: z.boolean().optional(),
           pageprops: z.record(z.string(), z.unknown()).optional(),
@@ -4219,6 +4626,7 @@ const RevisionMetaLookupSchema = z.object({
       pages: z
         .array(
           z.object({
+            ...categoryFields,
             missing: z.boolean().optional(),
             invalid: z.boolean().optional(),
             fullurl: z.string().optional(),
@@ -5274,6 +5682,8 @@ export class WikipediaService {
         pageid: number;
         snippet: string;
         wordcount: number;
+        matched_section?: string;
+        matched_redirect?: string;
         last_edited?: string;
       } & PageMeta
     >;
@@ -5292,7 +5702,7 @@ export class WikipediaService {
         srsort: sort,
         srlimit: String(Math.min(limit, SEARCH_MAX_LIMIT)),
         sroffset: String(offset),
-        srprop: 'snippet|wordcount|timestamp',
+        srprop: 'snippet|wordcount|timestamp|sectiontitle|redirecttitle',
       },
       ctx,
     );
@@ -5308,6 +5718,10 @@ export class WikipediaService {
         pageid: r.pageid,
         snippet: stripMarkup(r.snippet),
         wordcount: r.wordcount ?? 0,
+        ...(typeof r.sectiontitle === 'string' &&
+          r.sectiontitle.trim() && { matched_section: r.sectiontitle }),
+        ...(typeof r.redirecttitle === 'string' &&
+          r.redirecttitle.trim() && { matched_redirect: r.redirecttitle }),
         ...(typeof r.timestamp === 'string' && r.timestamp ? { last_edited: r.timestamp } : {}),
       })) ?? [];
 
@@ -5486,10 +5900,15 @@ export class WikipediaService {
     language: string,
     ctx: ServiceContext,
     toc?: ActionSectionsRaw['parse'],
+    operation: 'read' | 'compare' = 'read',
   ): Promise<{ redirect?: RedirectInfo; redirects?: ActionRedirectRaw[]; matchedTitle?: string }> {
     if (parse.title !== undefined && resolvesWithoutRedirect(requestedTitle, parse.title)) {
       return {};
     }
+    const retryHint =
+      operation === 'compare'
+        ? 'Retry this comparison. If the failure persists, choose revisions of the same article from wikipedia_get_revisions.'
+        : EXPLICIT_REVISION_RETRY_HINT;
     if (typeof parse.pageid !== 'number') {
       throw serviceUnavailable(
         `Revision ${revisionId} ownership could not be verified because the parse response omitted pageid.`,
@@ -5497,7 +5916,7 @@ export class WikipediaService {
           reason: 'revision_unavailable',
           retryable: true,
           revisionId,
-          recovery: { hint: EXPLICIT_REVISION_RETRY_HINT },
+          recovery: { hint: retryHint },
         },
       );
     }
@@ -5507,7 +5926,10 @@ export class WikipediaService {
         revisionId,
         reason: 'revision_mismatch',
         recovery: {
-          hint: 'Call wikipedia_get_revisions for this article to find valid revision_id values, or omit revision_id to read the current revision.',
+          hint:
+            operation === 'compare'
+              ? 'Call wikipedia_get_revisions for this article and select revisions belonging to that page.'
+              : 'Call wikipedia_get_revisions for this article to find valid revision_id values, or omit revision_id to read the current revision.',
         },
       });
     const resolveTitle = async (lookupTitle: string) => {
@@ -5524,7 +5946,7 @@ export class WikipediaService {
             reason: 'revision_unavailable',
             retryable: true,
             revisionId,
-            recovery: { hint: EXPLICIT_REVISION_RETRY_HINT },
+            recovery: { hint: retryHint },
           },
         );
       }
@@ -5582,7 +6004,12 @@ export class WikipediaService {
     revid: number,
     language: string,
     ctx: ServiceContext,
-  ): Promise<{ lastModified?: string; url?: string; flagged?: FlaggedMeta }> {
+  ): Promise<{
+    lastModified?: string;
+    url?: string;
+    flagged?: FlaggedMeta;
+    category?: z.infer<typeof CategoryPage> | undefined;
+  }> {
     const degrade = (
       detail: string,
     ): { lastModified?: string; url?: string; flagged?: FlaggedMeta } => {
@@ -5625,6 +6052,7 @@ export class WikipediaService {
     }
     const flagged = parseFlaggedMeta(page.flagged);
     return {
+      category: query?.pages?.length === 1 ? CategoryPage.safeParse(page).data : undefined,
       ...(revision.timestamp && { lastModified: revision.timestamp }),
       ...(page.fullurl && { url: page.fullurl }),
       ...(flagged && { flagged }),
@@ -5658,6 +6086,7 @@ export class WikipediaService {
     matchedTitle?: string;
     pageid: number | undefined;
     content: string;
+    externalLinks?: ArticleLink[];
     revisionId: string | undefined;
     revisionUrl?: string;
     lastModified: string | undefined;
@@ -5667,6 +6096,7 @@ export class WikipediaService {
     redirect?: RedirectInfo;
     redirects?: ActionRedirectRaw[];
     toc?: ActionSectionsRaw['parse'];
+    categoryName?: string;
     warnings?: ContentWarning[];
   }> {
     const origin = await this.resolveBaseUrl(language, ctx);
@@ -5701,13 +6131,15 @@ export class WikipediaService {
         parseToc,
       );
       const warnings = extractContentWarnings(raw.parse.text);
-      const content = htmlSectionToPlainText(raw.parse.text, { omitTableOrdinal: true });
+      const links = new ArticleLinks(origin);
+      const content = renderArticleHtml(raw.parse.text, true, links);
       const resolvedTitle = raw.parse.title;
       return {
         title: resolvedTitle ?? title,
         ...(ownership.matchedTitle && { matchedTitle: ownership.matchedTitle }),
         pageid: raw.parse.pageid,
         content,
+        ...links.result(),
         revisionId: String(raw.parse.revid),
         ...this.revisionLink(origin, raw.parse.revid),
         lastModified: undefined,
@@ -5763,7 +6195,8 @@ export class WikipediaService {
 
     // A page whose rendered HTML reduces to nothing is no more readable than none.
     const rawHtml = raw.parse.text ?? '';
-    const content = htmlSectionToPlainText(rawHtml, { omitTableOrdinal: true });
+    const links = options.includeMetadata === false ? undefined : new ArticleLinks(origin);
+    const content = renderArticleHtml(rawHtml, true, links);
     if (!content) {
       throw notFound(`Article "${title}" exists but has no readable content.`, { title, language });
     }
@@ -5784,9 +6217,11 @@ export class WikipediaService {
       ...(matchedTitle && { matchedTitle }),
       pageid: raw.parse.pageid,
       content,
+      ...links?.result(),
       revisionId: revid?.toString(),
       ...this.revisionLink(origin, revid),
       lastModified: meta.lastModified,
+      ...categoryName(meta.category, raw.parse),
       ...(pendingReview && { pendingReview }),
       url: meta.url ?? this.composeArticleUrl(origin, resolvedTitle),
       disambiguation: raw.parse.properties?.disambiguation !== undefined,
@@ -5837,12 +6272,14 @@ export class WikipediaService {
     pageid: number | undefined;
     sectionTitle: string;
     content: string;
+    externalLinks?: ArticleLink[];
     revisionId: string | undefined;
     revisionUrl?: string;
     pendingReview?: PendingReview;
     url: string | undefined;
     redirect?: RedirectInfo;
     tablePage?: TablePage;
+    categoryName?: string;
     /** Whether the page is a disambiguation page, or `undefined` when unavailable. */
     disambiguation: boolean | undefined;
     warnings?: ContentWarning[];
@@ -5900,7 +6337,7 @@ export class WikipediaService {
 
     const stopLookup = new AbortController();
     let raw: ActionParseTextRaw;
-    let lookupResult: { disambiguation: boolean | undefined; flagged?: FlaggedMeta };
+    let lookupResult: Awaited<ReturnType<typeof this.lookupDisambiguation>>;
     let matchedTitle: string | undefined;
     try {
       const parsePromise = (async () => {
@@ -5965,13 +6402,14 @@ export class WikipediaService {
     let tableCount = 0;
     const rawHtml = raw.parse?.text ?? '';
     const warnings = extractContentWarnings(rawHtml);
+    const links = new ArticleLinks(origin);
     const sectionContent = tableRead
       ? renderSectionHtml(rawHtml, (kind, body, index) => {
           tableCount = index;
           if (index === tableRead.index) selected = { kind, body };
           return '';
         })
-      : htmlSectionToPlainText(rawHtml);
+      : renderArticleHtml(rawHtml, false, links);
     const pendingReview = isExplicitRevision
       ? undefined
       : tableRead?.continuation
@@ -5987,7 +6425,7 @@ export class WikipediaService {
           { reason: 'invalid_table', availableCount: tableCount },
         );
       const offset = tableRead.continuation?.offset ?? 0;
-      const page = pageTable(selected.kind, selected.body, offset, tableRead.limit);
+      const page = pageTable(selected.kind, selected.body, offset, tableRead.limit, links);
       content = tableContent(selected.kind, page.caption, page.table);
       tablePage = {
         table_index: tableRead.index,
@@ -6030,7 +6468,9 @@ export class WikipediaService {
       pageid: raw.parse?.pageid,
       sectionTitle,
       content,
+      ...links.result(),
       ...(tablePage && { tablePage }),
+      ...categoryName(lookupResult.category, raw.parse),
       revisionId: raw.parse?.revid?.toString(),
       ...this.revisionLink(origin, raw.parse?.revid),
       ...(pendingReview && { pendingReview }),
@@ -6062,7 +6502,11 @@ export class WikipediaService {
     ctx: ServiceContext,
     stop?: AbortSignal,
     oldid?: number,
-  ): Promise<{ disambiguation: boolean | undefined; flagged?: FlaggedMeta }> {
+  ): Promise<{
+    disambiguation: boolean | undefined;
+    flagged?: FlaggedMeta;
+    category?: z.infer<typeof CategoryPage> | undefined;
+  }> {
     const degrade = (detail: string): { disambiguation: undefined } => {
       logger.warning(
         'Wikipedia page-property lookup failed; returning the section without the disambiguation flag.',
@@ -6111,6 +6555,7 @@ export class WikipediaService {
     if (!page || page.missing || page.invalid) return degrade('The lookup returned no page.');
     const flagged = parseFlaggedMeta(page.flagged);
     return {
+      category: query?.pages.length === 1 ? CategoryPage.safeParse(page).data : undefined,
       disambiguation: page.pageprops?.disambiguation !== undefined,
       ...(flagged && { flagged }),
     };
@@ -7175,6 +7620,36 @@ export class WikipediaService {
     };
   }
 
+  /** Compare the exact ordered pair and verify its common page before exposing any source. */
+  async compareRevisions(query: RevisionComparisonQuery, ctx: ServiceContext) {
+    const { title, language, toRevisionId } = query;
+    this.assertTitleAndLanguage(title, language);
+    const deadline = AbortSignal.timeout(REQUEST_DEADLINE_MS);
+    const request = {
+      ...ctx,
+      signal: ctx.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline,
+    };
+    const result = await fetchRevisionComparison(query, request, (params) =>
+      this.actionGet<unknown>(language, params, request),
+    );
+    const { matchedTitle } = await this.verifyRevisionOwnership(
+      result,
+      title,
+      toRevisionId,
+      language,
+      request,
+      undefined,
+      'compare',
+    );
+    return {
+      ...result,
+      ...(matchedTitle && { matchedTitle }),
+      ...(!this.baseUrl && {
+        url: articleUrl(await this.resolveBaseUrl(language, request), result.title),
+      }),
+    };
+  }
+
   /**
    * List revision history metadata or UTC period edit counts for a Wikipedia article via the
    * Action API `prop=revisions|info`.
@@ -7188,6 +7663,14 @@ export class WikipediaService {
    */
   async getRevisions(query: RevisionsQuery, ctx: ServiceContext): Promise<RevisionsResult> {
     const { title, language, direction, countBy } = query;
+    const filters = {
+      ...(query.user && { user: query.user }),
+      ...(query.tag && { tag: query.tag }),
+    };
+    const upstreamFilters = {
+      ...(filters.user && { rvuser: filters.user }),
+      ...(filters.tag && { rvtag: filters.tag }),
+    };
     const requestedLimit = query.limit;
     const appliedLimit = countBy ? PAGE_MAX_LIMIT : Math.min(requestedLimit, PAGE_MAX_LIMIT);
 
@@ -7202,11 +7685,18 @@ export class WikipediaService {
       });
     }
 
+    const selection = {
+      ...filters,
+      language,
+      direction,
+      ...(range.start && { start: range.start }),
+      ...(range.end && { end: range.end }),
+    };
     const cursor = query.cursor || undefined;
     let decodedCountCursor: DecodedRevisionsCountCursor | undefined;
     let rowRvContinue: string | undefined;
     if (cursor) {
-      const binding = { title, language, direction, start: range.start, end: range.end };
+      const binding = { title, ...selection };
       if (countBy) {
         decodedCountCursor = decodeRevisionsCountCursor(cursor, { ...binding, countBy }, ctx);
       } else {
@@ -7237,6 +7727,7 @@ export class WikipediaService {
       redirects: 'true',
       ...(!range.empty && {
         rvprop: countBy ? 'timestamp' : 'ids|timestamp|user|comment|size|flags|tags',
+        ...upstreamFilters,
         rvdir: direction,
         rvlimit: String(appliedLimit),
         ...bounds,
@@ -7246,6 +7737,12 @@ export class WikipediaService {
 
     const checkRevisionsError = (rawBody: ActionRevisionsRaw) => {
       if (!rawBody.error) return;
+      if (rawBody.error.code === 'baduser') {
+        throw validationError('Wikipedia rejected the editor name in user.', {
+          reason: 'invalid_user',
+          upstreamCode: rawBody.error.code,
+        });
+      }
       if (rawBody.error.code === 'badcontinue') {
         throw validationError(
           `Wikipedia rejected the revisions cursor: ${rawBody.error.info ?? rawBody.error.code}`,
@@ -7306,26 +7803,20 @@ export class WikipediaService {
     const resolvedTitle = page.title ?? ((matchedTitle ?? title).split('#', 1)[0] ?? title).trim();
     const redirect = redirectInfo(rawQuery.redirects);
     const baseResult = {
+      ...selection,
       title: resolvedTitle,
       ...(matchedTitle && { matchedTitle }),
       ...(page.pageid !== undefined && { pageid: page.pageid }),
       ...(page.fullurl && { url: page.fullurl }),
       ...(redirect.redirected_from && { redirectedFrom: redirect.redirected_from }),
       ...(redirect.redirect_section && { redirectSection: redirect.redirect_section }),
-      direction,
-      ...(range.start && { start: range.start }),
-      ...(range.end && { end: range.end }),
-      language,
       requestedLimit,
       appliedLimit,
     };
     const cursorTarget = {
+      ...selection,
       title,
       ...(resolvedTitle !== title && { resolvedTitle }),
-      language,
-      direction,
-      ...(range.start && { start: range.start }),
-      ...(range.end && { end: range.end }),
     };
 
     if (countBy) {
@@ -7360,6 +7851,7 @@ export class WikipediaService {
           redirects: 'true',
           rvprop: 'timestamp',
           rvdir: direction,
+          ...upstreamFilters,
           rvlimit: String(PAGE_MAX_LIMIT),
           ...bounds,
           rvcontinue: nextRvContinue,

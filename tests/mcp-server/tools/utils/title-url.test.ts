@@ -36,6 +36,7 @@ const READ_TOOL_NAMES = new Set([
   'wikipedia_get_sections',
   'wikipedia_get_references',
   'wikipedia_get_revisions',
+  'wikipedia_compare_revisions',
   'wikipedia_get_pageviews',
   'wikipedia_get_languages',
 ]);
@@ -96,7 +97,7 @@ function setupRealService(options: { baseUrl?: string; sitematrixUnavailable?: b
 }
 
 describe('language-input JSON Schema parity & validateDefinitions', () => {
-  it('advertises the exact same io: "input" schema shape (type string, default "en", optional) across all 10 tools', () => {
+  it('advertises the exact same io: "input" schema shape (type string, default "en", optional) across all tools', () => {
     const baseSchema = z.toJSONSchema(z.object({ language: languageInput }), {
       io: 'input',
     }) as { properties: Record<string, Record<string, unknown>>; required?: string[] };

@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { outlineOnOverflow } from '@cyanheads/mcp-ts-core/utils';
+import { markdownLink, outlineOnOverflow } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import {
   escapeMarkdown,
@@ -48,6 +48,12 @@ import {
 /** The notice every read of a disambiguation page carries, full or section. */
 const DISAMBIGUATION_NOTICE =
   'This is a disambiguation page: it lists the articles the title can refer to rather than covering one topic. Use wikipedia_search_articles to find the intended article, or pass a candidate title the page lists to wikipedia_get_article.';
+
+/** JSON string quoting escapes literal quotes and backslashes inside the CirrusSearch phrase. */
+function categoryNotice(name: string): string {
+  const query = `incategory:${JSON.stringify(name)}`;
+  return `This read covers the category description and omits member lists. Use wikipedia_search_articles in the same edition with ${query} for direct articles or Category: ${query} for direct subcategories. These searches use the current index and may require paging with nextOffset.`;
+}
 
 export const wikipediaGetArticle = tool('wikipedia_get_article', {
   title: 'Get Wikipedia Article',
@@ -152,7 +158,22 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     content: z
       .string()
       .describe(
-        'Plain-text article content. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, data and non-furniture unclassed tables as | cell | cell | rows with a | --- | row under the header, infoboxes as "label: value" lines, small inline icons (<= 30px) as bare alt when alone in a cell/line or (alt) beside other text, visible Module:Chart/EasyTimeline/Extension:Chart graphics as "[chart omitted]", ancestry charts (Ahnentafel) once per numbered ancestor in ascending numeric order, family tree charts under "[tree chart: connecting lines omitted]", and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Formulas read as linear text in that notation (TeX on a wiki that still serves it), with a/b for a fraction (set apart by a space from what it multiplies: 1/2 (a + b)), √(…) for a root, and parentheses grouping a numerator, denominator, or script of more than one part (x = (−b ± √(b² − 4ac))/(2a)); a display formula stands on a line of its own, as does each row of a displayed system of equations, and an inline formula stays in its sentence. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus pointers to section_index and full_text: true.',
+        'Plain-text article content. Literal ~~…~~ marks struck-out text. Both full articles and section reads carry == Section == markers above the text each one heads, code samples as ``` fenced blocks, list items as "- " or "N." lines indented two spaces per nesting level, data and non-furniture unclassed tables as | cell | cell | rows with a | --- | row under the header, infoboxes as "label: value" lines, small inline icons (<= 30px) as bare alt when alone in a cell/line or (alt) beside other text, visible Module:Chart/EasyTimeline/Extension:Chart graphics as "[chart omitted]", ancestry charts (Ahnentafel) once per numbered ancestor in ascending numeric order, family tree charts under "[tree chart: connecting lines omitted]", and superscripts and subscripts as Unicode characters (10²³, H₂O), or as ^x / ^(…) and _x / _(…) where a character has none. Formulas read as linear text in that notation (TeX on a wiki that still serves it), with a/b for a fraction (set apart by a space from what it multiplies: 1/2 (a + b)), √(…) for a root, and parentheses grouping a numerator, denominator, or script of more than one part (x = (−b ± √(b² − 4ac))/(2a)); a display formula stands on a line of its own, as does each row of a displayed system of equations, and an inline formula stays in its sentence. When truncated is true, this instead carries a section outline (heading names and byte sizes) plus pointers to section_index and full_text: true.',
+      ),
+    external_links: z
+      .array(
+        z
+          .object({
+            text: z.string().describe('Visible link label as plain text.'),
+            url: z
+              .string()
+              .describe('Link destination, with https: added to protocol-relative URLs.'),
+          })
+          .describe('One distinct label and destination pair.'),
+      )
+      .optional()
+      .describe(
+        'External links in the returned text, in document order. Excludes footnotes, edit controls, GeoHack coordinates and omitted rows. Absent on outlines and when no links remain.',
       ),
     section_title: z
       .string()
@@ -236,7 +257,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       .string()
       .optional()
       .describe(
-        'Near-match title resolution (naming requested and matched titles), disambiguation-page guidance, redirect guidance, disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable, or that a table read clamped limit.',
+        'Near-match title resolution (naming requested and matched titles), disambiguation-page guidance, direct member searches for confirmed category pages, redirect guidance, disclosure that an optional lookup (TOC verification, the disambiguation check) was unavailable, or that a table read clamped limit.',
       ),
   },
   enrichmentTrailer: {
@@ -444,6 +465,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       // `notice` is last-wins, so every condition that has something to say contributes a segment.
       const notices: string[] = [];
       if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
+      if (result.categoryName) notices.push(categoryNotice(result.categoryName));
       if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
       else if (result.disambiguation === undefined) {
         const pinned = revisionId ?? tableRead?.continuation?.revisionId;
@@ -462,6 +484,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
         title: result.title,
         pageid: result.pageid,
         content: result.content,
+        ...(result.externalLinks && { external_links: result.externalLinks }),
         ...result.tablePage,
         section_title: result.sectionTitle,
         content_type: 'section',
@@ -546,6 +569,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     const redirect = result.redirects ? redirectInfo(result.redirects, toc) : result.redirect;
     const notices: string[] = [];
     if (result.matchedTitle) notices.push(matchedTitleNotice(title, result.matchedTitle));
+    if (result.categoryName) notices.push(categoryNotice(result.categoryName));
     if (result.disambiguation) notices.push(DISAMBIGUATION_NOTICE);
     if (needsToc && !toc)
       notices.push(
@@ -634,6 +658,7 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
       title: result.title,
       pageid: result.pageid,
       content: result.content,
+      ...(result.externalLinks && { external_links: result.externalLinks }),
       content_type: 'full_article',
       ...pageType,
       truncated: false,
@@ -700,6 +725,10 @@ export const wikipediaGetArticle = tool('wikipedia_get_article', {
     // rides in `content` too, so its bullets escape with the section names they carry. A continuation
     // page of a wikitable repeats the header row and delimiter, so it renders as a table on its own.
     lines.push(escapeMarkdownOutsideBlocks(result.content));
+    if (result.external_links?.length) {
+      lines.push('', '**External links**', '');
+      for (const { text, url } of result.external_links) lines.push(`- ${markdownLink(text, url)}`);
+    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

@@ -1,5 +1,5 @@
 /**
- * @fileoverview Tests for near-match title resolution (#118) across all seven title-taking read
+ * @fileoverview Tests for near-match title resolution (#118) across the original seven title-taking read
  * tools and historical revision ownership verification.
  * @module tests/services/wikipedia/near-match-title.test
  */

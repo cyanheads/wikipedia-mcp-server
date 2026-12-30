@@ -5,8 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  hasCssOverline,
   hasOverriddenDisplayNone,
+  hasTextDecoration,
   hasVisibleBorderTop,
   isBlockDisplay,
   isHiddenByInlineStyle,
@@ -148,7 +148,7 @@ describe('inline-style CSS cascade helpers', () => {
     });
   });
 
-  describe('hasCssOverline (#136)', () => {
+  describe('text decoration (#136, #145)', () => {
     it.each([
       ['<span style="text-decoration:overline;">', true],
       ['<u style="text-decoration:overline">', true],
@@ -165,7 +165,10 @@ describe('inline-style CSS cascade helpers', () => {
       ['<span style="--text-decoration: overline;">', false],
       ['<span style="text-decoration: my-overline;">', false],
     ])('%s -> %s', (tag, expected) => {
-      expect(hasCssOverline(tag)).toBe(expected);
+      expect(hasTextDecoration(tag, 'overline')).toBe(expected);
+      expect(hasTextDecoration(tag.replaceAll('overline', 'line-through'), 'line-through')).toBe(
+        expected,
+      );
     });
   });
 

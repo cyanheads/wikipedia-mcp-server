@@ -14,6 +14,7 @@ import type {
   RevisionCountGranularity,
   RevisionDirection,
   RevisionEntry,
+  RevisionFilters,
 } from './types.js';
 
 /** Valid traversal directions for `prop=revisions` (`rvdir`). */
@@ -305,6 +306,8 @@ const RevisionsCursorBaseFields = {
   limit: z.number().int().positive(),
   title: z.string().min(1),
   resolvedTitle: z.string().min(1).optional(),
+  user: z.string().min(1).optional(),
+  tag: z.string().min(1).optional(),
   language: z.string().min(1),
   direction: z.enum(REVISION_DIRECTIONS),
   start: z.string().min(1).optional(),
@@ -343,7 +346,7 @@ type RevisionsCursorPayload = z.infer<typeof RevisionsCursorSchema>;
 type RevisionsCountCursorPayload = z.infer<typeof RevisionsCountCursorSchema>;
 
 /** Inputs used to mint a `wikipedia_revisions_v1` continuation cursor. */
-export type EncodeRevisionsCursorInput = {
+export type EncodeRevisionsCursorInput = RevisionFilters & {
   title: string;
   resolvedTitle?: string;
   language: string;
@@ -356,7 +359,7 @@ export type EncodeRevisionsCursorInput = {
 };
 
 /** Inputs used to mint a `wikipedia_revisions_count_v1` continuation cursor. */
-export type EncodeRevisionsCountCursorInput = {
+export type EncodeRevisionsCountCursorInput = RevisionFilters & {
   title: string;
   resolvedTitle?: string;
   language: string;
@@ -369,7 +372,7 @@ export type EncodeRevisionsCountCursorInput = {
 } & ({ resumeAt: string; rvcontinue?: never } | { rvcontinue: string; resumeAt?: never });
 
 /** Request parameters that a `wikipedia_revisions_v1` cursor must match on decode. */
-export type RevisionsCursorBinding = {
+export type RevisionsCursorBinding = RevisionFilters & {
   title: string;
   language: string;
   direction: RevisionDirection;
@@ -390,10 +393,10 @@ const CURSOR_MALFORMED_MESSAGE =
   'The revisions cursor is malformed. Pass the previous next_cursor unchanged.';
 
 const CURSOR_MISMATCH_MESSAGE =
-  'The revisions cursor does not match this article, language, date range, direction, or count_by mode.';
+  'The revisions cursor does not match this article, language, date range, user, tag, direction, or count_by mode.';
 
 /** Decode raw base64/JSON cursor bytes, normalizing framework `invalid_cursor` errors. */
-function decodeRawRevisionsCursor(cursor: string, ctx: RequestContext): unknown {
+function decodeRawRevisionsCursor(cursor: string, ctx: RequestContext) {
   try {
     return decodeCursor(cursor, ctx);
   } catch (error) {
@@ -402,16 +405,21 @@ function decodeRawRevisionsCursor(cursor: string, ctx: RequestContext): unknown 
   }
 }
 
+/** Variant URLs may need a siteinfo request before their title can be resolved. Check filters first. */
+export function assertRevisionCursorFilters(
+  cursor: string,
+  filters: RevisionFilters,
+  ctx: RequestContext,
+) {
+  const raw = decodeRawRevisionsCursor(cursor, ctx);
+  if (raw.user !== filters.user || raw.tag !== filters.tag) {
+    throw validationError(CURSOR_MISMATCH_MESSAGE, { reason: 'invalid_cursor' });
+  }
+}
+
 /** Verify the common title/language/direction/bounds binding shared by row and count cursors. */
 function matchesCommonCursorBinding(
-  data: {
-    title: string;
-    resolvedTitle?: string | undefined;
-    language: string;
-    direction: RevisionDirection;
-    start?: string | undefined;
-    end?: string | undefined;
-  },
+  data: RevisionsCursorBinding & { resolvedTitle?: string | undefined },
   binding: RevisionsCursorBinding,
 ): boolean {
   const titleMatches =
@@ -421,6 +429,8 @@ function matchesCommonCursorBinding(
     titleMatches &&
     binding.language.toLowerCase() === data.language.toLowerCase() &&
     binding.direction === data.direction &&
+    binding.user === data.user &&
+    binding.tag === data.tag &&
     binding.start === data.start &&
     binding.end === data.end
   );
@@ -440,6 +450,8 @@ export function encodeRevisionsCursor(input: EncodeRevisionsCursorInput): string
     direction: input.direction,
     ...(input.start ? { start: input.start } : {}),
     ...(input.end ? { end: input.end } : {}),
+    ...(input.user && { user: input.user }),
+    ...(input.tag && { tag: input.tag }),
     rvcontinue: input.rvcontinue,
   };
   return encodeCursor(payload);
@@ -459,6 +471,8 @@ export function encodeRevisionsCountCursor(input: EncodeRevisionsCountCursorInpu
     direction: input.direction,
     ...(input.start ? { start: input.start } : {}),
     ...(input.end ? { end: input.end } : {}),
+    ...(input.user && { user: input.user }),
+    ...(input.tag && { tag: input.tag }),
     countBy: input.countBy,
   };
   const payload: RevisionsCountCursorPayload =

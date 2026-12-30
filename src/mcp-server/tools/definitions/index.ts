@@ -5,6 +5,7 @@
 
 import { disabledTool } from '@cyanheads/mcp-ts-core';
 import { isPageviewsEnabled } from '@/config/server-config.js';
+import { wikipediaCompareRevisions } from './wikipedia-compare-revisions.tool.js';
 import { wikipediaGetArticle } from './wikipedia-get-article.tool.js';
 import { wikipediaGetLanguages } from './wikipedia-get-languages.tool.js';
 import { wikipediaGetMostViewed } from './wikipedia-get-most-viewed.tool.js';
@@ -41,6 +42,7 @@ export const allToolDefinitions = [
   wikipediaGetLanguages,
   wikipediaGetReferences,
   wikipediaGetRevisions,
+  wikipediaCompareRevisions,
   gatedWikipediaGetPageviews,
   gatedWikipediaGetMostViewed,
 ];

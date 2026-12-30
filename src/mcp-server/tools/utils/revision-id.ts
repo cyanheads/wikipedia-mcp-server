@@ -101,7 +101,10 @@ export const revisionIdInputField = z
  * when omitted. Throws `ValidationError` (`reason: 'invalid_revision_id'`) for strings whose digits
  * exceed `Number.MAX_SAFE_INTEGER` or any non-positive/unsafe numeric value.
  */
-export function parseRevisionId(raw: number | string | undefined): number | undefined {
+export function parseRevisionId(
+  raw: number | string | undefined,
+  field: 'revision_id' | 'from_revision_id' | 'to_revision_id' = 'revision_id',
+): number | undefined {
   if (raw === undefined) return undefined;
   const parsed =
     typeof raw === 'number' ? raw : POSITIVE_INT_STRING.test(raw) ? Number(raw) : Number.NaN;
@@ -111,7 +114,7 @@ export function parseRevisionId(raw: number | string | undefined): number | unde
     (typeof raw === 'string' && String(parsed) !== raw)
   ) {
     throw validationError(
-      `Invalid revision_id "${String(raw)}". Provide a positive safe integer MediaWiki revision ID.`,
+      `Invalid ${field} "${String(raw)}". Provide a positive safe integer MediaWiki revision ID.`,
       { reason: 'invalid_revision_id', revisionId: raw },
     );
   }

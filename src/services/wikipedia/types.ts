@@ -90,6 +90,9 @@ export type ActionSearchResult = {
   title: string;
   pageid: number;
   snippet: string;
+  /** Plain index titles, independent of the HTML-highlighted snippet. */
+  sectiontitle?: string;
+  redirecttitle?: string;
   wordcount?: number;
   /** ISO 8601 UTC timestamp of the article's most recent edit (`srprop=timestamp`). */
   timestamp?: string;
@@ -565,8 +568,24 @@ export type RevisionEntry = {
   tags?: string[];
 };
 
+/** An ordered wikitext comparison. Omitting the source selects the target's predecessor. */
+export type RevisionComparisonQuery = {
+  title: string;
+  language: string;
+  fromRevisionId?: number | undefined;
+  toRevisionId: number;
+  limit: number;
+  cursor?: string | undefined;
+};
+
+/** MediaWiki intersects the editor and tag when both are supplied. */
+export type RevisionFilters = {
+  user?: string | undefined;
+  tag?: string | undefined;
+};
+
 /** Parameters accepted by {@link WikipediaService.getRevisions}. */
-export type RevisionsQuery = {
+export type RevisionsQuery = RevisionFilters & {
   title: string;
   language: string;
   start?: string | undefined;
@@ -578,7 +597,7 @@ export type RevisionsQuery = {
 };
 
 /** Normalized revision-history page returned by {@link WikipediaService.getRevisions}. */
-export type RevisionsResult = {
+export type RevisionsResult = RevisionFilters & {
   title: string;
   matchedTitle?: string;
   pageid?: number;

@@ -27,6 +27,246 @@ import { listFixture } from '../../../helpers/list-fixtures.js';
 import { mockWikipediaService } from '../../../helpers/wikipedia-service-mock.js';
 import { ZH_VARIANTS } from '../../../helpers/zh-variants.js';
 
+describe('wikipedia_get_article — links and category guidance', () => {
+  const title = 'Kategorie:"A"\\B: C';
+  const link = (key: string) => `<a class="external text" href="//example.org/${key}">Same</a>`;
+  const table = `<table class="wikitable"><caption>${link('cap')}</caption><tr><th>${link('head')}</th><th>Title</th></tr><tr><td rowspan="2">${link('span')}</td><td>${link('one')}</td></tr><tr><td>${link('two')}</td></tr><tr><td></td></tr><tr><td>End</td></tr></table>`;
+  const input = { title, language: 'de', section_index: 0, table_index: 1, limit: 2 };
+  function serve(text: string, overrides: Record<string, unknown> = {}) {
+    vi.restoreAllMocks();
+    initWikipediaService({} as AppConfig, fakeStorage(), 'test', 'https://de.wikipedia.org');
+    const page = { title, ns: 14, pageid: 5, revisions: [{ revid: 42 }], ...overrides };
+    return vi
+      .spyOn(getWikipediaService(), 'actionGet')
+      .mockImplementation(async (_, params) =>
+        params.action === 'query'
+          ? { query: { pages: [page] } }
+          : { parse: { title, pageid: 5, revid: 42, properties: {}, text } },
+      );
+  }
+  const markdown = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+    res.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+  afterEach(() => vi.restoreAllMocks());
+
+  it('binds links to the emitted caption, header and carried cells through the last page', async () => {
+    serve(`<p>${link('outside')}</p>${table}`);
+    let cursor: string | undefined;
+    for (const keys of [
+      ['cap', 'head'],
+      ['head', 'span', 'one'],
+      ['head', 'span', 'two'],
+      ['head'],
+    ]) {
+      const result = await runToolContract(wikipediaGetArticle, { ...input, limit: 1, cursor });
+      const urls = keys.map((key) => `https://example.org/${key}`);
+      expect(result.structuredContent).toMatchObject({
+        external_links: urls.map((url) => ({ text: 'Same', url })),
+      });
+      expect(
+        parseTargets(markdown(result))
+          .map((t) => t.href)
+          .filter((url) => new URL(url).origin === 'https://example.org'),
+      ).toEqual(urls);
+      cursor = wikipediaGetArticle.output.parse(result.structuredContent).next_cursor;
+    }
+    expect(cursor).toBeUndefined();
+  });
+
+  it.each([
+    {},
+    { section_index: 0 },
+    { revision_id: '42' },
+    { section_index: 0, revision_id: '42' },
+  ])(
+    'keeps only visible labels and targets, decoding once on both surfaces %j',
+    async (options) => {
+      serve(
+        `<p>${link('before')}<span style="display:none">${link('hidden')}</span></p><table class="wikitable"><caption>${link('cap')}</caption><tr><td>${'x'.repeat(40000)}${link('omitted')}</td></tr></table><p>${link('before')}${link('after')}<a href="//example.org/after" class="external">Other</a><a class="external" href="//example.org/a_(b?x=1&amp;y=&amp;amp;%23"><b>[A]*</b> &amp;amp;</a></p><a class="external" href="//geohack.toolforge.org/geohack.php?pagename=Test">Coordinates</a><a class="external" href="//de.wikipedia.org/w/index.php?title=T&amp;action=edit">Edit</a><a class="external" href="//de.wikipedia.org/w/index.php?veaction=edit">Edit</a><a class="external" href="//de.wikipedia.org/w/index.php?action=history">History</a><a class="external" href="https://example.org/?action=edit">Editor</a><div class="navbox">${link('nav')}</div><ol class="references"><li>${link('note')}</li></ol>`,
+      );
+      const result = await runToolContract(wikipediaGetArticle, { title, ...options });
+      const links = [
+        { text: 'Same', url: 'https://example.org/before' },
+        { text: 'Same', url: 'https://example.org/cap' },
+        { text: 'Same', url: 'https://example.org/after' },
+        { text: 'Other', url: 'https://example.org/after' },
+        { text: '[A]* &amp;', url: 'https://example.org/a_(b?x=1&y=&amp;%23' },
+        { text: 'History', url: 'https://de.wikipedia.org/w/index.php?action=history' },
+        { text: 'Editor', url: 'https://example.org/?action=edit' },
+      ];
+      expect(result.structuredContent).toMatchObject({
+        external_links: links,
+        content: expect.stringContaining('[table omitted: 1 rows'),
+      });
+      expect(
+        parseTargets(markdown(result))
+          .slice(-links.length)
+          .map((t) => t.href),
+      ).toEqual(links.map((l) => l.url));
+      expect(readBackText(markdown(result))).toContain('[A]* &amp;');
+    },
+  );
+
+  it('omits links on outlines, repeats category guidance only with matching current metadata', async () => {
+    const requests = serve(`<p>${'x'.repeat(90000)}${link('outside')}</p><h2>History</h2>${table}`);
+    const outlined = await runToolContract(wikipediaGetArticle, { title });
+    expect(outlined.structuredContent).toMatchObject({ truncated: true });
+    expect(outlined.structuredContent).not.toHaveProperty('external_links');
+    expect(markdown(outlined)).not.toContain('example.org');
+    const first = await runToolContract(wikipediaGetArticle, { ...input, limit: 999 });
+    const full = await runToolContract(wikipediaGetArticle, { title, full_text: true });
+    const section = await runToolContract(wikipediaGetArticle, { title, section_index: 0 });
+    expect(requests).toHaveBeenCalledTimes(8);
+    expect(first.structuredContent).toMatchObject({ notice: expect.stringContaining('clamped') });
+    for (const result of [outlined, first, full, section]) {
+      for (const fragment of [
+        String.raw`incategory:"\"A\"\\B: C"`,
+        String.raw`Category: incategory:"\"A\"\\B: C"`,
+        'nextOffset',
+        'current index',
+      ]) {
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining(fragment),
+        });
+        expect(readBackText(markdown(result))).toContain(fragment);
+      }
+    }
+    const tablePage = await runToolContract(wikipediaGetArticle, input);
+    const { next_cursor } = wikipediaGetArticle.output.parse(tablePage.structuredContent);
+    for (const options of [
+      { ...input, cursor: next_cursor },
+      { title, revision_id: '42' },
+      { title, section_index: 0, revision_id: '42' },
+    ]) {
+      const result = await runToolContract(wikipediaGetArticle, options);
+      expect(result.isError).toBeFalsy();
+      expect(markdown(result)).not.toContain('incategory');
+    }
+  });
+
+  it.each([
+    { ns: 0 },
+    { ns: '14' },
+    { ns: undefined },
+    { missing: true },
+    { invalid: true },
+    { pageid: 6 },
+    { title: 'Category:Other' },
+  ])('never infers a category from a title %j', async (overrides) => {
+    serve('<p>Body</p>', overrides);
+    for (const options of [{ title }, { title, section_index: 0 }]) {
+      const result = await runToolContract(wikipediaGetArticle, options);
+      expect(result.structuredContent).toMatchObject({ content: 'Body' });
+      expect(result.structuredContent).not.toHaveProperty('external_links');
+      expect(markdown(result)).not.toContain('incategory');
+    }
+  });
+
+  it('recognizes only real attributes and only filters the local wiki’s edit controls and GeoHack', async () => {
+    serve(`<p><a class="external" href="/w/index.php?action=edit">Edit</a>
+      <a class="external" href="//de.m.wikipedia.org/wiki/Example?veaction=edit">Mobile</a>
+      <a class="external" href="https://tools.wmflabs.org/geohack/geohack.php?params=0">GeoHack</a>
+      <a class="external" href="https://toolserver.org/~geohack/geohack.php?params=0">Legacy</a>
+      <a data-class="external" href="https://bad.example/">Fake</a>
+      <a class="external" data-href="https://bad.example/">None</a>
+      <a class='external free' href='https://en.wikipedia.org/w/index.php?action=edit'>Other edition</a>
+      <a class="external" href="//de.wikipedia.org/w/index.php?title=A&amp;action=watch">Watch</a>
+      <a class="external" href="//example.org/a"><s>Old</s> <q>quote</q></a>
+      <a class="external" href="//example.org/empty"><span style="display:none">Hidden</span></a>
+      <a class="external" href="mailto:help@example.org">Contact</a></p>`);
+    const result = await runToolContract(wikipediaGetArticle, { title });
+    const links = [
+      { text: 'Other edition', url: 'https://en.wikipedia.org/w/index.php?action=edit' },
+      { text: 'Watch', url: 'https://de.wikipedia.org/w/index.php?title=A&action=watch' },
+      { text: '~~Old~~ "quote"', url: 'https://example.org/a' },
+      { text: 'Contact', url: 'mailto:help@example.org' },
+    ];
+    expect(result.structuredContent).toMatchObject({ external_links: links });
+    expect(parseTargets(markdown(result)).slice(-3)).toEqual(
+      links.slice(0, 3).map(({ text, url }) => ({ kind: 'link', text, href: url })),
+    );
+    expect(readBackText(markdown(result))).toContain('Contact (mailto:help@example.org)');
+  });
+
+  it('keeps links in tree charts with both classes, dropping unparseable clades', async () => {
+    serve(
+      `<table class="tree-chart wikitable"><tr><td>${link('tree')}</td></tr></table><table class="clade"><tr><td>${link('omitted')}</td></tr></table><table><tr><td><table class="infobox"><tr><td>${link('nested')}</td></tr></table></td></tr></table>`,
+    );
+    const result = await runToolContract(wikipediaGetArticle, { title });
+    expect(result.structuredContent).toMatchObject({
+      content: expect.stringContaining('[table omitted: unparseable clade]'),
+      external_links: [
+        { text: 'Same', url: 'https://example.org/tree' },
+        { text: 'Same', url: 'https://example.org/nested' },
+      ],
+    });
+    expect(
+      parseTargets(markdown(result))
+        .slice(-2)
+        .map((t) => t.href),
+    ).toEqual(['https://example.org/tree', 'https://example.org/nested']);
+  });
+
+  it('retains the exact 40,000 byte table boundary regardless of destination size', async () => {
+    const url = `https://example.org/${'a'.repeat(81000)}`;
+    serve(
+      `<table class="wikitable"><tr><th><a class="external" href="${url}">${'x'.repeat(39988)}</a></th></tr></table>`,
+    );
+    const result = await runToolContract(wikipediaGetArticle, { title });
+    const out = wikipediaGetArticle.output.parse(result.structuredContent);
+    expect(out.truncated).toBe(false);
+    expect(out.content).toHaveLength(40000);
+    expect(out.external_links?.[0]?.url).toBe(url);
+    expect(parseTargets(markdown(result)).at(-1)?.href).toBe(url);
+  });
+
+  it('limits nested infobox links to the selected outer row with an empty continuation', async () => {
+    serve(
+      `<table class="infobox"><tr><td><table><tr><td>${link('first')}</td></tr><tr><td>${link('second')}</td></tr></table></td></tr><tr><td>Same</td></tr></table>`,
+    );
+    const first = await runToolContract(wikipediaGetArticle, { ...input, limit: 1 });
+    expect(first.structuredContent).toMatchObject({
+      rows_returned: 1,
+      table_rows: 2,
+      external_links: [
+        { text: 'Same', url: 'https://example.org/first' },
+        { text: 'Same', url: 'https://example.org/second' },
+      ],
+    });
+    const { next_cursor } = wikipediaGetArticle.output.parse(first.structuredContent);
+    const next = await runToolContract(wikipediaGetArticle, {
+      ...input,
+      limit: 1,
+      cursor: next_cursor,
+    });
+    expect(next.structuredContent).toMatchObject({
+      row_offset: 1,
+      rows_returned: 1,
+      content: 'Same',
+    });
+    expect(next.structuredContent).not.toHaveProperty('external_links');
+    expect(markdown(next)).not.toContain('example.org');
+  });
+
+  it('counts visible rows, repeating the header and spanning cells on continuation', async () => {
+    serve(table);
+    const first = await runToolContract(wikipediaGetArticle, input);
+    const page = wikipediaGetArticle.output.parse(first.structuredContent);
+    expect(page).toMatchObject({
+      content: 'Same\n\n| Same | Title |\n| --- | --- |\n| Same | Same |',
+      row_offset: 0,
+      rows_returned: 2,
+      table_rows: 4,
+    });
+    const last = await runToolContract(wikipediaGetArticle, { ...input, cursor: page.next_cursor });
+    expect(last.structuredContent).toMatchObject({
+      content: '| Same | Title |\n| --- | --- |\n| Same | Same |\n| End |  |',
+      row_offset: 2,
+      rows_returned: 2,
+    });
+    expect(last.structuredContent).not.toHaveProperty('next_cursor');
+  });
+});
+
 describe('wikipediaGetArticle', () => {
   it('selects only the requested outer table and exposes paging metadata (#67)', async () => {
     vi.restoreAllMocks();

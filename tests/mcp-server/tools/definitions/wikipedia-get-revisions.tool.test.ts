@@ -58,6 +58,152 @@ describe('wikipediaGetRevisions', () => {
     expect(report.passed).toBe(true);
   });
 
+  it('redeems pre-filter history cursors with omitted or empty filters', async () => {
+    const cursor = Buffer.from(
+      JSON.stringify({
+        kind: 'wikipedia_revisions_v1',
+        offset: 0,
+        limit: 1,
+        title: 'Cat',
+        language: 'en',
+        direction: 'older',
+        rvcontinue: '20260101000000|2',
+      }),
+    ).toString('base64url');
+    const getRevisions = vi.fn().mockResolvedValue(baseResult);
+    mockWikipediaService({ getRevisions });
+    const res = await runToolContract(wikipediaGetRevisions, { title: 'Cat', cursor });
+    expect(res.isError).toBeUndefined();
+    expect(getRevisions).toHaveBeenCalledWith(
+      expect.objectContaining({ cursor }),
+      expect.anything(),
+    );
+    expect(
+      (await runToolContract(wikipediaGetRevisions, { title: 'Cat', cursor, user: '', tag: '' }))
+        .isError,
+    ).toBeUndefined();
+  });
+
+  it.each([{}, { count_by: 'day' as const }])(
+    'names escaped filters on empty pages and keeps other notices %o',
+    async (mode) => {
+      const user = 'Editor_*&amp;',
+        tag = '[tag](https://trap.test)';
+      const getRevisions = vi.fn().mockResolvedValue({
+        ...baseResult,
+        user,
+        tag,
+        matchedTitle: 'Great Seattle Fire',
+        revisions: [],
+        ...('count_by' in mode && { counts: [], countBy: 'day', totalEdits: 0 }),
+      });
+      mockWikipediaService({ getRevisions });
+      const res = await runToolContract(wikipediaGetRevisions, {
+        title: 'great seattle fire',
+        user,
+        tag,
+        ...mode,
+      });
+      expect(getRevisions).toHaveBeenCalledWith(
+        expect.objectContaining({ user, tag }),
+        expect.anything(),
+      );
+      expect(res.structuredContent).toMatchObject({
+        user,
+        tag,
+        notice: expect.stringContaining('great seattle fire'),
+      });
+      const text = joinedText(res.content);
+      for (const value of [user, tag, 'case-sensitive'])
+        expect(res.structuredContent).toMatchObject({ notice: expect.stringContaining(value) });
+      expect(parseInlineText(text).join('\n')).toContain(user);
+      expect(parseInlineText(text).join('\n')).toContain(tag);
+      expect(parseTargets(text)).toHaveLength(1);
+    },
+  );
+
+  it('rejects a filter change before edition lookup on all cursor types', async () => {
+    const isUnknownEdition = vi.fn().mockResolvedValue(false);
+    mockWikipediaService({ isUnknownEdition });
+    const base = { title: 'Cat', direction: 'older' as const, language: 'en' };
+    for (const filters of [{ user: 'Joe' }, { tag: 'mw-reverted' }, {}]) {
+      const bound = { ...base, ...filters };
+      for (const page of [
+        { cursor: encodeRevisionsCursor({ ...bound, rvcontinue: 'x' }) },
+        {
+          count_by: 'day' as const,
+          cursor: encodeRevisionsCountCursor({ ...bound, countBy: 'day', rvcontinue: 'x' }),
+        },
+        {
+          count_by: 'day' as const,
+          cursor: encodeRevisionsCountCursor({
+            ...bound,
+            countBy: 'day',
+            resumeAt: '2026-01-01T00:00:00Z',
+          }),
+        },
+      ]) {
+        for (const change of [
+          { user: 'joe' },
+          { tag: 'mw-undo' },
+          ...(Object.keys(filters).length ? [{}] : []),
+        ]) {
+          const res = await runToolContract(wikipediaGetRevisions, { ...base, ...page, ...change });
+          expect(res.structuredContent).toMatchObject({
+            error: { data: { reason: 'invalid_cursor' } },
+          });
+          expect(joinedText(res.content)).toContain('invalid_cursor');
+        }
+      }
+    }
+    expect(isUnknownEdition).not.toHaveBeenCalled();
+  });
+
+  it('reports invalid_user with the editor recovery on both surfaces', async () => {
+    mockWikipediaService({
+      getRevisions: vi
+        .fn()
+        .mockRejectedValue(validationError('Invalid editor.', { reason: 'invalid_user' })),
+    });
+    const res = await runToolContract(wikipediaGetRevisions, { title: 'Cat', user: 'bad#x' });
+    expect(res.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'invalid_user', recovery: { hint: expect.stringContaining('omit user') } },
+      },
+    });
+    expect(joinedText(res.content)).toContain('omit user');
+  });
+
+  it('rejects changed filters even before a URL variant lookup', async () => {
+    const resolveVariant = vi.fn().mockResolvedValue({ ok: true, variant: 'zh-cn' });
+    mockWikipediaService({ resolveVariant, isUnknownEdition: async () => false });
+    const cursor = encodeRevisionsCursor({
+      title: '北京',
+      language: 'zh',
+      direction: 'older',
+      rvcontinue: 'x',
+      tag: 'mw-undo',
+    });
+    const result = await runToolContract(wikipediaGetRevisions, {
+      title: 'https://zh.wikipedia.org/zh-cn/北京',
+      cursor,
+      tag: 'mw-reverted',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(resolveVariant).not.toHaveBeenCalled();
+  });
+
+  it.each([{ user: '  ' }, { tag: '\t' }])('rejects blank filters %o', async (filter) => {
+    const getRevisions = vi.fn().mockResolvedValue(baseResult);
+    mockWikipediaService({ getRevisions });
+    expect(
+      (await runToolContract(wikipediaGetRevisions, { title: 'Cat', ...filter })).isError,
+    ).toBe(true);
+    expect(getRevisions).not.toHaveBeenCalled();
+  });
+
   it('returns structuredContent and formatted markdown with raw integers and CommonMark urlLink', async () => {
     const getRevisionsFn = vi.fn().mockResolvedValue({
       ...baseResult,

@@ -64,6 +64,9 @@ describe('tableRow / parseTableRow', () => {
 });
 
 describe('fenceCodeBlock', () => {
+  it('labels a diff with a fence longer than any context run', () => {
+    expect(fenceCodeBlock(' ```', 'diff')).toBe('````diff\n ```\n````');
+  });
   it('uses a three-backtick fence for code with no backticks', () => {
     expect(fenceCodeBlock('x = 1')).toBe('```\nx = 1\n```');
   });

@@ -32,9 +32,9 @@ function longestBacktickRun(text: string): number {
  * three), so no line of the code can close it early: CommonMark ends a fence only at a run at least
  * as long as the one that opened it.
  */
-export function fenceCodeBlock(code: string): string {
+export function fenceCodeBlock(code: string, language: 'diff' | '' = ''): string {
   const fence = '`'.repeat(Math.max(3, longestBacktickRun(code) + 1));
-  return `${fence}\n${code}\n${fence}`;
+  return `${fence}${language}\n${code}\n${fence}`;
 }
 
 /** A literal pipe inside a cell, written as GFM's `\|` so it cannot end the cell. */

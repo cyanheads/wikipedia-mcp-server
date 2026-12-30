@@ -15,7 +15,7 @@ export const languageInput = z
   .describe('Wikipedia language edition code (default "en"). Examples: "fr", "de", "ja".');
 
 /**
- * Edition selection for the seven title-taking read tools. Advertises the same JSON Schema
+ * Edition selection for tools that accept article titles. Advertises the same JSON Schema
  * (`"type": "string"`, `"default": "en"`, optional) as {@link languageInput} while leaving omitted
  * and `""` distinct from an explicit `"en"` so handlers can detect conflicts with a non-`en` URL.
  */

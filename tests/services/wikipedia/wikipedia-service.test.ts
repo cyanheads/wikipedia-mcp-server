@@ -5475,6 +5475,50 @@ describe('WikipediaService — revision-pinned table pages (#67)', () => {
     });
   });
 
+  it.each(['th', 'td'])(
+    'pages a nested medal record in a %s as one outer row (#147)',
+    async (tag) => {
+      const html = `<table class="infobox"><tr><${tag}>Before<table><caption>Medals</caption><tr><th>Event</th><th>1st</th><th>2nd</th></tr><tr><th>Games</th><td>7</td><td>2</td></tr><tr><td><table class="wikitable"><tr><th>Nickname:</th><td>The Austrian Oak</td></tr></table></td></tr></table>After</${tag}></tr><tr><th>Last</th><td>3</td></tr></table>`;
+      const { read } = fixture(html);
+      const pages = await walkTable(read, 1);
+      const first =
+        'Before\nMedals\nEvent; 1st; 2nd\nGames: 7; 2\nNickname: The Austrian Oak\nAfter';
+      expect(pages.map((page) => page.content)).toEqual([first, 'Last: 3']);
+      expect(pages[0]?.tablePage).toMatchObject({
+        table_count: 1,
+        table_rows: 2,
+        rows_returned: 1,
+        row_offset: 0,
+      });
+      expect(pages[1]?.tablePage).toMatchObject({
+        table_count: 1,
+        table_rows: 2,
+        rows_returned: 1,
+        row_offset: 1,
+      });
+      expect(htmlSectionToPlainText(html)).toBe(`${first}\nLast: 3`);
+    },
+  );
+
+  it('indexes only article data after dropping edition-specific panels (#143)', async () => {
+    const html =
+      '<table class="infobox plainlinks noprint"><tr><td>Panel</td></tr></table><table role="presentation" class="infobox noprint plainlinks"><tr><td>Panel</td></tr></table><table class="infobox"><tr><td>Value</td><td class="sinottico&#95;piede2 noprint">Manuale</td></tr></table>';
+    const { read } = fixture(html);
+    expect(await read()).toMatchObject({ content: 'Value', tablePage: { table_count: 1 } });
+    expect(htmlSectionToPlainText(html)).toBe('Value');
+  });
+
+  it('marks removed and quoted table values and separates adjacent blocks (#145 #146)', async () => {
+    const html =
+      '<table class="wikitable"><tr><th>A<hr>B</th><td>20<hr />2-13</td><td>140<center><s>145</s></center>145</td><td>INE<span style="display:block"><q>X</q></span>Y</td></tr></table>';
+    const { read } = fixture(html);
+    const expected =
+      '| A B | 20; 2-13 | 140; ~~145~~; 145 | INE; "X"; Y |\n| --- | --- | --- | --- |';
+    expect((await read()).content).toBe(expected);
+    expect(htmlSectionToPlainText(html)).toBe(expected);
+    expect(readBackText(escapeMarkdownOutsideBlocks(expected))).toBe(expected);
+  });
+
   it('keeps the caption on page one and repeats no header on an infobox continuation (#85)', async () => {
     const { read } = fixture(
       '<table class="infobox"><caption>Box</caption><tr><th>One</th><td>1</td></tr><tr><th>Two</th><td>2</td></tr><tr><th>Three</th><td>3</td></tr></table>',
@@ -7362,7 +7406,14 @@ describe('WikipediaService.search — description and QID follow-up (issue #52)'
     query: {
       searchinfo: { totalhits: 4 },
       search: [
-        { title: 'Pythonidae', pageid: 300, snippet: 'Snakes', wordcount: 800 },
+        {
+          title: 'Pythonidae',
+          pageid: 300,
+          snippet: 'Snakes',
+          wordcount: 800,
+          sectiontitle: 'Taxonomy',
+          redirecttitle: 'Pythons',
+        },
         { title: 'Python (programming language)', pageid: 23862, snippet: 'Lang', wordcount: 5000 },
         { title: 'List of Python software', pageid: 3673376, snippet: 'List', wordcount: 900 },
         { title: 'Deleted since indexing', pageid: 77, snippet: 'Gone', wordcount: 1 },
@@ -7413,6 +7464,8 @@ describe('WikipediaService.search — description and QID follow-up (issue #52)'
     expect(result.results[0]).toEqual({
       title: 'Pythonidae',
       pageid: 300,
+      matched_section: 'Taxonomy',
+      matched_redirect: 'Pythons',
       snippet: 'Snakes',
       wordcount: 800,
       description: 'Family of snakes',
@@ -7468,6 +7521,10 @@ describe('WikipediaService.search — description and QID follow-up (issue #52)'
 
     expect(followUpCalls(http)).toHaveLength(1);
     expect(result.results.map((r) => r.pageid)).toEqual([300, 23862, 3673376, 77]);
+    expect(result.results[0]).toMatchObject({
+      matched_section: 'Taxonomy',
+      matched_redirect: 'Pythons',
+    });
     for (const r of result.results) {
       expect(r).not.toHaveProperty('description');
       expect(r).not.toHaveProperty('wikibase_item');
@@ -7540,7 +7597,7 @@ describe('WikipediaService.search — last_edited timestamp (issue #141)', () =>
   });
 
   it.each(SEARCH_SORTS)(
-    'sends srprop=snippet|wordcount|timestamp and maps last_edited under sort %s with zero extra requests',
+    'requests match hints and last_edited under sort %s with zero extra requests',
     async (sort) => {
       const svc = getWikipediaService();
       const http = stubSearchFetch(
@@ -7595,7 +7652,9 @@ describe('WikipediaService.search — last_edited timestamp (issue #141)', () =>
         (call) => enActionParams(call.request)?.get('list') === 'search',
       );
       const searchParams = searchCall ? enActionParams(searchCall.request) : undefined;
-      expect(searchParams?.get('srprop')).toBe('snippet|wordcount|timestamp');
+      expect(searchParams?.get('srprop')).toBe(
+        'snippet|wordcount|timestamp|sectiontitle|redirecttitle',
+      );
       expect(searchParams?.get('srsort')).toBe(sort);
 
       expect(result.results).toEqual([
@@ -10560,6 +10619,171 @@ describe('unclassed tables (#115) and icon alt text (#116) — linear-time bound
   }, 0);
 });
 
+describe('article markup controls (#143, #145, #146, #147)', () => {
+  it('keeps mobile layouts, ordinary adjacent lists, hatnotes and lookalike classes', () => {
+    const html = [
+      '<div class="mobile-stack noprint"><div class="text-container">Age 38</div></div>',
+      '<div id="interProject" style="display:none">Other</div><ul><li>Article</li></ul>',
+      '<div class="bandeau-container bandeau-section metadata">Détails</div>',
+      '<div class="bandeau-container metadata homonymie hatnote">Paris</div>',
+      '<div class="asbox-more" data-class="stub" data-id="normdaten">More</div>',
+      '<div title=\'A class="asbox" id="normdaten"\'>Quoted</div>',
+      '<div class="sisterproject-list">Normal</div>',
+    ].join('');
+    expect(htmlSectionToPlainText(html)).toBe(
+      'Age 38\n\n- Article\n\nDétails\n\nParis\n\nMore\n\nQuoted\n\nNormal',
+    );
+  });
+
+  it('keeps code, insertions, underline, hidden and empty spans, and flat grid cells', () => {
+    expect(htmlSectionToPlainText('<pre><s>raw</s><q>quote</q><center>A</center>B</pre>')).toBe(
+      '```\nrawquoteAB\n```',
+    );
+    expect(
+      htmlSectionToPlainText(
+        '<ins>New</ins> <u>plain</u><s><span style="display:none">hidden</span></s><q></q>',
+      ),
+    ).toBe('New plain');
+    expect(
+      htmlSectionToPlainText(
+        '<table class="wikitable"><tr><td>A<table><tr><th>B</th><td>C</td></tr></table>D</td></tr></table>',
+      ),
+    ).toBe('| A; B; C; D |\n| --- |');
+  });
+});
+
+describe('article markup regressions', () => {
+  const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+  it.each([
+    ['unclosed mobile layouts', (n: number) => fill('<div class="noprint mobile-stack">', n)],
+    [
+      'broken interProject lists',
+      (n: number) =>
+        fill(
+          '<div style="display:none" id="interProject"></div><ul><li><span><a href="//it.wikiquote.org/wiki/" title="Collabora a Wikiquote">',
+          n,
+        ),
+    ],
+    [
+      'near-miss sister host',
+      (n: number) =>
+        `<div class="noprint mobile-stack"><div class="text-container"><a href="//${'a'.repeat(n)}.wiktionary.orgx/">Text</a></div></div>`,
+    ],
+    [
+      'nested strikes',
+      (n: number) => `${'<s>'.repeat(Math.ceil(n / 7))}x${'</s>'.repeat(Math.ceil(n / 7))}`,
+    ],
+    ['unclosed nested block openers', (n: number) => fill('<span style="display:block">', n)],
+    ['long decorated line', (n: number) => `<q><s>${fill('§1 x', n)}\ny</s></q>`],
+    [
+      'repeated breaks',
+      (n: number) => `<span style="text-decoration:line-through">${fill('  \r\n', n)}x</span>`,
+    ],
+    [
+      'nested infobox labels',
+      (n: number) =>
+        `<table class="infobox"><tr><td>${'<table><tr><th>L</th><td>'.repeat(Math.ceil(n / 43))}v${'</td></tr></table>'.repeat(Math.ceil(n / 43) + 1)}`,
+    ],
+    [
+      'incomplete nested infoboxes',
+      (n: number) => `<table class="infobox"><tr><td>${fill('<table><tr><td>', n)}`,
+    ],
+  ])(
+    'keeps %s linear (5,000 to 320,000)',
+    (_label, shape) => {
+      expectLinearGrowth(htmlSectionToPlainText, shape, 5_000);
+    },
+    0,
+  );
+
+  it('retains ordinary text around sister links and recognizes protocol-relative project URLs (#143)', () => {
+    const html = [
+      '<div class="noprint mobile-stack"><div class="text-container"><a href="//commons.wikimedia.org/wiki/A">Drop</a></div></div>',
+      '<div id="interProject" style="display:none"></div><ul><li><span typeof="mw:File"><a href="//zh-min-nan.wikiquote.org/wiki/" title="Collabora a Wikiquote">Drop</a></span></li></ul>',
+      '<div class="noprint mobile-stack">Intro<div class="text-container"><a href="https://commons.wikimedia.org/wiki/B">Link</a></div>Tail</div>',
+      '<div id="interProject" style="display:none"></div><ul><li><span><a title="Collabora a Wikiquote" href="https://it.wikiquote.org/wiki/">Q</a></span></li><li>Keep</li></ul>',
+    ].join('');
+    expect(htmlSectionToPlainText(html)).toBe('Intro\n\nLink\n\nTail\n\n- Q\n- Keep');
+  });
+
+  it('marks visible icons, skips empty code and spans, and restarts runs on list and block lines (#145)', () => {
+    expect(htmlSectionToPlainText('<s><img width="13" height="13" alt="No"></s>')).toBe('~~No~~');
+    expect(htmlSectionToPlainText('<s><code></code></s><q> &nbsp; <b> </b></q>')).toBe('');
+    expect(htmlSectionToPlainText('<s>A<br><center>B</center><br><q>C</q></s>')).toBe(
+      '~~A~~\n~~B~~\n~~"C"~~',
+    );
+    expect(htmlSectionToPlainText('<s>A<ul><li>B</li><li>C</li></ul>D</s>')).toBe(
+      '~~A~~\n\n- ~~B~~\n- ~~C~~\n\n~~D~~',
+    );
+  });
+
+  it('preserves captions, cell tails and following fields through real table row groups (#147)', () => {
+    const table =
+      '<table><caption>Career</caption><tbody>\n<tr>\n<th>Height</th>\n<td>6 ft</td>\n</tr>\n</tbody></table>';
+    expect(
+      htmlSectionToPlainText(
+        `<table class="infobox"><tr><td>Before${table}Tail</td><td>More</td></tr></table>`,
+      ),
+    ).toBe('Before\nCareer\nHeight: 6 ft\nTail; More');
+  });
+
+  it('renders deep and incomplete embedded tables without recursing (#147)', () => {
+    const start = `<table class="infobox"><tr><td>${'<table><tr><td>'.repeat(5000)}<table><tr><th>Team</th><td>A`;
+    expect(htmlSectionToPlainText(start)).toBe('Team: A');
+    expect(htmlSectionToPlainText(start + '</td></tr></table>'.repeat(5002))).toBe('Team: A');
+  });
+  it('drops only recognized maintenance, portal and sister-project wrappers (#143)', () => {
+    const html = [
+      '<ul class="navigation-box noprint"><li>Portal</li></ul>',
+      '<div id="normdaten">Authority</div>',
+      ...[
+        'asbox',
+        'stub',
+        'sisterwikilinkT',
+        'autres-projets',
+        'bandeau-container metadata bandeau-article',
+        'mw-authority-control',
+        'sisterproject',
+        'tfd',
+      ].map((name) => `<div class="${name}">Panel</div>`),
+      '<div id="interProject" style="display:none">Other</div>\n<ul><li><span typeof="mw:File"><a title="Collabora a Wikiquote" href="https://it.wikiquote.org/wiki/">Q</a></span>Other</li></ul>',
+      '<ul><li>Keep</li></ul>',
+      '<div class="noprint mobile-stack"><div class="image-container"></div><div class="text-container">O <a href="https://commons.wikimedia.org/wiki/Category:Azille">Commons</a></div></div>',
+      '<div class="noprint mobile-stack"><a href="https://commons.wikimedia.org/wiki/Category:Real">Ordinary link</a></div>',
+    ].join('');
+    expect(htmlSectionToPlainText(html)).toBe('- Keep\n\nOrdinary link');
+  });
+
+  it('marks each visible line once inside whitespace and preserves script and overline glyphs (#145)', () => {
+    const html =
+      '<s> <del>A</del> <strike>B</strike><br> &nbsp;<br> C </s> <span style="text-decoration:overline line-through !important;text-decoration-line:none">K<sup>0</sup></span> <del><q>said &amp;lt;</q></del>';
+    const text = htmlSectionToPlainText(html);
+    expect(text).toBe('~~A B~~\n\n~~C~~ ~~K̅⁰~~ ~~"said &lt;"~~');
+    expect(readBackText(escapeMarkdownOutsideBlocks(text))).toBe(text);
+  });
+
+  it('resolves CSS line-through at the shared heading and footnote seam (#145)', () => {
+    const html =
+      '<span style="text-decoration:line-through;text-decoration-line:none">ok</span> <span style="text-decoration-line:underline/**/line-through">no</span> <q>quote</q>';
+    const expected = 'ok ~~no~~ "quote"';
+    expect(tocLineToPlainText(html)).toBe(expected);
+    expect(htmlSectionToPlainText(`<h2>${html}</h2>`)).toBe(`== ${expected} ==`);
+    expect(
+      extractReferences(
+        `<ol class="references"><li id="cite_note-1"><span class="reference-text">${html}</span></li></ol>`,
+      ).references[0]?.text,
+    ).toBe(expected);
+  });
+
+  it('separates visible blocks once, keeping existing paragraph breaks (#146)', () => {
+    expect(
+      htmlSectionToPlainText(
+        '<p>A<hr><hr><center>B</center><span style="display:block!important;display:inline">C</span>D<span style="display:block;display:inline-block">E</span></p><p>F</p>',
+      ),
+    ).toBe('A\nB\nC\nDE\n\nF');
+  });
+});
+
 describe('non-English furniture drops (#122)', () => {
   it('characterizes content, hatnotes, and #115 tables that must stay intact', () => {
     const keptHtml = [
@@ -12950,7 +13174,7 @@ describe('inline formatting — stacked spans (#134), CSS display cascade (#135)
         ),
       ).toBe('Visible');
 
-      // Single-dot overset boundaries: entity-safe, rejects multi-char and sup/sub; ordinary display:block stays untouched.
+      // Single-dot overset boundaries: only ordinary blocks outside restored labels start new lines.
       expect(
         htmlSectionToPlainText(
           [
@@ -12962,7 +13186,7 @@ describe('inline formatting — stacked spans (#134), CSS display cascade (#135)
             '</p>',
           ].join(''),
         ),
-      ).toBe('<̇ . 12 . x² AB');
+      ).toBe('<̇ . 12 . x²\nA\nB');
 
       // Heading/TOC and footnote parity.
       expect(

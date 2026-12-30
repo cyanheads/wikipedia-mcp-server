@@ -22,7 +22,7 @@ const WINDOW = SEARCH_RESULT_WINDOW.toLocaleString('en-US');
 export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
   title: 'Search Wikipedia',
   description:
-    'Search Wikipedia articles by full-text query. Returns ranked results with plain-text titles, short descriptions, Wikidata QIDs, snippets (HTML stripped), page IDs, word counts, and last-edited timestamps (last_edited) — the description is usually enough to tell same-named articles apart without a summary call per result. When Wikipedia has a spelling correction for the query, it is returned as suggestion. Best when the exact article title is unknown or when multiple articles on a topic are needed. Pass a result title to wikipedia_get_summary, wikipedia_get_article, or wikipedia_get_sections for follow-up reads. Use offset to page beyond the first result page. Supports all Wikipedia language editions.',
+    'Search Wikipedia articles by full-text query. Returns ranked results with plain-text titles, short descriptions, Wikidata QIDs, snippets (HTML stripped), page IDs, word counts, last-edited timestamps (last_edited) and any matched_section or matched_redirect reported by the search index. The description is usually enough to tell same-named articles apart without a summary call per result. When Wikipedia has a spelling correction for the query, it is returned as suggestion. Best when the exact article title is unknown or when multiple articles on a topic are needed. Pass a result title to wikipedia_get_summary, wikipedia_get_article, or wikipedia_get_sections for follow-up reads. Use offset to page beyond the first result page. Supports all Wikipedia language editions.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
     query: z
@@ -66,6 +66,18 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
                 'Stable numeric Wikipedia page ID — a durable reference for cross-referencing or de-duplication. Not a tool input; pass the title to follow-up tools.',
               ),
             snippet: z.string().describe('Plain-text search snippet with matched terms.'),
+            matched_section: z
+              .string()
+              .optional()
+              .describe(
+                'Heading matched by the index. Look for it in wikipedia_get_sections to find the section index. Spelling can differ, transcluded headings may be absent, and the snippet can come from elsewhere.',
+              ),
+            matched_redirect: z
+              .string()
+              .optional()
+              .describe(
+                'Redirect title matched by the index, sometimes on just one word. Use the result title for follow-up reads.',
+              ),
             wordcount: z.number().describe('Article word count.'),
             description: z
               .string()
@@ -314,6 +326,10 @@ export const wikipediaSearchArticles = tool('wikipedia_search_articles', {
       if (item.wikibase_item) meta.push(`**Wikidata QID:** ${item.wikibase_item}`);
       if (item.last_edited) meta.push(`**Last edited:** ${escapeMarkdown(item.last_edited)}`);
       lines.push(meta.join(' | '));
+      if (item.matched_section)
+        lines.push(`**Matched section:** ${escapeMarkdown(item.matched_section)}`);
+      if (item.matched_redirect)
+        lines.push(`**Matched redirect:** ${escapeMarkdown(item.matched_redirect)}`);
       if (item.snippet) lines.push(escapeMarkdown(item.snippet));
     }
     return [{ type: 'text', text: lines.join('\n') }];

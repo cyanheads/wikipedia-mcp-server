@@ -1,5 +1,5 @@
 /**
- * @fileoverview Shared Wikipedia article URL resolver for all seven title-taking tools (#131).
+ * @fileoverview Shared Wikipedia article URL resolver for title-taking tools.
  *
  * Detects Wikipedia article URLs (`https://`, `http://`, `//`, schemeless `<subdomain>.wikipedia.org/`,
  * or `<configured-host>/` under `WIKIPEDIA_BASE_URL`), extracts the plain title, edition, optional
@@ -100,13 +100,12 @@ export type ResolveVariantTitleUrlInput = {
   revisionId?: number | string | undefined;
 };
 
-/** Input for tools without `variant` (`languages`, `revisions`, `pageviews`). */
+/** Input for tools without script conversion, including wikitext comparisons. */
 export type ResolvePlainTitleUrlInput = {
   title: string;
   language: string | undefined;
   supportsVariant: false;
-  supportsRevisionId: false;
-};
+} & ({ supportsRevisionId: false } | { supportsRevisionId: true; revisionId: number | string });
 
 /** Extract a Wikimedia Wikipedia edition subdomain from a hostname, stripping optional `.m`. */
 function extractWikipediaEdition(hostname: string): string | undefined {
@@ -271,6 +270,13 @@ export async function resolveTitleUrl(
 ): Promise<ResolvedTitleUrl | InvalidTitleFailure | InvalidLanguageFailure | InvalidVariantFailure>;
 export async function resolveTitleUrl(
   svc: TitleUrlLookups,
+  input: ResolvePlainTitleUrlInput & { supportsRevisionId: true },
+  ctx: LookupContext,
+): Promise<
+  (ResolvedTitleUrl & { revisionId: number }) | InvalidTitleFailure | InvalidLanguageFailure
+>;
+export async function resolveTitleUrl(
+  svc: TitleUrlLookups,
   input: ResolvePlainTitleUrlInput,
   ctx: LookupContext,
 ): Promise<ResolvedTitleUrl | InvalidTitleFailure | InvalidLanguageFailure>;
@@ -286,9 +292,12 @@ export async function resolveTitleUrl(
   const configured = svc.baseUrl ? URL.parse(svc.baseUrl) : null;
   const trimmed = input.title.trim();
   const candidate = detectUrlCandidate(trimmed, configured);
+  const revisionField = input.supportsVariant ? 'revision_id' : 'to_revision_id';
 
   if (!candidate) {
-    const revisionId = input.supportsRevisionId ? parseRevisionId(input.revisionId) : undefined;
+    const revisionId = input.supportsRevisionId
+      ? parseRevisionId(input.revisionId, revisionField)
+      : undefined;
     return {
       ok: true,
       title: input.title,
@@ -567,7 +576,7 @@ export async function resolveTitleUrl(
   let oldidIgnored = false;
 
   if (input.supportsRevisionId) {
-    const explicitRevisionId = parseRevisionId(input.revisionId);
+    const explicitRevisionId = parseRevisionId(input.revisionId, revisionField);
     if (oldidValues.length === 0) {
       revisionId = explicitRevisionId;
     } else {
@@ -581,7 +590,9 @@ export async function resolveTitleUrl(
       }
       if (explicitRevisionId !== undefined && explicitRevisionId !== firstOldid) {
         throw validationError(
-          `Revision ID ${explicitRevisionId} conflicts with oldid=${firstOldid} in the article URL. Omit revision_id to use the URL's revision, or pass revision_id: ${firstOldid}.`,
+          input.supportsVariant
+            ? `Revision ID ${explicitRevisionId} conflicts with oldid=${firstOldid} in the article URL. Omit revision_id to use the URL's revision, or pass revision_id: ${firstOldid}.`
+            : `Revision ID ${explicitRevisionId} conflicts with oldid=${firstOldid} in the article URL. Remove oldid or pass to_revision_id: ${firstOldid}.`,
           { reason: 'invalid_revision_id', revisionId: explicitRevisionId, urlOldid: firstOldid },
         );
       }

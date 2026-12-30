@@ -909,6 +909,17 @@ describe('WikipediaService.getRevisions', () => {
     expect(res.url).toBe('https://en.wikipedia.org/wiki/2026_FIFA_World_Cup_final');
   });
 
+  it('maps baduser to invalid_user without exposing upstream text', async () => {
+    const svc = initService();
+    vi.spyOn(svc, 'actionGet').mockResolvedValue({ error: { code: 'baduser', info: 'bad#x' } });
+    await expect(
+      svc.getRevisions(
+        { title: 'Cat', language: 'en', direction: 'older', limit: 1, user: 'bad#x' },
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_user' } });
+  });
+
   it('maps upstream badcontinue to invalid_cursor and badtimestamp to invalid_date_range', async () => {
     const ctx = createMockContext();
     const validCursor = encodeRevisionsCursor({
@@ -1825,84 +1836,102 @@ describe('WikipediaService.getRevisions count_by mode (#138)', () => {
     expect(p2.nextCursor).toBeUndefined();
   });
 
-  it('chains a single-period rvcontinue cursor into a boundary cursor and then finishes without losing or double-counting edits', async () => {
-    // 2026-07-20: 11,500 edits (>10,000), 2026-07-19: 9,000 edits, 2026-07-18: 500 edits
-    const timestamps = [
-      ...generateDayTimestamps('2026-07-18', 500, 0),
-      ...generateDayTimestamps('2026-07-19', 9000, 0),
-      ...generateDayTimestamps('2026-07-20', 11500, 0),
-    ];
-    const responder = buildTimestampResponder(timestamps, {
-      pageid: 103,
-      title: 'Chained Churn',
-      fullurl: 'https://en.wikipedia.org/wiki/Chained_Churn',
-    });
-
-    const http = createFetchMock([
-      { match: /en\.wikipedia\.org\/w\/api\.php/, respond: responder },
-    ]);
-    http.install();
-    onTestFinished(() => http.restore());
-
-    const svc = initService();
-    const ctx = createMockContext();
-
-    // Call 1: 20 reqs all inside 2026-07-20 -> partial rvcontinue cursor
-    const c1 = await svc.getRevisions(
-      { title: 'Chained Churn', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
-      ctx,
-    );
-    expect(c1.counts).toEqual([{ date: '2026-07-20', edits: 10000 }]);
-    expect(c1.countPeriodPartial).toBe(true);
-    expect(c1.nextCursor).toBeDefined();
-
-    // Call 2: 20 reqs = 1,500 remaining in 07-20 + 8,500 partial in 07-19 -> holds back 07-19 with boundary cursor
-    const c2 = await svc.getRevisions(
-      {
+  it.each([{}, { user: 'Ada', tag: 'mw-undo' }])(
+    'chains a single-period rvcontinue cursor into a boundary cursor and then finishes without losing or double-counting edits %o',
+    async (filters) => {
+      // 2026-07-20: 11,500 edits (>10,000), 2026-07-19: 9,000 edits, 2026-07-18: 500 edits
+      const timestamps = [
+        ...generateDayTimestamps('2026-07-18', 500, 0),
+        ...generateDayTimestamps('2026-07-19', 9000, 0),
+        ...generateDayTimestamps('2026-07-20', 11500, 0),
+      ];
+      const responder = buildTimestampResponder(timestamps, {
+        pageid: 103,
         title: 'Chained Churn',
-        language: 'en',
-        direction: 'older',
-        limit: 25,
-        countBy: 'day',
-        cursor: c1.nextCursor,
-      },
-      ctx,
-    );
-    expect(c2.counts).toEqual([{ date: '2026-07-20', edits: 1500 }]);
-    expect(c2.countPeriodPartial).toBeUndefined();
-    expect(c2.nextCursor).toBeDefined();
+        fullurl: 'https://en.wikipedia.org/wiki/Chained_Churn',
+      });
 
-    // Call 3: boundary resume counts full 9,000 of 07-19 + 500 of 07-18 (19 requests) and finishes
-    const c3 = await svc.getRevisions(
-      {
-        title: 'Chained Churn',
-        language: 'en',
-        direction: 'older',
-        limit: 25,
-        countBy: 'day',
-        cursor: c2.nextCursor,
-      },
-      ctx,
-    );
-    expect(c3.counts).toEqual([
-      { date: '2026-07-19', edits: 9000 },
-      { date: '2026-07-18', edits: 500 },
-    ]);
-    expect(c3.nextCursor).toBeUndefined();
+      const http = createFetchMock([
+        { match: /en\.wikipedia\.org\/w\/api\.php/, respond: responder },
+      ]);
+      http.install();
+      onTestFinished(() => http.restore());
 
-    // Reconcile totals across all 3 pages
-    const merged = new Map<string, number>();
-    for (const page of [c1, c2, c3]) {
-      for (const bucket of page.counts ?? []) {
-        merged.set(bucket.date, (merged.get(bucket.date) ?? 0) + bucket.edits);
+      const svc = initService();
+      const ctx = createMockContext();
+
+      // Call 1: 20 reqs all inside 2026-07-20 -> partial rvcontinue cursor
+      const c1 = await svc.getRevisions(
+        {
+          title: 'Chained Churn',
+          language: 'en',
+          direction: 'older',
+          limit: 25,
+          countBy: 'day',
+          ...filters,
+        },
+        ctx,
+      );
+      expect(c1.counts).toEqual([{ date: '2026-07-20', edits: 10000 }]);
+      expect(c1.countPeriodPartial).toBe(true);
+      expect(c1.nextCursor).toBeDefined();
+
+      // Call 2: 20 reqs = 1,500 remaining in 07-20 + 8,500 partial in 07-19 -> holds back 07-19 with boundary cursor
+      const c2 = await svc.getRevisions(
+        {
+          title: 'Chained Churn',
+          language: 'en',
+          direction: 'older',
+          limit: 25,
+          countBy: 'day',
+          cursor: c1.nextCursor,
+          ...filters,
+        },
+        ctx,
+      );
+      expect(c2.counts).toEqual([{ date: '2026-07-20', edits: 1500 }]);
+      expect(c2.countPeriodPartial).toBeUndefined();
+      expect(c2.nextCursor).toBeDefined();
+
+      // Call 3: boundary resume counts full 9,000 of 07-19 + 500 of 07-18 (19 requests) and finishes
+      const c3 = await svc.getRevisions(
+        {
+          title: 'Chained Churn',
+          language: 'en',
+          direction: 'older',
+          limit: 25,
+          countBy: 'day',
+          cursor: c2.nextCursor,
+          ...filters,
+        },
+        ctx,
+      );
+      expect(c3.counts).toEqual([
+        { date: '2026-07-19', edits: 9000 },
+        { date: '2026-07-18', edits: 500 },
+      ]);
+      expect(c3.nextCursor).toBeUndefined();
+      for (const page of [c1, c2, c3]) expect(page).toMatchObject(filters);
+      for (const { request } of http.calls) {
+        const params = new URL(request.url).searchParams;
+        expect(params.get('rvuser')).toBe(filters.user ?? null);
+        expect(params.get('rvtag')).toBe(filters.tag ?? null);
       }
-    }
-    expect([...merged.entries()]).toEqual([
-      ['2026-07-20', 11500],
-      ['2026-07-19', 9000],
-      ['2026-07-18', 500],
-    ]);
-  });
+
+      // Reconcile totals across all 3 pages
+      const merged = new Map<string, number>();
+      for (const page of [c1, c2, c3]) {
+        for (const bucket of page.counts ?? []) {
+          merged.set(bucket.date, (merged.get(bucket.date) ?? 0) + bucket.edits);
+        }
+      }
+      expect([...merged.entries()]).toEqual([
+        ['2026-07-20', 11500],
+        ['2026-07-19', 9000],
+        ['2026-07-18', 500],
+      ]);
+    },
+  );
 
   it('handles empty window and 1-request prop=info subsecond-empty range in count_by mode', async () => {
     const http = createFetchMock([
@@ -1976,12 +2005,16 @@ describe('WikipediaService.getRevisions count_by mode (#138)', () => {
         end: instant,
         direction: 'older',
         limit: 501,
+        user: 'Ada',
+        tag: 'mw-undo',
         countBy: 'month',
       },
       ctx,
     );
     expect(subsecondEmpty).toMatchObject({
       title: '2026 FIFA World Cup final',
+      user: 'Ada',
+      tag: 'mw-undo',
       countBy: 'month',
       totalEdits: 0,
       counts: [],
@@ -2068,7 +2101,14 @@ describe('WikipediaService.getRevisions count_by mode (#138)', () => {
     const ctx = createMockContext();
 
     const redirected = await svc.getRevisions(
-      { title: 'NYC', language: 'en', direction: 'older', limit: 25, countBy: 'day' },
+      {
+        title: 'NYC',
+        language: 'en',
+        direction: 'older',
+        limit: 25,
+        countBy: 'day',
+        tag: 'mw-reverted',
+      },
       ctx,
     );
     expect(redirected).toMatchObject({
@@ -2087,6 +2127,7 @@ describe('WikipediaService.getRevisions count_by mode (#138)', () => {
     const nearMatched = await svc.getRevisions(
       {
         title: 'great seattle fire',
+        user: 'Ada',
         language: 'en',
         direction: 'older',
         limit: 25,
@@ -2101,6 +2142,18 @@ describe('WikipediaService.getRevisions count_by mode (#138)', () => {
       counts: [{ date: '2026-07-01', edits: 1 }],
       revisions: [],
     });
+    expect(
+      http.calls.map(({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return [params.get('rvuser'), params.get('rvtag')];
+      }),
+    ).toEqual([
+      [null, 'mw-reverted'],
+      [null, 'mw-reverted'],
+      ['Ada', null],
+      [null, null],
+      ['Ada', null],
+    ]);
   });
 
   it('propagates ctx.signal cancellation, enforces the shared loop deadline, and rejects duplicate rvcontinue or badcontinue mid-loop', async () => {

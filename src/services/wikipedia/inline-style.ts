@@ -38,13 +38,12 @@ function isAsciiSpace(code: number): boolean {
 }
 
 /**
- * Extract the entity-decoded value of the first `style` attribute on `openTag` in one linear pass.
+ * Read the first matching HTML attribute and decode its value exactly once in a linear pass.
  *
- * Matches exact attribute name `style` (never `data-style` or text quoted inside another attribute)
+ * Matches the exact lowercase name (never a data attribute or text quoted inside another attribute)
  * with double-quoted, single-quoted, or unquoted values.
  */
-function extractStyleAttribute(openTag: string): string | undefined {
-  if (!STYLE_ATTR_HINT.test(openTag)) return undefined;
+export function htmlAttribute(openTag: string, attribute: string): string | undefined {
   const len = openTag.length;
   let i = openTag[0] === '<' ? 1 : 0;
 
@@ -101,7 +100,7 @@ function extractStyleAttribute(openTag: string): string | undefined {
       }
     }
 
-    if (name === 'style') return value === undefined ? undefined : decodeEntities(value);
+    if (name === attribute) return value === undefined ? undefined : decodeEntities(value);
   }
   return undefined;
 }
@@ -188,7 +187,8 @@ function topLevelWhitespaceTokens(value: string): string[] {
  * text-decoration-line: none` and vice versa) resolve per CSS Text Decoration rules.
  */
 function parseInlineStyle(openTag: string): ParsedInlineStyle | undefined {
-  const raw = extractStyleAttribute(openTag);
+  if (!STYLE_ATTR_HINT.test(openTag)) return undefined;
+  const raw = htmlAttribute(openTag, 'style');
   if (!raw) return undefined;
 
   const cleaned = stripCssComments(raw);
@@ -262,13 +262,12 @@ export function isNegativeMarginInlineBlock(openTag: string): boolean {
 }
 
 /**
- * Whether `openTag`'s winning `text-decoration` or `text-decoration-line` declaration includes the
- * whole keyword token `overline`.
+ * Test a whole keyword in the winning text-decoration or text-decoration-line declaration.
  */
-export function hasCssOverline(openTag: string): boolean {
+export function hasTextDecoration(openTag: string, keyword: 'line-through' | 'overline'): boolean {
   const value = parseInlineStyle(openTag)?.declarations.get('text-decoration')?.value;
   if (!value) return false;
-  return topLevelWhitespaceTokens(value).includes('overline');
+  return topLevelWhitespaceTokens(value).includes(keyword);
 }
 
 /**

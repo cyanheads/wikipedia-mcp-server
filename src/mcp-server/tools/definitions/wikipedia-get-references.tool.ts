@@ -39,7 +39,7 @@ import {
 } from '@/services/wikipedia/wikipedia-service.js';
 
 const NO_REFERENCES_NOTICE =
-  'This article has no footnotes. A bibliography, further-reading, or external-links section is not a footnote list: find it with wikipedia_get_sections and read it with wikipedia_get_article.';
+  'This article has no footnotes. For a bibliography, further-reading, or external-links section, find it with wikipedia_get_sections and read it with wikipedia_get_article. Its external_links field lists visible link destinations.';
 
 const ReferenceParentSchema = z
   .object({
@@ -58,7 +58,7 @@ const ReferenceParentSchema = z
     text: z
       .string()
       .describe(
-        'Parent citation text as plain text. Markers of other footnotes inside it are kept as [label].',
+        'Parent citation as plain text. Literal ~~…~~ marks struck-out text. Markers of other footnotes inside it are kept as [label].',
       ),
     urls: z
       .array(z.string())
@@ -95,7 +95,7 @@ const ReferenceSchema = z
     text: z
       .string()
       .describe(
-        'Footnote text as plain text. Markers of other footnotes inside it are kept as [label].',
+        'Footnote as plain text. Literal ~~…~~ marks struck-out text. Markers of other footnotes inside it are kept as [label].',
       ),
     urls: z
       .array(z.string())
@@ -117,7 +117,7 @@ const ReferenceSchema = z
 const WorkSchema = z
   .object({
     id: z.string().describe('CITEREF anchor id of the full citation (e.g. "CITEREFGalinsky2012").'),
-    text: z.string().describe('Full citation as plain text.'),
+    text: z.string().describe('Full citation as plain text. Literal ~~…~~ marks struck-out text.'),
     urls: z
       .array(z.string())
       .optional()

@@ -1001,6 +1001,70 @@ describe('wikipediaSearchArticles — upstream envelopes', () => {
     });
   });
 
+  it('keeps the search index spelling and order when the snippet covers a different topic', async () => {
+    stubSearch(() =>
+      Response.json({
+        query: {
+          searchinfo: { totalhits: 10 },
+          search: [
+            {
+              title: 'Swedish Empire',
+              pageid: 7,
+              snippet: 'Other <span class="searchmatch">provisions</span>',
+              wordcount: 12,
+              sectiontitle: 'Peace of Westphalia',
+              redirecttitle: 'Realm of Sweden',
+            },
+            {
+              title: 'Carbon capture',
+              pageid: 8,
+              snippet: 'Elsewhere',
+              wordcount: 3,
+              sectiontitle: 'Captage du CO2',
+              redirecttitle: '',
+            },
+            {
+              title: 'Music',
+              pageid: 9,
+              snippet: 'Albums',
+              wordcount: 0,
+              redirecttitle: 'Rock & Roll * [live](x) <b>',
+            },
+            { title: 'Treaty', pageid: 10, snippet: '', wordcount: 4, sectiontitle: '  ' },
+          ],
+        },
+        continue: { sroffset: 8 },
+      }),
+    );
+    const result = await run({ query: 'provisions', limit: 4, offset: 4 });
+    expect(result.structuredContent).toMatchObject({
+      nextOffset: 8,
+      results: [
+        {
+          title: 'Swedish Empire',
+          snippet: 'Other provisions',
+          matched_section: 'Peace of Westphalia',
+          matched_redirect: 'Realm of Sweden',
+        },
+        { title: 'Carbon capture', matched_section: 'Captage du CO2' },
+        { title: 'Music', matched_redirect: 'Rock & Roll * [live](x) <b>' },
+        { title: 'Treaty', snippet: '' },
+      ],
+    });
+    const { results } = wikipediaSearchArticles.output.parse(result.structuredContent);
+    expect(results[1]).not.toHaveProperty('matched_redirect');
+    expect(results[2]).not.toHaveProperty('matched_section');
+    expect(results[3]).not.toHaveProperty('matched_section');
+    expect(results[3]).not.toHaveProperty('matched_redirect');
+    const parsed = parseInlineText(contentText(result)).join('\n');
+    expect(parsed).toContain(
+      'Matched section: Peace of Westphalia\nMatched redirect: Realm of Sweden\nOther provisions',
+    );
+    expect(parsed).toContain('Matched section: Captage du CO2');
+    expect(parsed).toContain('Matched redirect: Rock & Roll * [live](x) <b>');
+    expect(parsed.match(/Matched (?:section|redirect):/g)).toHaveLength(4);
+  });
+
   it('keeps a paged result free of warnings from other modules', async () => {
     stubSearch(() =>
       Response.json({
@@ -1506,7 +1570,9 @@ describe('wikipediaSearchArticles — last_edited timestamp (issue #141)', () =>
     // 1 search request + 1 page-meta lookup, zero extra requests for timestamps.
     expect(http.calls).toHaveLength(2);
     const searchUrl = new URL(http.calls[0]!.request.url);
-    expect(searchUrl.searchParams.get('srprop')).toBe('snippet|wordcount|timestamp');
+    expect(searchUrl.searchParams.get('srprop')).toBe(
+      'snippet|wordcount|timestamp|sectiontitle|redirecttitle',
+    );
     expect(searchUrl.searchParams.get('srsort')).toBe('last_edit_desc');
 
     const structured = result.structuredContent as { results: Array<Record<string, unknown>> };

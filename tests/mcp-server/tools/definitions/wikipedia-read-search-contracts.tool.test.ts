@@ -80,9 +80,7 @@ it.each(allToolDefinitions)(
 
     const field = tool.input.shape.language;
     expect(field.parse('fr')).toBe('fr');
-    // Non-title tools default in Zod; the seven title-taking read tools defer defaulting to the
-    // handler so explicit language: "en" can be distinguished from omitted/"" when title is a
-    // non-en URL.
+    /** A title URL can supply its own edition, so only that handler can default the language. */
     if ('title' in tool.input.shape) {
       expect(field.parse(undefined)).toBeUndefined();
       expect(field.parse('')).toBe('');
