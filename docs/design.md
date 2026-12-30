@@ -280,15 +280,15 @@ Blocks the prose passes must not touch — a fenced sample, a rendered table, a 
 
 Bounds on `section_index` (`int`, `≥ 0`) live on the Zod field rather than in the handler: they advertise themselves in `inputSchema`, and a schema rejection and a handler `ctx.fail` cannot both own the same bound — the schema wins, leaving the contract entry unreachable while still reading as covered. `invalid_section` stays for the out-of-range index only upstream can judge.
 
-### Title validation at the handler edge, covering MediaWiki's whole page-name rule
+### Title validation before article requests
 
-A title MediaWiki cannot name a page with is refused before any network call, by a shared `isInvalidTitle` guard alongside `isBlankTitle`, on all title-taking tools. The upstream shapes disagree — `invalid: true` on `action=query`, `invalidtitle` on `action=parse`, 403 or 500 on REST — and `|` produces no error at all, because it separates titles in the `titles` parameter and silently returns a different article. One pre-fetch check normalizes all four.
+All title-taking tools check `isInvalidTitle` and `isBlankTitle` before requesting article data. Edition and URL resolution can run first. For example, `wikipedia_compare_revisions` can fetch `action=sitematrix` before checking a plain title. The upstream shapes disagree — `invalid: true` on `action=query`, `invalidtitle` on `action=parse`, 403 or 500 on REST — and `|` produces no error at all, because it separates titles in the `titles` parameter and silently returns a different article. One pre-fetch check normalizes all four.
 
 Three decisions inside it:
 
 - **Coverage is the whole rule, not the characters that motivated it.** `%XX`, three or more tildes, and relative paths are `invalid: true` upstream exactly as `A<B` is; excluding them would leave the same wrong answer in place for `A%41B` and `./Cat`. A bare `%`, `~~`, `_`, `+`, and a leading `:` all name real pages and are admitted.
 - **`#` is admitted.** MediaWiki strips the fragment before resolving, so `Python (programming language)#History` resolves on every read path; rejecting it would be a regression. Nothing strips it server-side — passing it through is what already works.
-- **The constraint is not on the Zod `title` field.** A regex admitting `#`, a bare `%`, `_`, `+`, and a leading `:` while rejecting `%XX`, `~~~`, and relative paths is unreadable, and a schema rejection carries no `data.reason` and no recovery hint — so the contract entry that would document it could never fire. A declared `invalid_title` reason (ValidationError) on all title-taking tools carries both, and `.describe()` states the rule so it is still visible before the call. `invalid_title` rather than the existing `not_found` because the two need different recoveries: a search for the right title, versus the title being unnameable at all.
+- **The constraint is not on the Zod `title` field.** A regex admitting `#`, a bare `%`, `_`, `+`, and a leading `:` while rejecting `%XX`, `~~~`, and relative paths is unreadable, and a schema rejection carries no `data.reason` and no recovery hint. All title-taking tools declare `invalid_title` (ValidationError) so callers can distinguish malformed titles from missing pages.
 
 The service also recognizes the shapes for callers that reach it directly: an `invalid: true` page entry in `getLanguages`/`getRevisions`/`getPageviews` (the entry carries no `missing` key, so a `missing !== undefined` test read it as an existing, empty article) and the `invalidtitle` code on all `action=parse` paths.
 
