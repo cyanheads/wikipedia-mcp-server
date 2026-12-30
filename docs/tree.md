@@ -1,6 +1,6 @@
 # wikipedia-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 19:01:22
+Generated on: 2026-12-30 08:27:58
 
 ```text
 wikipedia-mcp-server/
@@ -154,6 +154,7 @@ wikipedia-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── index.ts
+│   │       │   ├── wikipedia-compare-revisions.tool.ts
 │   │       │   ├── wikipedia-get-article.tool.ts
 │   │       │   ├── wikipedia-get-languages.tool.ts
 │   │       │   ├── wikipedia-get-most-viewed.tool.ts
@@ -176,6 +177,7 @@ wikipedia-mcp-server/
 │   │       ├── inline-style.ts
 │   │       ├── mathml.ts
 │   │       ├── pageviews.ts
+│   │       ├── revision-comparison.ts
 │   │       ├── revisions.ts
 │   │       ├── search-query.ts
 │   │       ├── text-blocks.ts
@@ -223,6 +225,7 @@ wikipedia-mcp-server/
 │   ├── mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── wikipedia-compare-revisions.tool.test.ts
 │   │       │   ├── wikipedia-get-article.tool.test.ts
 │   │       │   ├── wikipedia-get-languages.tool.test.ts
 │   │       │   ├── wikipedia-get-most-viewed.tool.test.ts
@@ -250,6 +253,7 @@ wikipedia-mcp-server/
 │   │       ├── mathml.test.ts
 │   │       ├── near-match-title.test.ts
 │   │       ├── pageviews.test.ts
+│   │       ├── revision-comparison.test.ts
 │   │       ├── revisions.test.ts
 │   │       ├── search-query.test.ts
 │   │       ├── text-blocks.test.ts

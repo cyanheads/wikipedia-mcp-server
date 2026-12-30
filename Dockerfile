@@ -167,7 +167,7 @@ ARG APP_VERSION
 ARG BUILD_DATE
 ARG VCS_REF
 LABEL org.opencontainers.image.title="wikipedia-mcp-server"
-LABEL org.opencontainers.image.description="Search Wikipedia articles, read summaries, full text, sections, and historical revisions, list cited references and edit history, fetch pageviews and most-viewed rankings, find nearby pages, and list language editions via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Search Wikipedia articles, read summaries, full text, sections, and historical revisions, list cited references, filter edit history and compare revisions, fetch pageviews and most-viewed rankings, find nearby pages, and list language editions via MCP. STDIO or Streamable HTTP."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/wikipedia-mcp-server"
 LABEL org.opencontainers.image.url="https://github.com/cyanheads/wikipedia-mcp-server#readme"

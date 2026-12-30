@@ -256,6 +256,7 @@ src/
       inline-style.ts                  # Linear-time inline CSS style attribute parser and cascade helpers shared by the article renderer and content-warning extractor
       pageviews.ts                     # Wikimedia Analytics Pageviews host/project derivation, date-range and top-articles date validation, article encoding, and item/top-article normalization
       revisions.ts                     # Revision-history date-bound parsing, direction mapping, UTC period counting, cursor encoding/decoding, and entry normalization
+      revision-comparison.ts           # Revision pair validation, unified wikitext diff parsing and hunk pagination
       search-query.ts                  # Pure CirrusSearch query normalization — straightens paired typographic double quotes outside straight-quoted spans and regexes
       text-blocks.ts                   # Fenced-code, table-row, and indented-list grammar the renderer writes and the escaper reads back
       text-characters.ts               # Entity decoder, block mark, and superscript/subscript glyph tables shared by the renderer and the linearizer
@@ -271,15 +272,16 @@ src/
       wikipedia-get-languages.tool.ts
       wikipedia-get-references.tool.ts
       wikipedia-get-revisions.tool.ts
+      wikipedia-compare-revisions.tool.ts
       wikipedia-get-pageviews.tool.ts
       wikipedia-get-most-viewed.tool.ts
       index.ts                         # Barrel export: allToolDefinitions[]
     tools/utils/
       escape-markdown.ts               # Markdown escaping for format() — prose escaped, code fences and row delimiters kept, list blocks fenced, URLs as links; `quotedNotice` renders notices that quote caller or upstream text
-      language-input.ts                # Shared edition inputs: `languageInput` for search and most-viewed tools (omitted/empty defaults to `"en"`) and `readLanguageInput` for the seven title-taking read tools (keeps omitted/empty distinct from explicit `"en"` for URL-edition conflict checks)
+      language-input.ts                # Shared edition inputs: `languageInput` for search and most-viewed tools (omitted/empty defaults to `"en"`) and `readLanguageInput` for the title-taking read tools (keeps omitted/empty distinct from explicit `"en"` for URL-edition conflict checks)
       revision-id.ts                   # Shared `revision_id` input, positive safe-integer parser, optional `revision_url` output, and FlaggedRevs `pendingReviewOutput`, `toPendingReviewOutput`, and `formatPendingReviewLines` helpers
       script-variant.ts                # The `variant` input and output, the pre-read `invalid_variant` check, and the `invalid_language` wording for a variant code, shared by the four tools that take it
-      title-url.ts                     # Shared Wikipedia article URL resolver for all seven title-taking read tools — host, edition, variant-path, and `?oldid=` parsing and conflict checks
+      title-url.ts                     # Shared Wikipedia article URL resolver for all title-taking read tools — host, edition, variant-path, and `?oldid=` parsing and conflict checks
 skills/
   wikipedia-guide/SKILL.md             # Published agent skill — served over MCP via createApp({ skills: 'skills' }), shipped in the package
 ```
